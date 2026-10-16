@@ -480,9 +480,6 @@ void SVDSolver::calc_lambda_upgrade_vec_JtQJ(const Jacobian &jacobian, const QSq
 	par_transform.active_ctl2numeric_ip(pars_nf);
 	vector<string> numeric_par_names = pars_nf.get_keys();
 
-	//get the dss map to zero out insen pars
-	map<string, double> dss = pest_scenario.calc_par_dss(jacobian, par_transform);
-
 	//Compute effect of frozen parameters on the residuals vector
 	Parameters delta_freeze_pars = prev_frozen_active_ctl_pars;
 	Parameters base_freeze_pars(base_active_ctl_pars, delta_freeze_pars.get_keys());
@@ -511,14 +508,28 @@ void SVDSolver::calc_lambda_upgrade_vec_JtQJ(const Jacobian &jacobian, const QSq
 	{
 		
 		Eigen::SparseMatrix<double> S;
-		//Compute Scaling Matrix Sii
-		performance_log->log_event("commencing to scale JtQJ matrix- first SVD...");
-		svd_package->solve_ip(JtQJ, Sigma, U, Vt, Sigma_trunc, 0.0);
-		VectorXd Sigma_inv_sqrt = Sigma.array().inverse().sqrt();
-		S = Vt.transpose() * Sigma_inv_sqrt.asDiagonal() * U.transpose();
-		VectorXd S_diag = S.diagonal();
-		MatrixXd S_tmp = S_diag.asDiagonal();
-		S = S_tmp.sparseView();
+		// S only depends on JtQJ, so reuse it across lambdas with the same frozen pars
+		if (lambda_solve_cache.active && lambda_solve_cache.par_names == numeric_par_names)
+		{
+			performance_log->log_event("reusing JtQJ scaling matrix from previous lambda");
+			S = lambda_solve_cache.S;
+		}
+		else
+		{
+			//Compute Scaling Matrix Sii
+			performance_log->log_event("commencing to scale JtQJ matrix- first SVD...");
+			svd_package->solve_ip(JtQJ, Sigma, U, Vt, Sigma_trunc, 0.0);
+			VectorXd Sigma_inv_sqrt = Sigma.array().inverse().sqrt();
+			S = Vt.transpose() * Sigma_inv_sqrt.asDiagonal() * U.transpose();
+			VectorXd S_diag = S.diagonal();
+			MatrixXd S_tmp = S_diag.asDiagonal();
+			S = S_tmp.sparseView();
+			if (lambda_solve_cache.active)
+			{
+				lambda_solve_cache.par_names = numeric_par_names;
+				lambda_solve_cache.S = S;
+			}
+		}
 		
 		stringstream info_str1;
 		info_str1 << "S info: " << "rows = " << S.rows() << ": cols = " << S.cols() << ": size = " << S.size() << ": nonzeros = " << S.nonZeros();
@@ -526,9 +537,10 @@ void SVDSolver::calc_lambda_upgrade_vec_JtQJ(const Jacobian &jacobian, const QSq
 		performance_log->log_event("JS");
 		
 		Eigen::SparseMatrix<double> JS = jac * S;
-		performance_log->log_event("JS.transpose() * q_mat * JS + lambda * S.transpose() * S");
+		performance_log->log_event("S * JtQJ * S + lambda * S * S");
 		
-		JtQJ = JS.transpose() * q_mat * JS + lambda * S.transpose() * S;
+		// S is diagonal, so (JS)tQ(JS) = S(JtQJ)S, which avoids another product with the full jacobian
+		JtQJ = S * JtQJ * S + lambda * S * S;
 		
 		info_str.str("");
 		info_str << "S info: " << "rows = " << S.rows() << ": cols = " << S.cols() << ": size = " << S.size() << ": nonzeros = " << S.nonZeros();
@@ -553,13 +565,12 @@ void SVDSolver::calc_lambda_upgrade_vec_JtQJ(const Jacobian &jacobian, const QSq
 		info_str << "jac info: " << "rows = " << jac.rows() << ": cols = " << jac.cols() << ": size = " << jac.size() << ": nonzeros = " << jac.nonZeros();
 		performance_log->log_event(info_str.str());
 		
-		upgrade_vec = S * (Vt.transpose() * (Sigma_inv.asDiagonal() * (U.transpose() * ((jac * S).transpose()* (q_mat  * (corrected_residuals))))));
+		upgrade_vec = S * (Vt.transpose() * (Sigma_inv.asDiagonal() * (U.transpose() * (JS.transpose()* (q_mat  * (corrected_residuals))))));
 		
 	}
 	else if ((pest_scenario.get_pestpp_options().get_glm_normal_form() == PestppOptions::GLMNormalForm::IDENT) ||
 		(pest_scenario.get_pestpp_options().get_glm_normal_form() == PestppOptions::GLMNormalForm::PRIOR))
 	{
-		JtQJ = jac.transpose() * q_mat * jac;
 		Eigen::VectorXd innovation = jac.transpose() * (q_mat * corrected_residuals);
 		
 		if (pest_scenario.get_pestpp_options().get_glm_normal_form() == PestppOptions::GLMNormalForm::IDENT)
@@ -575,6 +586,9 @@ void SVDSolver::calc_lambda_upgrade_vec_JtQJ(const Jacobian &jacobian, const QSq
 			prior_inv.inv_ip();
 			
 			
+			//get the dss map to zero out insen pars
+			map<string, double> dss = pest_scenario.calc_par_dss(jacobian, par_transform);
+
 			//form the regularized normal matrix
 			Eigen::MatrixXd lamb = (Eigen::MatrixXd::Ones(JtQJ.rows(), JtQJ.cols()) * (lambda + 1.0));
 			
@@ -597,9 +611,30 @@ void SVDSolver::calc_lambda_upgrade_vec_JtQJ(const Jacobian &jacobian, const QSq
 			innovation = innovation + reg_innovation;
 		}
 
-		performance_log->log_event("commencing SVD factorization - using identity lambda scaling");
-		svd_package->solve_ip(JtQJ, Sigma, U, Vt, Sigma_trunc);
-		performance_log->log_event("SVD factorization complete");
+		// with IDENT, lambda is only added to Sigma after the SVD, so the SVD can be reused across lambdas
+		bool ident = pest_scenario.get_pestpp_options().get_glm_normal_form() == PestppOptions::GLMNormalForm::IDENT;
+		if (ident && lambda_solve_cache.active && lambda_solve_cache.par_names == numeric_par_names)
+		{
+			performance_log->log_event("reusing SVD factorization from previous lambda");
+			Sigma = lambda_solve_cache.Sigma;
+			Sigma_trunc = lambda_solve_cache.Sigma_trunc;
+			U = lambda_solve_cache.U;
+			Vt = lambda_solve_cache.Vt;
+		}
+		else
+		{
+			performance_log->log_event("commencing SVD factorization - using identity lambda scaling");
+			svd_package->solve_ip(JtQJ, Sigma, U, Vt, Sigma_trunc);
+			performance_log->log_event("SVD factorization complete");
+			if (ident && lambda_solve_cache.active)
+			{
+				lambda_solve_cache.par_names = numeric_par_names;
+				lambda_solve_cache.Sigma = Sigma;
+				lambda_solve_cache.Sigma_trunc = Sigma_trunc;
+				lambda_solve_cache.U = U;
+				lambda_solve_cache.Vt = Vt;
+			}
+		}
 		//Only add lambda to singular values above the threshhold
 		Sigma = Sigma.array() + (Sigma.cwiseProduct(Sigma).array() * lambda).sqrt();
 		output_file_writer.write_svd(Sigma, Vt, lambda, prev_frozen_active_ctl_pars, Sigma_trunc);
@@ -623,8 +658,7 @@ void SVDSolver::calc_lambda_upgrade_vec_JtQJ(const Jacobian &jacobian, const QSq
 	{
 		performance_log->log_event("commencing HP-style scaling (PEST_HP logic) with robust guards");
 
-		// Form the raw normal matrix and innovation (RHS)
-		JtQJ = jac.transpose() * q_mat * jac;
+		// Form the innovation (RHS); the raw normal matrix JtQJ was formed above
 		Eigen::VectorXd innovation = jac.transpose() * (q_mat * corrected_residuals);
 
 		// Robust Calculation of Scaling Factors (SC)
@@ -750,7 +784,7 @@ void SVDSolver::calc_lambda_upgrade_vec_JtQJ(const Jacobian &jacobian, const QSq
 void SVDSolver::calc_upgrade_vec(double i_lambda, Parameters &prev_frozen_active_ctl_pars, QSqrtMatrix &Q_sqrt,
 	const DynamicRegularization &regul, VectorXd &residuals_vec, vector<string> &obs_names_vec,
 	const Parameters &base_run_active_ctl_pars, Parameters &upgrade_active_ctl_pars,
-	Pest::LimitType &limit_type)
+	Pest::LimitType &limit_type, const UpgradeCache *cache)
 {
 	stringstream ss;
 	Parameters upgrade_ctl_del_pars;
@@ -762,9 +796,15 @@ void SVDSolver::calc_upgrade_vec(double i_lambda, Parameters &prev_frozen_active
 	// define a function type for upgrade methods
 	
 	performance_log->log_event("commencing calculation of upgrade vector");
-	calc_lambda_upgrade_vec_JtQJ(jacobian, Q_sqrt, regul, residuals_vec, obs_names_vec,
-		base_run_active_ctl_pars, prev_frozen_active_ctl_pars, i_lambda, upgrade_active_ctl_pars, upgrade_ctl_del_pars,
-		grad_ctl_del_pars);
+	if (cache && cache->valid)
+	{
+		upgrade_active_ctl_pars = cache->upgrade;
+		grad_ctl_del_pars = cache->grad;
+	}
+	else
+		calc_lambda_upgrade_vec_JtQJ(jacobian, Q_sqrt, regul, residuals_vec, obs_names_vec,
+			base_run_active_ctl_pars, prev_frozen_active_ctl_pars, i_lambda, upgrade_active_ctl_pars, upgrade_ctl_del_pars,
+			grad_ctl_del_pars);
 	if (upgrade_active_ctl_pars.get_notnormal_keys().size() > 0)
 	{
 		stringstream ss;
@@ -818,7 +858,7 @@ void SVDSolver::calc_upgrade_vec(double i_lambda, Parameters &prev_frozen_active
 
 void SVDSolver::test_upgrade_to_find_freeze_pars(double i_lambda, Parameters &prev_frozen_active_ctl_pars, QSqrtMatrix &Q_sqrt,
 		const DynamicRegularization &regul, VectorXd &residuals_vec, vector<string> &obs_names_vec,
-		const Parameters &base_run_active_ctl_pars, Parameters &upgrade_active_ctl_pars)
+		const Parameters &base_run_active_ctl_pars, Parameters &upgrade_active_ctl_pars, UpgradeCache *cache)
 {
 
 	Parameters upgrade_ctl_del_pars;
@@ -841,7 +881,15 @@ void SVDSolver::test_upgrade_to_find_freeze_pars(double i_lambda, Parameters &pr
 	//get parameters who are at their bounds and heading out - these are the ones to freeze
 	num_upgrade_out_grad_in = check_bnd_par(new_frozen_active_ctl_pars, base_run_active_ctl_pars, upgrade_active_ctl_pars, 
 		grad_ctl_del_pars,false,false);
+	size_t num_frozen_before = prev_frozen_active_ctl_pars.size();
 	prev_frozen_active_ctl_pars.insert(new_frozen_active_ctl_pars.begin(), new_frozen_active_ctl_pars.end());
+	if (cache)
+	{
+		// the same frozen set means calc_upgrade_vec() would repeat this exact solve
+		cache->valid = (prev_frozen_active_ctl_pars.size() == num_frozen_before);
+		cache->upgrade = upgrade_active_ctl_pars;
+		cache->grad = grad_ctl_del_pars;
+	}
 	if (new_frozen_active_ctl_pars.size() == upgrade_active_ctl_pars.size())
 		throw runtime_error("SVDSolver::test_upgrade_to_find_freeze_pars() error: all parameters at/near bounds and heading out - cannot continue");
 
@@ -1507,25 +1555,38 @@ ModelRun SVDSolver::iteration_upgrd(RunManagerAbstract &run_manager, Termination
 					std::cout << "Number of connected agents to be used for lambda upgrades: " << lmrun << std::endl;
 					fout_rec << "Number of connected agents to be used for lambda upgrade: " << lmrun << endl;
 
-					int current_product = lambda_vec.size() * lambda_scale_vec.size();
+					// each lambda gets the normal run plus one run per scale that isn't 1.0
+					std::sort(lambda_scale_vec.begin(), lambda_scale_vec.end());
+					size_t runs_per_lambda = 1;
+					for (double s : lambda_scale_vec)
+						if (s != 1.0)
+							runs_per_lambda++;
+					int current_product = lambda_vec.size() * runs_per_lambda;
 
 					// Loop until the product is less than or equal to lmrun
 					while (current_product > lmrun) {
 						// Decide whether to remove from lambda_vec or lambda_scale_vec
 						// A simple heuristic is to remove from the larger vector to balance them
-						if (lambda_vec.size() > lambda_scale_vec.size()) 
+						if ((lambda_vec.size() > runs_per_lambda || runs_per_lambda == 1) && lambda_vec.size() > 1)
 						{
 							lambda_vec.pop_back(); // Remove the largest lambda
 						} 
-						else 
+						else if (runs_per_lambda > 1)
 						{
-							lambda_scale_vec.pop_back(); // Remove the largest scale
+							// Remove the largest scale, but keep 1.0 since the normal run always happens
+							if (lambda_scale_vec.back() == 1.0)
+								lambda_scale_vec.erase(lambda_scale_vec.end() - 2);
+							else
+								lambda_scale_vec.pop_back();
+							runs_per_lambda--;
 						}
-						current_product = lambda_vec.size() * lambda_scale_vec.size();
+						else
+							break;
+						current_product = lambda_vec.size() * runs_per_lambda;
 					}
 
-					// Now, add lambdas if the product is still too small
-					while (current_product < lmrun) {
+					// Now, add lambdas while the runs for another lambda still fit
+					while (current_product + static_cast<int>(runs_per_lambda) <= lmrun) {
 						// Add a new lambda value.
 						double lowest_lambda = lambda_vec.front();
 						double highest_lambda = lambda_vec.back();
@@ -1542,8 +1603,8 @@ ModelRun SVDSolver::iteration_upgrd(RunManagerAbstract &run_manager, Termination
 						// Keep lambda_vec sorted after adding
 						std::sort(lambda_vec.begin(), lambda_vec.end());
 
-						current_product = lambda_vec.size() * lambda_scale_vec.size();
-						}
+						current_product = lambda_vec.size() * runs_per_lambda;
+					}
 					// set the new lambda vector and lambda scale vector back to the base scenario
 					std::sort(lambda_vec.begin(), lambda_vec.end());
 					std::sort(lambda_scale_vec.begin(), lambda_scale_vec.end());
@@ -1571,6 +1632,10 @@ ModelRun SVDSolver::iteration_upgrd(RunManagerAbstract &run_manager, Termination
 		ofstream &fout_frz = file_manager.open_ofile_ext("fpr");
 		frozen_active_ctl_pars.insert(failed_jac_pars.begin(), failed_jac_pars.end());
 		
+		Parameters base_numeric_pars = par_transform.model2numeric_cp(base_model_pars);
+		// jacobian and weights are fixed from here on, so lambda-independent solve pieces can be reused
+		lambda_solve_cache = LambdaSolveCache();
+		lambda_solve_cache.active = true;
 		for (double i_lambda : lambda_vec)
 		{
 			prf_message.str("");
@@ -1589,12 +1654,13 @@ ModelRun SVDSolver::iteration_upgrd(RunManagerAbstract &run_manager, Termination
 			try
 			{
 				// test for pars to freeze
+				UpgradeCache upgrade_cache;
 				test_upgrade_to_find_freeze_pars(i_lambda, lam_frozen_active_ctl_pars, Q_sqrt, *regul_scheme_ptr, residuals_vec,
 				obs_names_vec, base_run_active_ctl_par,
-				tmp_new_par);
+				tmp_new_par, &upgrade_cache);
 
 				calc_upgrade_vec(i_lambda, lam_frozen_active_ctl_pars, Q_sqrt, *regul_scheme_ptr, residuals_vec,
-					obs_names_vec, base_run_active_ctl_par, new_pars, limit_type);
+					obs_names_vec, base_run_active_ctl_par, new_pars, limit_type, &upgrade_cache);
 			}
 			catch (const runtime_error& error)
 			{
@@ -1608,15 +1674,16 @@ ModelRun SVDSolver::iteration_upgrd(RunManagerAbstract &run_manager, Termination
 			num_success_calc++;
 			performance_log->log_event("transforming upgrade pars to model pars");
 			Parameters new_par_model = par_transform.active_ctl2model_cp(new_pars);
+			clamp_model_pars_to_bounds(new_par_model);
 			performance_log->log_event("writing upgrade vector to csv file");
 			output_file_writer.write_upgrade(termination_ctl.get_iteration_number(), 0, i_lambda, 1.0, new_pars);
 			int run_id = run_manager.add_run(new_par_model, "normal", i_lambda);
 			num_lamb_runs++;
-			save_frozen_pars(fout_frz, frozen_active_ctl_pars, run_id);
+			save_frozen_pars(fout_frz, lam_frozen_active_ctl_pars, run_id);
 
 			//Add Scaled Upgrade Vectors
+            vector<string> frozen_par_names = lam_frozen_active_ctl_pars.get_keys();
             Parameters new_numeric_pars = par_transform.model2numeric_cp(new_par_model);
-            Parameters base_numeric_pars = par_transform.model2numeric_cp(base_model_pars);
             Parameters del_numeric_pars = new_numeric_pars - base_numeric_pars;
             
             for (double i_scale : lambda_scale_vec)
@@ -1627,29 +1694,39 @@ ModelRun SVDSolver::iteration_upgrd(RunManagerAbstract &run_manager, Termination
                 
                 Parameters scaled_active_ctl_pars = par_transform.numeric2active_ctl_cp(scaled_pars);
 
-                // Take frozen parameters OUT of the active control parameters
-                vector<string> erased_frozen_pars;
-                for (const auto& frozen_par_name : lam_frozen_active_ctl_pars.get_keys())
+                // scales < 1 fall between the base pars and the already limited upgrade (frozen pars included),
+                // so they can't violate limits and need no enforcement
+                if (i_scale > 1.0)
                 {
-                    if (scaled_active_ctl_pars.find(frozen_par_name) != scaled_active_ctl_pars.end())
+                    // Take frozen parameters OUT of the active control parameters
+                    vector<string> erased_frozen_pars;
+                    for (const auto& frozen_par_name : frozen_par_names)
                     {
-                        scaled_active_ctl_pars.erase(frozen_par_name);
-                        erased_frozen_pars.push_back(frozen_par_name);
+                        if (scaled_active_ctl_pars.find(frozen_par_name) != scaled_active_ctl_pars.end())
+                        {
+                            scaled_active_ctl_pars.erase(frozen_par_name);
+                            erased_frozen_pars.push_back(frozen_par_name);
+                        }
                     }
-                }
 
-                // Enforce limits strictly on the parameters that are still in the collection
-                pest_scenario.enforce_par_limits(performance_log, scaled_active_ctl_pars, base_run_active_ctl_par, true, true);
+                    // Enforce change limits on the parameters that are still in the collection; bounds are
+                    // clamped per parameter rather than shrinking the whole vector, unless tied bounds are
+                    // enforced since the final clamp in enforce_par_limits() doesn't reach tied pars
+                    pest_scenario.enforce_par_limits(performance_log, scaled_active_ctl_pars, base_run_active_ctl_par, true,
+                        pest_scenario.get_pestpp_options().get_enforce_tied_bounds());
 
-                // Put the frozen parameters back IN with their exact base values using insert()
-                for (const auto& frozen_par_name : erased_frozen_pars)
-                {
-                    double base_val = base_run_active_ctl_par.get_rec(frozen_par_name);
-                    scaled_active_ctl_pars.insert(frozen_par_name, base_val);
+                    // Put the frozen parameters back IN at their frozen values, since scaling past them
+                    // would push them out of bounds
+                    for (const auto& frozen_par_name : erased_frozen_pars)
+                    {
+                        double frozen_val = lam_frozen_active_ctl_pars.get_rec(frozen_par_name);
+                        scaled_active_ctl_pars.insert(frozen_par_name, frozen_val);
+                    }
                 }
                 // --------------------------------------------------
 
                 scaled_pars = par_transform.active_ctl2model_cp(scaled_active_ctl_pars);
+                clamp_model_pars_to_bounds(scaled_pars);
                 
                 //now flip back to all ctl pars not just active...
                 // scaled_ctl_pars = par_transform.numeric2ctl_cp(scaled_pars);
@@ -1679,6 +1756,7 @@ ModelRun SVDSolver::iteration_upgrd(RunManagerAbstract &run_manager, Termination
 				save_frozen_pars(fout_frz, frozen_active_ctl_pars, run_id);
 			}*/
 		}
+		lambda_solve_cache = LambdaSolveCache();
 		file_manager.close_file("fpr");
 		RestartController::write_upgrade_runs_built(fout_restart);
 
@@ -2211,6 +2289,40 @@ void SVDSolver::irls_reweight(ostream &os, const ModelRun &run, int global_iter_
  *
  * @return Description.
  */
+int SVDSolver::clamp_model_pars_to_bounds(Parameters &model_pars)
+{
+	// last check before a run is added: clamp any par that ended up out of bounds (usually just round-off).
+	// tied pars can't be clamped on their own since they're recomputed from their parent, so just warn
+	Parameters ctl_pars = par_transform.model2ctl_cp(model_pars);
+	int num_clamped = 0;
+	stringstream ss;
+	for (auto &p : ctl_pars)
+	{
+		const ParameterRec *p_rec = ctl_par_info_ptr->get_parameter_rec_ptr(p.first);
+		if ((p.second >= p_rec->lbnd) && (p.second <= p_rec->ubnd))
+			continue;
+		if (p_rec->tranform_type == ParameterRec::TRAN_TYPE::TIED)
+		{
+			ss.str("");
+			ss << "WARNING: tied parameter " << p.first << " is out of bounds in upgrade run: " << p.second
+				<< " (bounds " << p_rec->lbnd << ", " << p_rec->ubnd << ")";
+			file_manager.rec_ofstream() << ss.str() << endl;
+			performance_log->log_event(ss.str());
+			continue;
+		}
+		p.second = (p.second < p_rec->lbnd) ? p_rec->lbnd : p_rec->ubnd;
+		num_clamped++;
+	}
+	if (num_clamped > 0)
+	{
+		ss.str("");
+		ss << "clamped " << num_clamped << " out of bounds parameters before adding upgrade run";
+		performance_log->log_event(ss.str());
+		model_pars = par_transform.ctl2model_cp(ctl_pars);
+	}
+	return num_clamped;
+}
+
 bool SVDSolver::par_heading_out_bnd(double p_org, double p_new, double lower_bnd, double upper_bnd)
 {
 	/*bool out_of_bnd = false;
@@ -2223,11 +2335,11 @@ bool SVDSolver::par_heading_out_bnd(double p_org, double p_new, double lower_bnd
 
 	int out_of_bnd = 0;
 	double tolerance = 1.0e-7;
-	if (((1.0 + tolerance) * p_org >= upper_bnd) && (p_new >= p_org))
+	if ((p_org >= upper_bnd - tolerance * abs(upper_bnd)) && (p_new >= p_org))
 	{
 		out_of_bnd = 1;
 	}
-	else if (((1.0 - tolerance) * p_org) <= lower_bnd && (p_new <= p_org)){
+	else if ((p_org <= lower_bnd + tolerance * abs(lower_bnd)) && (p_new <= p_org)){
 		out_of_bnd = 2;
 	}
 	return out_of_bnd;
@@ -2237,7 +2349,6 @@ int SVDSolver::check_bnd_par(Parameters &new_freeze_active_ctl_pars, const Param
     const Parameters &upgrade_active_ctl_pars, const Parameters &del_grad_active_ctl_pars,
     bool include_bound, bool clamp)
 {
-    double tolerance = 1.0e-3;
     int num_upgrade_out_grad_in = 0;
     double p_org;
     double p_new;
@@ -2250,8 +2361,11 @@ int SVDSolver::check_bnd_par(Parameters &new_freeze_active_ctl_pars, const Param
     auto enforce_and_freeze = [&](const string* n_ptr, double val) {
         Parameters single_par;
         single_par.insert(*n_ptr, val);
+        // only pass the current value of this par so enforce_par_limits doesn't copy the full par set each call
+        Parameters single_current_par;
+        single_current_par.insert(*n_ptr, current_active_ctl_pars.get_rec(*n_ptr));
         
-        pest_scenario.enforce_par_limits(performance_log, single_par, current_active_ctl_pars, true, true);
+        pest_scenario.enforce_par_limits(performance_log, single_par, single_current_par, true, true);
         
         new_freeze_active_ctl_pars.insert(*n_ptr, single_par.get_rec(*n_ptr));
     };
@@ -2282,14 +2396,14 @@ int SVDSolver::check_bnd_par(Parameters &new_freeze_active_ctl_pars, const Param
                 continue;
             
             //if ((include_bound) && ((1.0 + tolerance) * p_new >= upper_bnd) && (abs(p_new - upper_bnd) <= tolerance) && (clamp))
-			if ((include_bound) && ((1.0 + tolerance) * p_new >= upper_bnd) && (p_new != upper_bnd) && (clamp))
+			if ((include_bound) && (p_new > upper_bnd) && (clamp))
                 enforce_and_freeze(name_ptr, upper_bnd);
-			else if ((include_bound) && ((1.0 + tolerance) * p_new >= upper_bnd))
+			else if ((include_bound) && (p_new >= upper_bnd))
 				just_freeze(name_ptr, upper_bnd);
 			//else if ((include_bound) && ((1.0 + tolerance) * p_new >= upper_bnd) && (abs(p_new - lower_bnd) <= tolerance) && (clamp))
-            else if ((include_bound) && ((1.0 - tolerance) * p_new <= lower_bnd) && (p_new != lower_bnd) && (clamp))
+            else if ((include_bound) && (p_new < lower_bnd) && (clamp))
                 enforce_and_freeze(name_ptr, lower_bnd);
-			else if ((include_bound) && ((1.0 + tolerance) * p_new <= lower_bnd))
+			else if ((include_bound) && (p_new <= lower_bnd))
 				just_freeze(name_ptr, lower_bnd);
             else
             {
@@ -2335,7 +2449,9 @@ int SVDSolver::check_bnd_par(Parameters &new_freeze_active_ctl_pars, const Param
                 // Apply the same individual isolation for tied bounds
                 Parameters single_tied_par;
                 single_tied_par.insert(tt_item.first, current_ctl_pars.get_rec(tt_item.first));
-                pest_scenario.enforce_par_limits(performance_log, single_tied_par, current_active_ctl_pars, true, true);
+                Parameters single_current_par;
+                single_current_par.insert(tt_item.first, current_active_ctl_pars.get_rec(tt_item.first));
+                pest_scenario.enforce_par_limits(performance_log, single_tied_par, single_current_par, true, true);
                 new_freeze_active_ctl_pars.insert(tt_item.first, single_tied_par.get_rec(tt_item.first));
             }
         }
