@@ -271,6 +271,24 @@ jobs:
               exit 127
           fi
 
+  # the slow mf6 freyberg runs (the mf6_v5_* tests, moved out of basic_tests.py) - only on
+  # the nightly run and manual runs, not on every push. win and linux only, so they dont take
+  # a mac slot
+  pestppCI-infrequent:
+    name: infrequent benchmarks
+    if: >-
+      github.event_name == 'schedule' ||
+      github.event_name == 'workflow_dispatch'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+        env:
+          - { test_dir: "benchmarks", test_repo: "https://github.com/usgs/pestpp", test_script: "mf6_freyberg_tests.py"}
+    env: ${{ matrix.env }}
+    steps: *ci_steps
+
   # the mac runs, kept apart from the win/linux matrix so they can be gated.
   # github's free plan allows only 5 macos jobs at once across the whole account/org, and a
   # queued mac job that waits too long is cancelled ("not acquired by Runner"). every push

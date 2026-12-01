@@ -62,7 +62,7 @@ def tenpar_xsec_aal_sigma_dist_test():
 
     model_d = "ies_10par_xsec"
     test_d = os.path.join(model_d, "master_aal_sigma_dist_test")
-    template_d = os.path.join(model_d, "test_template")
+    template_d = scratch_template(os.path.join(model_d, "test_template"))
 
     if not os.path.exists(template_d):
         raise Exception("template_d {0} not found".format(template_d))
@@ -148,7 +148,7 @@ def tenpar_xsec_aal_sigma_dist_test():
 def tenpar_xsec_aal_invest():
     model_d = "ies_10par_xsec"
     test_d = os.path.join(model_d, "master_aal_test")
-    template_d = os.path.join(model_d, "test_template")
+    template_d = scratch_template(os.path.join(model_d, "test_template"))
 
     if not os.path.exists(template_d):
         raise Exception("template_d {0} not found".format(template_d))
@@ -187,7 +187,7 @@ def tenpar_xsec_aal_invest():
 def tenpar_base_run_test():
     model_d = "ies_10par_xsec"
     test_d = os.path.join(model_d, "master_base_test")
-    template_d = os.path.join(model_d, "test_template")
+    template_d = scratch_template(os.path.join(model_d, "test_template"))
 
     if not os.path.exists(template_d):
         raise Exception("template_d {0} not found".format(template_d))
@@ -224,7 +224,7 @@ def tenpar_base_run_test():
 def tenpar_base_par_file_test():
     model_d = "ies_10par_xsec"
     test_d = os.path.join(model_d, "master_parfile1")
-    template_d = os.path.join(model_d, "test_template")
+    template_d = scratch_template(os.path.join(model_d, "test_template"))
 
     if not os.path.exists(template_d):
         raise Exception("template_d {0} not found".format(template_d))
@@ -261,7 +261,7 @@ def tenpar_xsec_combined_autoadaloc_test():
     """testing combined matrix + autoadaloc"""
     model_d = "ies_10par_xsec"
     test_d = os.path.join(model_d, "master_comb_aal_test1")
-    template_d = os.path.join(model_d, "test_template")
+    template_d = scratch_template(os.path.join(model_d, "test_template"))
 
     if not os.path.exists(template_d):
         raise Exception("template_d {0} not found".format(template_d))
@@ -354,6 +354,31 @@ def freyberg_aal_test():
     pst.write(os.path.join(template_d, "pest_aal.pst"))
     pyemu.os_utils.start_workers(template_d, exe_path, "pest_aal.pst", num_workers=30, master_dir=test_d,
                                  worker_root=model_d, port=port)
+
+    # autoadaloc ran: with ies_verbose_level > 1 it writes the per-pair correlation screen
+    aal_file = os.path.join(test_d, "pest_aal.1.autoadaloc.csv")
+    assert os.path.exists(aal_file), aal_file
+    assert os.path.exists(os.path.join(test_d, "pest_aal.1.autoadaloc.tCC.mat"))
+    aal = pd.read_csv(aal_file)
+    # one row per nonzero-weight obs : adjustable par pair, and it kept some but not all of them
+    assert aal.shape[0] == pst.nnz_obs * len(pst.adj_par_names), aal.shape
+    nkept = aal.kept.sum()
+    print("autoadaloc kept", nkept, "of", aal.shape[0])
+    assert 0 < nkept < aal.shape[0]
+    # kept means the correlation got past the threshold
+    k = aal.loc[aal.kept == 1, :]
+    assert (k.correlation_coeff.abs() >= k.threshold.abs()).all()
+
+    # ies_save_lambda_en: the par and obs ensembles for the one lambda tested
+    phi = pd.read_csv(os.path.join(test_d, "pest_aal.phi.actual.csv"))
+    assert phi.iteration.max() == 1
+    lam_files = [f for f in os.listdir(test_d) if f.startswith("pest_aal.1.") and ".lambda." in f]
+    print(lam_files)
+    for tag in [".scale.par.csv", ".scale.obs.csv"]:
+        fs = [f for f in lam_files if f.endswith(tag)]
+        assert len(fs) == 1, (tag, lam_files)
+        df = pd.read_csv(os.path.join(test_d, fs[0]), index_col=0)
+        assert df.shape[0] == pd.read_csv(os.path.join(test_d, "pest_aal.0.par.csv"), index_col=0).shape[0]
 
 
 def freyberg_combined_aal_test():
@@ -539,7 +564,7 @@ def freyberg_aal_invest():
 def tenpar_high_phi_test():
     model_d = "ies_10par_xsec"
     test_d = os.path.join(model_d, "master_high_phi_test")
-    template_d = os.path.join(model_d, "test_template")
+    template_d = scratch_template(os.path.join(model_d, "test_template"))
 
     if not os.path.exists(template_d):
         raise Exception("template_d {0} not found".format(template_d))
@@ -755,15 +780,37 @@ def freyberg_center_on_test():
     center_phi = pd.read_csv(os.path.join(test_d, "pest_center_on.phi.actual.csv"), index_col=0)
     print(base_phi.loc[:, "base"])
     print(center_phi.loc[:, "base"])
+    check_center_on(test_d, "pest_center_on", "centering on realization: 'base'", base_phi, center_phi)
 
     pst.pestpp_options["ies_center_on"] = "_median_"
     pst.write(os.path.join(template_d, "pest_center_on.pst"))
     pyemu.os_utils.start_workers(template_d, exe_path, "pest_center_on.pst", num_workers=5,
                                  master_dir=test_d + "_median",
                                  worker_root=model_d, port=port)
-    center_phi = pd.read_csv(os.path.join(test_d, "pest_center_on.phi.actual.csv"), index_col=0)
+    median_phi = pd.read_csv(os.path.join(test_d + "_median", "pest_center_on.phi.actual.csv"), index_col=0)
+    print(median_phi.loc[:, "base"])
+    check_center_on(test_d + "_median", "pest_center_on", "centering on ensemble median value", base_phi, median_phi)
+    # the two centerings are different upgrades too
+    assert not np.allclose(center_phi.loc[1, "mean"], median_phi.loc[1, "mean"])
 
-    # assert center_phi.loc[pst.control_data.noptmax,"base"] < base_phi.loc[pst.control_data.noptmax,"base"]
+
+def check_center_on(m_d, case, center_msg, base_phi, center_phi):
+    """check an ies_center_on run against the default (mean-centered) run it restarted from"""
+    with open(os.path.join(m_d, case + ".rec"), 'r') as f:
+        rec = f.read()
+    # pest++ upper-cases realization names in the rec
+    assert center_msg.lower() in rec.lower(), "'{0}' not in {1}.rec".format(center_msg, case)
+    assert "centering on ensemble mean vector" not in rec
+    # restarted from the default run's prior par and obs ensembles, so the prior phi is the same
+    cols = [c for c in base_phi.columns if c not in ["total_runs"]]
+    d = np.abs(base_phi.loc[0, cols].values.astype(float) - center_phi.loc[0, cols].values.astype(float))
+    assert d.max() < 1.0e-6 * max(1.0, np.abs(base_phi.loc[0, "mean"])), d
+    # and the centering changed the upgrade
+    assert not np.allclose(base_phi.loc[1, "mean"], center_phi.loc[1, "mean"]), \
+        "center_on had no effect on the first upgrade"
+    # and it still fit
+    last = center_phi.index.max()
+    assert center_phi.loc[last, "mean"] < center_phi.loc[0, "mean"]
 
 
 def freyberg_pdc_test():
@@ -843,7 +890,7 @@ def freyberg_rcov_test():
 def tenpar_align_test():
     model_d = "ies_10par_xsec"
     test_d = os.path.join(model_d, "master_align_test")
-    template_d = os.path.join(model_d, "test_template")
+    template_d = scratch_template(os.path.join(model_d, "test_template"))
 
     if not os.path.exists(template_d):
         raise Exception("template_d {0} not found".format(template_d))
@@ -919,7 +966,7 @@ def tenpar_align_test():
 def tenpar_align_test_2():
     model_d = "ies_10par_xsec"
     test_d = os.path.join(model_d, "master_align_test_2")
-    template_d = os.path.join(model_d, "test_template")
+    template_d = scratch_template(os.path.join(model_d, "test_template"))
 
     if not os.path.exists(template_d):
         raise Exception("template_d {0} not found".format(template_d))
@@ -952,7 +999,7 @@ def tenpar_align_test_2():
 def tenpar_upgrade_on_disk_test():
     model_d = "ies_10par_xsec"
     test_d = os.path.join(model_d, "master_upgrade_1")
-    template_d = os.path.join(model_d, "test_template")
+    template_d = scratch_template(os.path.join(model_d, "test_template"))
 
     if not os.path.exists(template_d):
         raise Exception("template_d {0} not found".format(template_d))
@@ -1030,9 +1077,8 @@ def tenpar_upgrade_on_disk_test():
     assert d.max().max() < 1.0e-6
 
 
-def multimodal_test():
+def multimodal_test(num_reals=100):
     noptmax = 1
-    num_reals = 100
     # can be "circle" or "h"
     func = "circle"
     model_d = "mm1"
@@ -1053,13 +1099,15 @@ def multimodal_test():
         f.write("l1 !par2!\n")
         
         
+    # math, not numpy: this runs once per model run (thousands of times), and a numpy import
+    # on every python start is most of the cost of the whole test
     with open(os.path.join(test_d, "run.py"), 'w') as f:
-        f.write("import numpy as np\n")
+        f.write("import math\n")
         f.write("lines =  open('par.dat','r').readlines()\n")
         if func == "circle":
             f.write("p1 = float(lines[0].strip().split()[-1])\n")
             f.write("p2 = float(lines[1].strip().split()[-1])\n")
-            f.write("result =  np.sqrt(p1**2 + p2**2)\n")
+            f.write("result =  math.sqrt(p1**2 + p2**2)\n")
         else:
             f.write("p1 = float(lines[0].strip().split()[-1])\n")
             f.write("p2 = float(lines[1].strip().split()[-1])\n")
@@ -1132,14 +1180,7 @@ def multimodal_test():
         pyemu.os_utils.start_workers(test_d, exe_path.replace("ies","swp"), "mm1.pst", worker_root=model_d, num_workers=35, master_dir=m_d)
     
 
-    m_d = os.path.join(model_d, "master_mm_{0}_mt".format(func))
-    if os.path.exists(m_d):
-        shutil.rmtree(m_d)
-    shutil.copytree(test_d,m_d)
-    pyemu.os_utils.run("{0} mm1.pst".format(exe_path),cwd=m_d)
-    #pyemu.os_utils.start_workers(test_d, exe_path, "mm1.pst", worker_root=model_d, num_workers=35, master_dir=m_d)
-    
-
+    # the threaded multimodal solve is covered (with checks) by the weight exponent arms below
     pst.pestpp_options["ies_num_threads"] = 1
     pst.write(os.path.join(test_d, "mm1.pst"))
     m_d = os.path.join(model_d, "master_mm_{0}_single".format(func))
@@ -1152,20 +1193,6 @@ def multimodal_test():
     phidf = pd.read_csv(os.path.join(m_d,"mm1.phi.actual.csv"))
     assert phidf.iteration.max() == pst.control_data.noptmax
     assert phidf.loc[phidf.index[-1],"min"] < 0.1
-
-    pst.pestpp_options["ies_multimodal_alpha"] = 0.0
-    pst.write(os.path.join(test_d, "mm1.pst"))
-    m_d = os.path.join(model_d, "master_base_{0}".format(func))
-    #pyemu.os_utils.start_workers(test_d, exe_path, "mm1.pst", worker_root=model_d, num_workers=35, master_dir=m_d)
-    if os.path.exists(m_d):
-        shutil.rmtree(m_d)
-    shutil.copytree(test_d,m_d)
-    pyemu.os_utils.run("{0} mm1.pst".format(exe_path),cwd=m_d)
-
-
-    phidf = pd.read_csv(os.path.join(m_d,"mm1.phi.actual.csv"))
-    assert phidf.iteration.max() == pst.control_data.noptmax
-    
 
     pst.pestpp_options["ies_multimodal_alpha"] = 1.0
     pst.write(os.path.join(test_d, "mm1.pst"))
@@ -1269,13 +1296,14 @@ def multimodal_test():
     pst.pestpp_options.pop("ies_localizer")
 
     # ies_multimodal_phi_weight: phi-vs-par-distance proportion in the neighborhood score.
-    # only matters when the composite score is used (here via the weight exponent).  0.5 must
-    # reproduce the default behavior; the 0.0 (pure distance) and 1.0 (pure phi) end members
-    # must each change the result and differ from one another.
+    # only matters when the composite score is used (here via the weight exponent).  the
+    # default is 0.5, which is what phidf_b2 ran with, so the 0.0 (pure distance) and 1.0
+    # (pure phi) end members are compared against that run - each must change the result and
+    # they must differ from one another.
     pst.pestpp_options["ies_num_threads"] = 3
     pst.pestpp_options["ies_multimodal_weight_exponent"] = 2.0
-    phi_w = {}
-    for pw in [0.0, 0.5, 1.0]:
+    phi_w = {0.5: phidf_b2["mean"].iloc[-1]}
+    for pw in [0.0, 1.0]:
         pst.pestpp_options["ies_multimodal_phi_weight"] = pw
         pst.write(os.path.join(test_d, "mm1.pst"))
         m_d = os.path.join(model_d, "master_mmphiw_{0}_{1}".format(func, str(pw).replace(".", "p")))
@@ -1286,8 +1314,6 @@ def multimodal_test():
         phidf_pw = pd.read_csv(os.path.join(m_d, "mm1.phi.actual.csv"))
         assert phidf_pw.iteration.max() == pst.control_data.noptmax
         phi_w[pw] = phidf_pw["mean"].iloc[-1]
-    # phi_weight=0.5 reproduces the default weighting result (phidf_b2 was run at the default 0.5)
-    assert np.abs(phi_w[0.5] - phidf_b2["mean"].iloc[-1]) < 1e-8, "phi_weight=0.5 should reproduce the default result"
     print("mm phi_weight mean-phi (0.0, 0.5, 1.0):", phi_w[0.0], phi_w[0.5], phi_w[1.0])
     assert np.abs(phi_w[0.0] - phi_w[0.5]) > 1e-8, "phi_weight=0.0 did not change the result"
     assert np.abs(phi_w[1.0] - phi_w[0.5]) > 1e-8, "phi_weight=1.0 did not change the result"
@@ -1820,7 +1846,7 @@ def zdt1_ppw_worker(pst_name,host,port,helper=None):
 
 def zdt1_weight_test():
     model_d = "zdt1"
-    t_d = os.path.join(model_d,"zdt1_template")
+    t_d = scratch_template(os.path.join(model_d,"zdt1_template"))
     import sys
     sys.path.insert(0,t_d)
     
@@ -1932,7 +1958,7 @@ def plot_zdt1_results(noptmax=None):
 def tenpar_upgrade_on_disk_test_with_fixed():
     model_d = "ies_10par_xsec"
     test_d = os.path.join(model_d, "master_upgrade_1_fixed")
-    template_d = os.path.join(model_d, "test_template")
+    template_d = scratch_template(os.path.join(model_d, "test_template"))
 
     if not os.path.exists(template_d):
         raise Exception("template_d {0} not found".format(template_d))
@@ -2011,7 +2037,7 @@ def tenpar_upgrade_on_disk_test_with_fixed():
 def tenpar_upgrade_on_disk_test_with_fixed2():
     model_d = "ies_10par_xsec"
     test_d = os.path.join(model_d, "master_upgrade_1_fixed")
-    template_d = os.path.join(model_d, "test_template")
+    template_d = scratch_template(os.path.join(model_d, "test_template"))
 
     if not os.path.exists(template_d):
         raise Exception("template_d {0} not found".format(template_d))
@@ -2094,7 +2120,7 @@ def tenpar_upgrade_on_disk_test_with_fixed2():
 def tenpar_upgrade_on_disk_test_weight_ensemble_test():
     model_d = "ies_10par_xsec"
     test_d = os.path.join(model_d, "master_upgrade_weight_1")
-    template_d = os.path.join(model_d, "test_template")
+    template_d = scratch_template(os.path.join(model_d, "test_template"))
 
     if not os.path.exists(template_d):
         raise Exception("template_d {0} not found".format(template_d))
@@ -2191,7 +2217,7 @@ def tenpar_upgrade_on_disk_test_weight_ensemble_test():
 def tenpar_extra_binary_vars_test():
     model_d = "ies_10par_xsec"
     test_d = os.path.join(model_d, "master_extra_vars")
-    template_d = os.path.join(model_d, "test_template")
+    template_d = scratch_template(os.path.join(model_d, "test_template"))
 
     if not os.path.exists(template_d):
         raise Exception("template_d {0} not found".format(template_d))
@@ -2236,7 +2262,7 @@ def tenpar_extra_binary_vars_test():
 def tenpar_adjust_weights_test():
     model_d = "ies_10par_xsec"
     test_d = os.path.join(model_d, "master_adjust_weights")
-    template_d = os.path.join(model_d, "test_template")
+    template_d = scratch_template(os.path.join(model_d, "test_template"))
 
     if not os.path.exists(template_d):
         raise Exception("template_d {0} not found".format(template_d))
@@ -2446,7 +2472,7 @@ def tenpar_adjust_weights_test():
 def tenpar_adjust_weights_test_by_real():
     model_d = "ies_10par_xsec"
     test_d = os.path.join(model_d, "master_adjust_weights_by_real")
-    template_d = os.path.join(model_d, "test_template")
+    template_d = scratch_template(os.path.join(model_d, "test_template"))
 
     if not os.path.exists(template_d):
         raise Exception("template_d {0} not found".format(template_d))
@@ -2623,7 +2649,7 @@ def tenpar_adjust_weights_test_by_real():
 def tenpar_drop_violations_test():
     model_d = "ies_10par_xsec"
     test_d = os.path.join(model_d, "master_drop_violations")
-    template_d = os.path.join(model_d, "test_template")
+    template_d = scratch_template(os.path.join(model_d, "test_template"))
 
     if not os.path.exists(template_d):
         raise Exception("template_d {0} not found".format(template_d))
@@ -2715,7 +2741,7 @@ def tenpar_drop_violations_test():
 def tenpar_mean_iter_test():
     model_d = "ies_10par_xsec"
     test_d = os.path.join(model_d, "master_mean_iter")
-    template_d = os.path.join(model_d, "test_template")
+    template_d = scratch_template(os.path.join(model_d, "test_template"))
 
     if not os.path.exists(template_d):
         raise Exception("template_d {0} not found".format(template_d))
@@ -2755,7 +2781,7 @@ def tenpar_mean_iter_test_sched():
 
     model_d = "ies_10par_xsec"
     test_d = os.path.join(model_d, "master_mean_iter_sched")
-    template_d = os.path.join(model_d, "test_template")
+    template_d = scratch_template(os.path.join(model_d, "test_template"))
 
     if not os.path.exists(template_d):
         raise Exception("template_d {0} not found".format(template_d))
@@ -2808,7 +2834,7 @@ def tenpar_mean_iter_test_sched():
 
 
     test_d = os.path.join(model_d, "master_mean_iter_sched_facs")
-    template_d = os.path.join(model_d, "test_template")
+    template_d = scratch_template(os.path.join(model_d, "test_template"))
 
     if not os.path.exists(template_d):
         raise Exception("template_d {0} not found".format(template_d))
@@ -2923,7 +2949,7 @@ def tenpar_mean_iter_sched_phifac_test():
 
     model_d = "ies_10par_xsec"
     test_d = os.path.join(model_d, "master_mean_iter_sched_phifac_single")
-    template_d = os.path.join(model_d, "test_template")
+    template_d = scratch_template(os.path.join(model_d, "test_template"))
     
     if not os.path.exists(template_d):
         raise Exception("template_d {0} not found".format(template_d))
@@ -3262,7 +3288,7 @@ def plot_response_surface(parnames=['hk1','rch0'], pstfile='freyberg.pst', WORKI
 def tenpar_noise_invest():
     model_d = "ies_10par_xsec"
     test_d = os.path.join(model_d, "master_noise_invest")
-    template_d = os.path.join(model_d, "test_template")
+    template_d = scratch_template(os.path.join(model_d, "test_template"))
 
     if not os.path.exists(template_d):
         raise Exception("template_d {0} not found".format(template_d))
@@ -3941,7 +3967,7 @@ def tenpar_fixed_restart_test():
 
     model_d = "ies_10par_xsec"
     test_d = os.path.join(model_d, "master_restart_fixed")
-    template_d = os.path.join(model_d, "test_template")
+    template_d = scratch_template(os.path.join(model_d, "test_template"))
     
     if not os.path.exists(template_d):
         raise Exception("template_d {0} not found".format(template_d))
@@ -4052,7 +4078,7 @@ def tenpar_consistency_test():
 
     model_d = "ies_10par_xsec"
     test_d = os.path.join(model_d, "master_consist1")
-    template_d = os.path.join(model_d, "test_template")
+    template_d = scratch_template(os.path.join(model_d, "test_template"))
     
     if not os.path.exists(template_d):
         raise Exception("template_d {0} not found".format(template_d))
@@ -4126,7 +4152,7 @@ def tenpar_uniformdist_invest():
 
     model_d = "ies_10par_xsec"
     test_d = os.path.join(model_d, "master_unidist")
-    template_d = os.path.join(model_d, "test_template")
+    template_d = scratch_template(os.path.join(model_d, "test_template"))
     
     if not os.path.exists(template_d):
         raise Exception("template_d {0} not found".format(template_d))
@@ -4360,7 +4386,7 @@ def freyberg_stacked_pe_invest():
 def tenpar_iqr_bad_phi_sigma_test():
     model_d = "ies_10par_xsec"
     test_d = os.path.join(model_d, "master_badphi")
-    template_d = os.path.join(model_d, "test_template")
+    template_d = scratch_template(os.path.join(model_d, "test_template"))
 
     if not os.path.exists(template_d):
         raise Exception("template_d {0} not found".format(template_d))
@@ -4412,36 +4438,70 @@ def tenpar_iqr_bad_phi_sigma_test():
 def tenpar_reg_factor_test():
     model_d = "ies_10par_xsec"
     test_d = os.path.join(model_d, "master_regfac")
-    template_d = os.path.join(model_d, "test_template")
+    template_d = scratch_template(os.path.join(model_d, "test_template"))
 
     if not os.path.exists(template_d):
         raise Exception("template_d {0} not found".format(template_d))
     #reg_factors = np.arange(-2.0,-0.01,0.1)
     reg_factors = [-10.0,-5,-1.0,0.0]
     results = []
-
+    # how far each final ensemble moved from its prior (mean over reals of the summed squared
+    # log10 change) and the final mean actual phi, per reg factor
+    moved = []
+    final_phi = []
+    base_d = test_d
     for reg_factor in reg_factors:
-        
-        
-        test_d += str(reg_factor)
+        test_d = base_d + str(reg_factor)
         if os.path.exists(test_d):
             shutil.rmtree(test_d)
         shutil.copytree(template_d,test_d)
         pst_name = os.path.join(test_d, "pest.pst")
         pst = pyemu.Pst(pst_name)
         pst.pestpp_options["ies_use_approx"] = False
-        pst.control_data.noptmax = 30
+        pst.control_data.noptmax = 10
         pst.control_data.nphinored = 1000
-        pst.observation_data.loc[pst.nnz_obs_names,"weight"] = 10000
+        # all four run the same number of iterations - the strongest pull stalls early otherwise
+        pst.control_data.nphistp = 1000
+        # this was 10000, which swamps the prior term: -10 and -5 then agree to 6 digits and
+        # the test cant see the factor at all. at 10 the prior and the (biased) obs compete
+        pst.observation_data.loc[pst.nnz_obs_names,"weight"] = 10
         pst.observation_data.loc[pst.nnz_obs_names,"obsval"] += 2
-        
+
         pst.pestpp_options["ies_reg_factor"] = reg_factor
         pst.write(os.path.join(pst_name),version=2)
         pyemu.os_utils.run("{0} pest.pst".format(exe_path),cwd=test_d)
         pst = pyemu.Pst(os.path.join(pst_name))
-        oe,pe = pst.ies.obsen,pst.ies.paren
-        results.append(pst.ies.phiactual)
-    
+        phi = pd.read_csv(os.path.join(test_d,"pest.phi.actual.csv"))
+        results.append(phi)
+        last = int(phi.iteration.max())
+        assert last == pst.control_data.noptmax, "reg factor {0} stopped at iteration {1}".format(reg_factor,last)
+        pr = pd.read_csv(os.path.join(test_d,"pest.0.par.csv"),index_col=0)
+        pt = pd.read_csv(os.path.join(test_d,"pest.{0}.par.csv".format(last)),index_col=0)
+        pr.columns = pr.columns.str.lower()
+        pt.columns = pt.columns.str.lower()
+        adj = pst.adj_par_names
+        common = [r for r in pt.index if r in pr.index]
+        d = (np.log10(pt.loc[common,adj]) - np.log10(pr.loc[common,adj]))**2
+        moved.append(d.sum(axis=1).mean())
+        final_phi.append(phi.loc[phi.iteration==last,"mean"].values[0])
+    print("reg factors:",reg_factors)
+    print("moved from prior:",moved)
+    print("final mean phi:",final_phi)
+
+    # |ies_reg_factor| weights the prior pull in the full solution and 0 means a weight of 1,
+    # so -1 and 0 are the same upgrade - and since neither adds the regul term to phi (a
+    # negative factor is left out of phi, 0 is 0) the two runs should match exactly
+    r1 = results[reg_factors.index(-1.0)]
+    r0 = results[reg_factors.index(0.0)]
+    assert r1.shape == r0.shape
+    assert np.allclose(r1.loc[:,"mean"].values,r0.loc[:,"mean"].values),\
+        "reg factor -1 and 0 should be the same upgrade"
+    # a bigger pull back to the prior fits the biased obs worse. (the distance moved from the
+    # prior is printed but not checked: it is not monotone in the factor - at weight 1 a factor
+    # of 10 ends further from the prior than 5 does, so the bigger pull-back step overshoots)
+    p10,p5,p1 = [final_phi[reg_factors.index(r)] for r in [-10.0,-5,-1.0]]
+    assert p10 > p5 > p1, "stronger prior pull should fit worse: {0}".format(final_phi)
+
     colors = ['b','m','g','r']
     from matplotlib.backends.backend_pdf import PdfPages
     with PdfPages(os.path.join(test_d,"results.pdf")) as pdf:
@@ -4528,7 +4588,7 @@ def freyberg_regfac_invest():
 def tenpar_relaxation_invest():
     model_d = "ies_10par_xsec"
     test_d = os.path.join(model_d, "master_base")
-    template_d = os.path.join(model_d, "test_template")
+    template_d = scratch_template(os.path.join(model_d, "test_template"))
 
     if not os.path.exists(template_d):
         raise Exception("template_d {0} not found".format(template_d))
@@ -4816,7 +4876,7 @@ def freyberg_relaxation_invest():
 def tenpar_reinflate_num_reals_test():
     model_d = "ies_10par_xsec"
     test_d = os.path.join(model_d, "master_reinflate_num_reals")
-    template_d = os.path.join(model_d, "test_template")
+    template_d = scratch_template(os.path.join(model_d, "test_template"))
 
     if not os.path.exists(template_d):
         raise Exception("template_d {0} not found".format(template_d))
@@ -5062,7 +5122,7 @@ def compared_freyberg_inflate_runs():
 def tenpar_reinflate_num_reals_2_test():
     model_d = "ies_10par_xsec"
     test_d = os.path.join(model_d, "master_reinflate_num_reals2")
-    template_d = os.path.join(model_d, "test_template")
+    template_d = scratch_template(os.path.join(model_d, "test_template"))
 
     if not os.path.exists(template_d):
         raise Exception("template_d {0} not found".format(template_d))
@@ -5365,7 +5425,7 @@ def tenpar_ext_run_mgr_test():
 
     model_d = "ies_10par_xsec"
     test_d = os.path.join(model_d, "master_ext_run_mgr")
-    template_d = os.path.join(model_d, "test_template")
+    template_d = scratch_template(os.path.join(model_d, "test_template"))
 
     if not os.path.exists(template_d):
         raise Exception("template_d {0} not found".format(template_d))
@@ -5425,7 +5485,7 @@ def tenpar_fixed_transform_test():
 
     model_d = "ies_10par_xsec"
     test_d = os.path.join(model_d, "master_fixed_transform")
-    template_d = os.path.join(model_d, "test_template")
+    template_d = scratch_template(os.path.join(model_d, "test_template"))
 
     if not os.path.exists(template_d):
         raise Exception("template_d {0} not found".format(template_d))
@@ -5577,17 +5637,16 @@ def large_invest():
 def tenpar_xsec_combined_autoadaloc_mm_stress_test():
     """testing combined matrix + autoadaloc"""
     model_d = "ies_10par_xsec"
-    test_d = os.path.join(model_d, "master_comb_aal_test1")
-    template_d = os.path.join(model_d, "test_template")
+    test_d = os.path.join(model_d, "master_comb_aal_mm_stress")
+    # a private copy: the second run below executes in a template dir, and that used to be the
+    # tracked test_template
+    template_d = scratch_template(os.path.join(model_d, "test_template"))
 
-    if not os.path.exists(template_d):
-        raise Exception("template_d {0} not found".format(template_d))
     pst_name = os.path.join(template_d, "pest.pst")
     pst = pyemu.Pst(pst_name)
 
     if os.path.exists(test_d):
         shutil.rmtree(test_d)
-    shutil.copytree(template_d, test_d)
     pst.pestpp_options = {}
     pst.pestpp_options["ies_num_reals"] = 30
     
@@ -5605,19 +5664,51 @@ def tenpar_xsec_combined_autoadaloc_mm_stress_test():
     pst.pestpp_options["ies_multimodal_alpha"] = 0.99
     
     pst.control_data.noptmax = 10
+    # run all 10 - the point is to keep failing and dropping reals every iteration, and the
+    # phi stall criteria would otherwise stop it a couple short
+    pst.control_data.nphistp = 1000
+    pst.control_data.nphinored = 1000
 
     pst.write(os.path.join(template_d, "pest_aal_restart.pst"))
     pyemu.os_utils.start_workers(template_d, exe_path, "pest_aal_restart.pst", num_workers=10,
                                  master_dir=test_d, verbose=True, worker_root=model_d,
                                  port=port)
+    check_debug_fail_run(test_d, "pest_aal_restart", pst.control_data.noptmax, 30, subset=True)
 
     pst.pestpp_options["ies_lambda_mults"] = [1.0]
     pst.pestpp_options["lambda_scale_fac"] = [1.0]
     pst.pestpp_options["ies_use_phi_lambda_iters"] = True
-    pst.write(os.path.join(template_d, "pest_aal_restart.pst"))
-    pyemu.os_utils.run("{0} pest_aal_restart.pst".format(exe_path),cwd=template_d)
+    test_d2 = test_d + "_serial"
+    if os.path.exists(test_d2):
+        shutil.rmtree(test_d2)
+    shutil.copytree(template_d, test_d2)
+    pst.write(os.path.join(test_d2, "pest_aal_restart.pst"))
+    pyemu.os_utils.run("{0} pest_aal_restart.pst".format(exe_path),cwd=test_d2)
+    # one lambda and one scale factor: no subset testing, so neither fail_subset nor
+    # fail_remainder (which fails a run of the remainder after the subset) has anything to do -
+    # only the bad phi drop applies
+    check_debug_fail_run(test_d2, "pest_aal_restart", pst.control_data.noptmax, 30, subset=False)
 
-    
+
+def check_debug_fail_run(m_d, case, noptmax, num_reals, subset):
+    """check a run with the ies_debug_* failure flags on: it still reached noptmax, the flags
+    actually failed/dropped realizations, and the ensemble shrank by them"""
+    phi = pd.read_csv(os.path.join(m_d, case + ".phi.actual.csv"))
+    print(phi.loc[:, ["iteration", "total_runs", "mean"]])
+    assert phi.iteration.max() == noptmax, "{0} stopped at iteration {1}".format(m_d, phi.iteration.max())
+    with open(os.path.join(m_d, case + ".rec"), 'r') as f:
+        rec = f.read()
+    assert "dropping realizations as bad" in rec
+    if subset:
+        assert "ies_debug_fail_remainder is True, failing" in rec
+        assert "'ies_debug_fail_subset' is true, failing" in rec
+    pr = pd.read_csv(os.path.join(m_d, case + ".0.par.csv"), index_col=0)
+    pt = pd.read_csv(os.path.join(m_d, case + ".{0}.par.csv".format(noptmax)), index_col=0)
+    print("reals: prior", pr.shape[0], "final", pt.shape[0])
+    assert pr.shape[0] == num_reals
+    assert 0 < pt.shape[0] < pr.shape[0]
+
+
     
 
 

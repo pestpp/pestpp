@@ -117,9 +117,17 @@ def _reset_master_dir(model_d, name):
     return m_d
 
 
-def _run_sqp_parallel(t_d, model_d, pst_name, m_d, port, num_workers=8):
-    pyemu.os_utils.start_workers(t_d, exe_path, pst_name, num_workers=num_workers, master_dir=m_d,
-                                 worker_root=model_d, port=port)
+def _run_sqp_master(t_d, pst_name, m_d):
+    """copy the work dir to the master dir and run pestpp-sqp there SERIALLY.
+
+    the rosenbrock model takes ~20 ms a run, so on panther nearly all the time went to
+    run-manager round trips (the convergence test was 8 min in ci). serial runs the same
+    sqp code on the same seed; only sqp_preemption_screening_test still needs panther,
+    because it needs runs in flight."""
+    if os.path.exists(m_d):
+        shutil.rmtree(m_d)
+    shutil.copytree(t_d, m_d)
+    pyemu.os_utils.run("{0} {1}".format(exe_path, pst_name), cwd=m_d)
 
 def basic_sqp_init_test():
     # verify the initial BASE par/rei
@@ -182,7 +190,7 @@ def basic_sqp_iter_test():
     pst.write(os.path.join(w_d, pst_name))
 
     m_d = _reset_master_dir("rosenbrock", "master_iter")
-    _run_sqp_parallel(w_d, "rosenbrock", pst_name, m_d, port + 1)
+    _run_sqp_master(w_d, pst_name, m_d)
 
     #check iter-specific output files
     for i in range(0, pst.control_data.noptmax + 1):
@@ -221,7 +229,7 @@ def basic_sqp_direction_test():
         pst.write(os.path.join(w_d, pst_name))
 
         m_d = _reset_master_dir("rosenbrock", "master_dir_" + label)
-        _run_sqp_parallel(w_d, "rosenbrock", pst_name, m_d, port + 2)
+        _run_sqp_master(w_d, pst_name, m_d)
 
         _, rec_text = _read_rec(m_d, pst_name)
         # registry summary emits the canonical uppercase tag and a std::to_string double
@@ -309,7 +317,7 @@ def basic_sqp_rosenbrock_chance_test():
         os.chdir(cwd)
 
     m_d = _reset_master_dir("rosenbrock", "master_" + case_name)
-    _run_sqp_parallel(w_d, "rosenbrock", pst_name, m_d, port + 6)
+    _run_sqp_master(w_d, pst_name, m_d)
 
     base = os.path.splitext(pst_name)[0]
     assert os.path.exists(os.path.join(m_d, base + ".1.base.par")), "iter-1 base.par missing after rosenbrock chance run"
@@ -356,7 +364,7 @@ def basic_sqp_rosenbrock_chance_test():
         os.chdir(cwd)
 
     m_d_all = _reset_master_dir("rosenbrock", "master_" + case_name + "_all")
-    _run_sqp_parallel(w_d, "rosenbrock", pst_name_all, m_d_all, port + 7)
+    _run_sqp_master(w_d, pst_name_all, m_d_all)
 
     base_all = os.path.splitext(pst_name_all)[0]
     assert os.path.exists(os.path.join(m_d_all, base_all + ".1.base.par")), "iter-1 base.par missing after ALL chance-points run"
@@ -488,7 +496,7 @@ def basic_sqp_rosenbrock_chance_test():
 #     pst.write(os.path.join(t_d, pst_name), version=2)
 
 #     m_d = _reset_master_dir(model_d, "master_sqp_chance")
-#     _run_sqp_parallel(t_d, model_d, pst_name, m_d, port + 5)
+#     _run_sqp_master(t_d, pst_name, m_d)
 
 #     _, rec_text = _read_rec(m_d, pst_name)
 #     base = os.path.splitext(pst_name)[0]
@@ -536,7 +544,7 @@ def basic_sqp_bounds_test():
     pst.write(os.path.join(w_d, pst_name))
 
     m_d = _reset_master_dir("rosenbrock", "master_bounds")
-    _run_sqp_parallel(w_d, "rosenbrock", pst_name, m_d, port + 8)
+    _run_sqp_master(w_d, pst_name, m_d)
 
     cand_csv = os.path.join(m_d, base + ".1.dv_candidates.csv")
     assert os.path.exists(cand_csv), "dv_candidates.csv missing after iter 1: {0}".format(cand_csv)
@@ -592,7 +600,7 @@ def basic_sqp_hessian_test():
         pst.write(os.path.join(w_d, pst_name))
 
         m_d = _reset_master_dir("rosenbrock", "master_hess_" + label)
-        _run_sqp_parallel(w_d, "rosenbrock", pst_name, m_d, port + 9)
+        _run_sqp_master(w_d, pst_name, m_d)
 
         for i in range(0, pst.control_data.noptmax + 1):
             f = os.path.join(m_d, "{0}.{1}.par.csv".format(base, i))

@@ -439,24 +439,13 @@ def freyberg_dist_local_invest():
 
 
 def tenpar_localize_how_test():
-    """tenpar local 1"""
+    """tenpar localize_how par: localizers that change nothing match an unlocalized run, and
+    zeroed pars stay at the prior"""
     model_d = "ies_10par_xsec"
     test_d = os.path.join(model_d, "master_localize_how_test")
-    template_d = os.path.join(model_d, "test_template")
-    if not os.path.exists(template_d):
-        raise Exception("template_d {0} not found".format(template_d))
-    if os.path.exists(test_d):
-        shutil.rmtree(test_d)
-    # shutil.copytree(template_d, test_d)
+    template_d = scratch_template(os.path.join(model_d, "test_template"))
     pst_name = os.path.join(template_d, "pest.pst")
     pst = pyemu.Pst(pst_name)
-
-    # mat = pyemu.Matrix.from_names(pst.nnz_obs_names,pst.adj_par_names).to_dataframe()
-    mat = pyemu.Matrix.from_names(["head"], ["k"]).to_dataframe()
-    mat.loc[:, :] = 1.0
-    # mat.iloc[0,:] = 1
-    mat = pyemu.Matrix.from_dataframe(mat)
-    mat.to_ascii(os.path.join(template_d, "localizer.mat"))
 
     cov = pyemu.Cov.from_parameter_data(pst)
     pe = pyemu.ParameterEnsemble.from_gaussian_draw(pst=pst, cov=cov, num_reals=10)
@@ -468,79 +457,100 @@ def tenpar_localize_how_test():
 
     pst.pestpp_options = {}
     pst.pestpp_options["ies_num_reals"] = 10
-    pst.pestpp_options["ies_localizer"] = "localizer.mat"
     pst.pestpp_options["ies_lambda_mults"] = 1.0
     pst.pestpp_options["lambda_scale_fac"] = 1.0
     pst.pestpp_options["ies_subset_size"] = 11
     pst.pestpp_options["ies_par_en"] = "par_local.csv"
     pst.pestpp_options["ies_obs_en"] = "obs_local.csv"
-    #pst.pestpp_options["ies_localize_how"] = "o"
-    #pst.pestpp_options["ies_verbose_level"] = 3
-    #pst.control_data.noptmax = 3
-
-    # pst.pestpp_options["ies_verbose_level"] = 3
-    #pst_name = os.path.join(template_d, "pest_local_o.pst")
-    #pst.write(pst_name)
-    #pyemu.os_utils.start_workers(template_d, exe_path, "pest_local_o.pst", num_workers=10,
-    #                            master_dir=test_d+"_o", verbose=True, worker_root=model_d,
-    #                            port=port)
-    #phi_df1 = pd.read_csv(os.path.join(test_d+"_o", "pest_local_o.phi.meas.csv"))
-
-    pst.pestpp_options["ies_localize_how"] = "p"
-    pst.write(os.path.join(template_d, "pest_local_p.pst"))
-    pyemu.os_utils.start_workers(template_d, exe_path, "pest_local_p.pst", num_workers=10,
-                                master_dir=test_d + "_p", verbose=True, worker_root=model_d,
-                                port=port)
-    phi_df2 = pd.read_csv(os.path.join(test_d + "_p", "pest_local_p.phi.meas.csv"))
-    #diff = phi_df1 - phi_df2
-    #print(diff.max().max())
-
-    # plt.plot(phi_df1.total_runs, phi_df1.loc[:, "mean"], label="local")
-    # plt.plot(phi_df2.total_runs, phi_df2.loc[:, "mean"], label="full")
-    # plt.legend()
-    # plt.savefig(os.path.join(test_d+"_p", "local_test.pdf"))
-    #assert diff.max().max() == 0
-
-    mat = pyemu.Matrix.from_names(pst.nnz_obs_names,pst.adj_par_names).to_dataframe()
-    mat.loc[:, :] = 1.0
-    # mat.iloc[0,:] = 1
-    mat = pyemu.Matrix.from_dataframe(mat)
-    mat.to_ascii(os.path.join(template_d, "localizer.mat"))
-
-    pst.pestpp_options["ies_localize_how"] = "p"
     pst.control_data.noptmax = 2
-    pst.write(os.path.join(template_d, "pest_local_p.pst"))
-    pyemu.os_utils.start_workers(template_d, exe_path, "pest_local_p.pst", num_workers=10,
-                                master_dir=test_d + "_p", verbose=True, worker_root=model_d,
-                                port=port)
-    mat = pyemu.Matrix.from_names(pst.nnz_obs_names,pst.adj_par_names).to_dataframe()
+
+    def run(tag, mat=None, approx=False):
+        opts = pst.pestpp_options
+        opts.pop("ies_localizer", None)
+        opts.pop("ies_localize_how", None)
+        opts["ies_use_approx"] = approx
+        if mat is not None:
+            pyemu.Matrix.from_dataframe(mat).to_ascii(os.path.join(template_d, "localizer_{0}.mat".format(tag)))
+            opts["ies_localizer"] = "localizer_{0}.mat".format(tag)
+            opts["ies_localize_how"] = "p"
+        case = "pest_{0}".format(tag)
+        pst.write(os.path.join(template_d, case + ".pst"))
+        m_d = test_d + "_" + tag
+        pyemu.os_utils.start_workers(template_d, exe_path, case + ".pst", num_workers=10,
+                                     master_dir=m_d, verbose=True, worker_root=model_d,
+                                     port=port)
+        phi = pd.read_csv(os.path.join(m_d, case + ".phi.meas.csv"))
+        assert phi.iteration.max() == pst.control_data.noptmax, (tag, phi.iteration.max())
+        pr = pd.read_csv(os.path.join(m_d, case + ".0.par.csv"), index_col=0)
+        pt = pd.read_csv(os.path.join(m_d, case + ".{0}.par.csv".format(pst.control_data.noptmax)), index_col=0)
+        pr.columns = pr.columns.str.lower()
+        pt.columns = pt.columns.str.lower()
+        return phi, pr, pt
+
+    def same(a, b, tag):
+        phi_a, _, pt_a = a
+        phi_b, _, pt_b = b
+        assert phi_a.shape == phi_b.shape, tag
+        d = np.abs(phi_a.loc[:, "mean"].values - phi_b.loc[:, "mean"].values)
+        print(tag, "phi diff", d.max())
+        assert d.max() < 1.0e-6 * phi_a.loc[:, "mean"].abs().max(), (tag, d)
+        d = (np.log10(pt_a) - np.log10(pt_b.loc[pt_a.index, pt_a.columns])).abs().max().max()
+        print(tag, "par diff", d)
+        assert d < 1.0e-6, (tag, d)
+
+    def stayed(res, pnames, tag):
+        _, pr, pt = res
+        for p in pnames:
+            d = (pt.loc[:, p] - pr.loc[pt.index, p]).abs().max()
+            assert d < 1.0e-6 * max(1.0, pr.loc[:, p].abs().max()), (tag, p, d)
+
+    def moved(res, pnames, tag):
+        _, pr, pt = res
+        for p in pnames:
+            d = (pt.loc[:, p] - pr.loc[pt.index, p]).abs().max()
+            assert d > 1.0e-3, (tag, p, d)
+
+    adj = pst.adj_par_names
+    nolocal = run("nolocal")
+
+    # a 1x1 group localizer, obs group "head" to par group "k": every adjustable par is in k,
+    # so this is one local solve over all of them - the same as no localizer at all
+    mat = pyemu.Matrix.from_names(["head"], ["k"]).to_dataframe()
     mat.loc[:, :] = 1.0
-    mat.iloc[0,1:] = 0
-    mat.iloc[1,:] = np.arange(mat.shape[1]) / mat.shape[1]
-    mat.iloc[:2,:] = 1
-    mat.iloc[:,-1] = 0
+    same(nolocal, run("group1x1", mat), "group1x1")
+
+    # an all-ones obs x par localizer solves each par on its own. with the approx solution
+    # that is the same as the global solve; the full solution factors the prior term over the
+    # pars in each solve, so it is not (that is expected, see ies_localizer_combine_common)
+    mat = pyemu.Matrix.from_names(pst.nnz_obs_names, adj).to_dataframe()
+    mat.loc[:, :] = 1.0
+    same(run("nolocal_approx", approx=True), run("allones_approx", mat, approx=True), "allones_approx")
+    res = run("allones", mat)
+    moved(res, adj, "allones")
+
+    # a mixed localizer with the last par's column zeroed: that par cant move, the rest do
+    mat = pyemu.Matrix.from_names(pst.nnz_obs_names, adj).to_dataframe()
+    mat.loc[:, :] = 1.0
+    mat.iloc[0, 1:] = 0
+    mat.iloc[1, :] = np.arange(mat.shape[1]) / mat.shape[1]
+    mat.iloc[:2, :] = 1
+    mat.iloc[:, -1] = 0
     print(mat)
-    mat = pyemu.Matrix.from_dataframe(mat)
-    mat.to_ascii(os.path.join(template_d, "localizer.mat"))
-    pst.control_data.noptmax = 2
-    par = pst.parameter_data
+    res = run("mixed", mat)
+    stayed(res, adj[-1:], "mixed")
+    moved(res, adj[:-1], "mixed")
 
-    pst.write(os.path.join(template_d, "pest_local_p.pst"))
-    pyemu.os_utils.start_workers(template_d, exe_path, "pest_local_p.pst", num_workers=10,
-                                master_dir=test_d + "_p", verbose=True, worker_root=model_d,
-                                port=port)
-    
-    par.loc[pst.adj_par_names[:2],"pargp"] = "test_group"
-    adj_groups = par.loc[pst.adj_par_names,"pargp"].unique()
-    mat = pyemu.Matrix.from_names(pst.nnz_obs_names,adj_groups).to_dataframe()
+    # a par group localizer with the first group zeroed
+    par = pst.parameter_data
+    par.loc[adj[:2], "pargp"] = "test_group"
+    adj_groups = par.loc[adj, "pargp"].unique()
+    assert adj_groups[0] == "test_group"
+    mat = pyemu.Matrix.from_names(pst.nnz_obs_names, adj_groups).to_dataframe()
     mat.loc[:, :] = 0.1
-    mat.iloc[:,0] = 0.0
-    mat = pyemu.Matrix.from_dataframe(mat)
-    mat.to_ascii(os.path.join(template_d, "localizer.mat"))
-    pst.write(os.path.join(template_d, "pest_local_p.pst"))
-    pyemu.os_utils.start_workers(template_d, exe_path, "pest_local_p.pst", num_workers=10,
-                                master_dir=test_d + "_p", verbose=True, worker_root=model_d,
-                                port=port)
+    mat.iloc[:, 0] = 0.0
+    res = run("pargroup", mat)
+    stayed(res, adj[:2], "pargroup")
+    moved(res, adj[2:], "pargroup")
 
     #pst.pestpp_options["ies_localize_how"] = "o"
     #pst.control_data.noptmax = 2
@@ -691,7 +701,7 @@ def tenpar_tied_test():
     """tenpar tied test"""
     model_d = "ies_10par_xsec"
     test_d = os.path.join(model_d, "master_tied_test")
-    template_d = os.path.join(model_d, "test_template")
+    template_d = scratch_template(os.path.join(model_d, "test_template"))
     if not os.path.exists(template_d):
         raise Exception("template_d {0} not found".format(template_d))
     if os.path.exists(test_d):
@@ -790,7 +800,7 @@ def tenpar_by_vars_test():
     """tenpar vars test"""
     model_d = "ies_10par_xsec"
     test_d = os.path.join(model_d, "master_vars_test")
-    template_d = os.path.join(model_d, "test_template")
+    template_d = scratch_template(os.path.join(model_d, "test_template"))
     if not os.path.exists(template_d):
         raise Exception("template_d {0} not found".format(template_d))
     if os.path.exists(test_d):
@@ -869,7 +879,7 @@ def tenpar_xsec_autoadaloc_test():
     """testing the CC calculations made by autoadaloc"""
     model_d = "ies_10par_xsec"
     test_d = os.path.join(model_d, "master_aal_test")
-    template_d = os.path.join(model_d, "test_template")
+    template_d = scratch_template(os.path.join(model_d, "test_template"))
 
     if not os.path.exists(template_d):
         raise Exception("template_d {0} not found".format(template_d))

@@ -295,170 +295,103 @@ def chance_consistency_test():
     assert d1 < 1.e-5
     assert d2 < 1.e-5
     
+def _fail_stack_runs(generator):
+    """chance constraints with stacks under the ies_debug_fail_* flags, then a restart from
+    the nested par/obs stacks the first run saved. runs once with "de" and once with "pso".
+
+    each block gets its own master dir so the checks can look at every run, not just the last
+    """
+    results = {}
+    blocks = [("remainder", "ies_debug_fail_remainder", "all", 5),
+              ("subset", "ies_debug_fail_subset", "all", 5),
+              ("subset_single", "ies_debug_fail_subset", "single", 1000)]
+    for tag, flag, chance_points, recalc in blocks:
+        t_d = mou_suite_helper.setup_problem("zdt1", additive_chance=True, risk_obj=False)
+        pst = pyemu.Pst(os.path.join(t_d, "zdt1.pst"))
+        pst.pestpp_options["opt_chance_points"] = chance_points
+        pst.pestpp_options["opt_recalc_chance_every"] = recalc
+        pst.pestpp_options["opt_stack_size"] = 10
+        pst.pestpp_options["mou_generator"] = generator
+        pst.pestpp_options["mou_population_size"] = 30
+        pst.pestpp_options[flag] = True
+        pst.pestpp_options["opt_risk"] = 0.95
+        pst.control_data.noptmax = 4
+        pst.write(os.path.join(t_d, "zdt1.pst"))
+        m1 = os.path.join("mou_tests", "zdt1_{0}_master_fail_{1}".format(generator, tag))
+        pyemu.os_utils.start_workers(t_d, exe_path, "zdt1.pst", 35, worker_root="mou_tests",
+                                     master_dir=m1, verbose=True, port=port)
+        results[tag] = m1
+        _check_fail_run(m1, flag, pst.control_data.noptmax)
+        if chance_points != "all":
+            continue
+
+        dp_file = os.path.join(m1, "zdt1.0.nested.par_stack.csv")
+        dp = pd.read_csv(dp_file, index_col=0)
+        op_file = os.path.join(m1, "zdt1.0.nested.obs_stack.csv")
+        op = pd.read_csv(op_file, index_col=0)
+        print(dp.shape, op.shape)
+        assert dp.shape[0] == op.shape[0]
+
+        shutil.copy2(dp_file, os.path.join(t_d, "par_stack.csv"))
+        shutil.copy2(op_file, os.path.join(t_d, "obs_stack.csv"))
+        pst.pestpp_options["opt_par_stack"] = "par_stack.csv"
+        pst.pestpp_options["opt_obs_stack"] = "obs_stack.csv"
+        pst.control_data.noptmax = 2
+        pst.write(os.path.join(t_d, "zdt1.pst"))
+        m2 = m1 + "_restart"
+        pyemu.os_utils.start_workers(t_d, exe_path, "zdt1.pst", 35, worker_root="mou_tests",
+                                     master_dir=m2, verbose=True, port=port)
+        results[tag + "_restart"] = m2
+        _check_fail_run(m2, flag, pst.control_data.noptmax)
+
+        # the restart used the stacks it was given rather than rerunning them: both files were
+        # loaded, no nested stack runs were made at generation 0 (so no nested stack file),
+        # and the stack it saved is made of the realizations in the nested file
+        with open(os.path.join(m2, "zdt1.log"), 'r') as f:
+            log = f.read()
+        assert "loading par stack from csv file: par_stack.csv" in log
+        assert "loading obs stack from csv file: obs_stack.csv" in log
+        assert not os.path.exists(os.path.join(m2, "zdt1.0.nested.par_stack.csv")),\
+            "restart reran the gen 0 stack runs"
+        nested_reals = set(dp.index.map(lambda x: str(x).lower().split("||")[0]))
+        sp = pd.read_csv(os.path.join(m2, "zdt1.0.par_stack.csv"), index_col=0)
+        restart_reals = set(sp.index.map(lambda x: str(x).lower()))
+        assert restart_reals.issubset(nested_reals), restart_reals - nested_reals
+    return results
+
+
+def _check_fail_run(m_d, flag, noptmax):
+    """the debug fail flag actually failed runs, the failures were handled, and every
+    generation still ran and left feasible members"""
+    with open(os.path.join(m_d, "zdt1.rec"), 'r') as f:
+        rec = f.read()
+    # the stack failures can only happen where nested stack runs were made - a restart from
+    # saved stacks makes none at generation 0
+    nested_runs = os.path.exists(os.path.join(m_d, "zdt1.0.nested.par_stack.csv"))
+    if flag == "ies_debug_fail_remainder":
+        if nested_runs:
+            assert "ies_debug_fail_remainder = true, failing most of stack" in rec
+            assert "removing this member from chance calcs" in rec
+    else:
+        if nested_runs:
+            assert "debug = true, failing first stack realization" in rec
+            assert "stack runs failed for realization" in rec
+        # the population failure is injected every generation
+        nfail = rec.count("...failed realizations:  1")
+        assert nfail == noptmax + 1, "expected {0} failed population runs, found {1}".format(noptmax + 1, nfail)
+
+    df = pd.read_csv(os.path.join(m_d, "zdt1.pareto.summary.csv"))
+    assert df.generation.max() == noptmax, df.generation.max()
+    final = df.loc[df.generation == noptmax, :]
+    assert final.is_feasible.sum() > 0, "no feasible members in the final generation of " + m_d
+
+
 def fail_test():
-    t_d = mou_suite_helper.setup_problem("zdt1", additive_chance=True, risk_obj=False)
-    pst = pyemu.Pst(os.path.join(t_d, "zdt1.pst"))
-    pst.pestpp_options["opt_chance_points"] = "all"
-    pst.pestpp_options["opt_recalc_chance_every"] = 5
-    pst.pestpp_options["opt_stack_size"] = 10
-    pst.pestpp_options["mou_generator"] = "de"
-    pst.pestpp_options["mou_population_size"] = 30
-    pst.pestpp_options["ies_debug_fail_remainder"] = True
-    pst.pestpp_options["opt_risk"] = 0.95
-    pst.control_data.noptmax = 4
-    pst.write(os.path.join(t_d, "zdt1.pst"))
-    m1 = os.path.join("mou_tests", "zdt1_test_master_fail_1")
-    pyemu.os_utils.start_workers(t_d, exe_path, "zdt1.pst", 35, worker_root="mou_tests",
-                                 master_dir=m1, verbose=True,port=port)
-
-    dp_file = os.path.join(m1,"zdt1.0.nested.par_stack.csv")
-    dp = pd.read_csv(dp_file,index_col=0)
-    op_file = os.path.join(m1,"zdt1.0.nested.obs_stack.csv")
-    op = pd.read_csv(dp_file,index_col=0)
-    print(dp.shape,op.shape)
-    assert dp.shape[0] == op.shape[0]
-    
-    shutil.copy2(dp_file,os.path.join(t_d,"par_stack.csv"))
-    shutil.copy2(op_file,os.path.join(t_d,"obs_stack.csv"))
-    pst.pestpp_options["opt_par_stack"] = "par_stack.csv"
-    pst.pestpp_options["opt_obs_stack"] = "obs_stack.csv"
-    pst.control_data.noptmax = 2
-    pst.write(os.path.join(t_d, "zdt1.pst"))
-    m1 = os.path.join("mou_tests", "zdt1_test_master_fail_1")
-    pyemu.os_utils.start_workers(t_d, exe_path, "zdt1.pst", 35, worker_root="mou_tests",
-                                 master_dir=m1, verbose=True,port=port)
-
-
-    t_d = mou_suite_helper.setup_problem("zdt1", additive_chance=True, risk_obj=False)
-    pst = pyemu.Pst(os.path.join(t_d, "zdt1.pst"))
-    pst.pestpp_options["opt_chance_points"] = "all"
-    pst.pestpp_options["opt_recalc_chance_every"] = 5
-    pst.pestpp_options["opt_stack_size"] = 10
-    pst.pestpp_options["mou_generator"] = "de"
-    pst.pestpp_options["mou_population_size"] = 30
-    pst.pestpp_options["ies_debug_fail_subset"] = True
-    pst.pestpp_options["opt_risk"] = 0.95
-    pst.control_data.noptmax = 4
-    pst.write(os.path.join(t_d, "zdt1.pst"))
-    m1 = os.path.join("mou_tests", "zdt1_test_master_fail_1")
-    pyemu.os_utils.start_workers(t_d, exe_path, "zdt1.pst", 35, worker_root="mou_tests",
-                                 master_dir=m1, verbose=True)
-
-
-    dp_file = os.path.join(m1,"zdt1.0.nested.par_stack.csv")
-    dp = pd.read_csv(dp_file,index_col=0)
-    op_file = os.path.join(m1,"zdt1.0.nested.obs_stack.csv")
-    op = pd.read_csv(dp_file,index_col=0)
-    print(dp.shape,op.shape)
-    assert dp.shape[0] == op.shape[0]
-    
-    shutil.copy2(dp_file,os.path.join(t_d,"par_stack.csv"))
-    shutil.copy2(op_file,os.path.join(t_d,"obs_stack.csv"))
-    pst.pestpp_options["opt_par_stack"] = "par_stack.csv"
-    pst.pestpp_options["opt_obs_stack"] = "obs_stack.csv"
-    pst.control_data.noptmax = 2
-    pst.write(os.path.join(t_d, "zdt1.pst"))
-    m1 = os.path.join("mou_tests", "zdt1_test_master_fail_1")
-    pyemu.os_utils.start_workers(t_d, exe_path, "zdt1.pst", 35, worker_root="mou_tests",
-                                 master_dir=m1, verbose=True,port=port)
-
-    t_d = mou_suite_helper.setup_problem("zdt1", additive_chance=True,risk_obj=False)
-    pst = pyemu.Pst(os.path.join(t_d, "zdt1.pst"))
-    pst.pestpp_options["opt_chance_points"] = "single"
-    pst.pestpp_options["opt_recalc_chance_every"] = 1000
-    pst.pestpp_options["opt_stack_size"] = 10
-    pst.pestpp_options["mou_generator"] = "de"
-    pst.pestpp_options["mou_population_size"] = 30
-    pst.pestpp_options["ies_debug_fail_subset"] = True
-    pst.pestpp_options["opt_risk"] = 0.95
-    pst.control_data.noptmax = 4
-    pst.write(os.path.join(t_d, "zdt1.pst"))
-    m1 = os.path.join("mou_tests", "zdt1_test_master_fail_1")
-    pyemu.os_utils.start_workers(t_d, exe_path, "zdt1.pst", 35, worker_root="mou_tests",
-                                 master_dir=m1, verbose=True,port=port)
+    _fail_stack_runs("de")
 
 
 def pso_fail_test():
-    t_d = mou_suite_helper.setup_problem("zdt1", additive_chance=True, risk_obj=False)
-    pst = pyemu.Pst(os.path.join(t_d, "zdt1.pst"))
-    pst.pestpp_options["opt_chance_points"] = "all"
-    pst.pestpp_options["opt_recalc_chance_every"] = 5
-    pst.pestpp_options["opt_stack_size"] = 10
-    pst.pestpp_options["mou_generator"] = "pso"
-    pst.pestpp_options["mou_population_size"] = 30
-    pst.pestpp_options["ies_debug_fail_remainder"] = True
-    pst.pestpp_options["opt_risk"] = 0.95
-    pst.control_data.noptmax = 4
-    pst.write(os.path.join(t_d, "zdt1.pst"))
-    m1 = os.path.join("mou_tests", "zdt1_test_master_fail_1")
-    pyemu.os_utils.start_workers(t_d, exe_path, "zdt1.pst", 35, worker_root="mou_tests",
-                                 master_dir=m1, verbose=True,port=port)
-
-    dp_file = os.path.join(m1,"zdt1.0.nested.par_stack.csv")
-    dp = pd.read_csv(dp_file,index_col=0)
-    op_file = os.path.join(m1,"zdt1.0.nested.obs_stack.csv")
-    op = pd.read_csv(dp_file,index_col=0)
-    print(dp.shape,op.shape)
-    assert dp.shape[0] == op.shape[0]
-    
-    shutil.copy2(dp_file,os.path.join(t_d,"par_stack.csv"))
-    shutil.copy2(op_file,os.path.join(t_d,"obs_stack.csv"))
-    pst.pestpp_options["opt_par_stack"] = "par_stack.csv"
-    pst.pestpp_options["opt_obs_stack"] = "obs_stack.csv"
-    pst.control_data.noptmax = 2
-    pst.write(os.path.join(t_d, "zdt1.pst"))
-    m1 = os.path.join("mou_tests", "zdt1_test_master_fail_1")
-    pyemu.os_utils.start_workers(t_d, exe_path, "zdt1.pst", 35, worker_root="mou_tests",
-                                 master_dir=m1, verbose=True,port=port)
-
-
-    t_d = mou_suite_helper.setup_problem("zdt1", additive_chance=True, risk_obj=False)
-    pst = pyemu.Pst(os.path.join(t_d, "zdt1.pst"))
-    pst.pestpp_options["opt_chance_points"] = "all"
-    pst.pestpp_options["opt_recalc_chance_every"] = 5
-    pst.pestpp_options["opt_stack_size"] = 10
-    pst.pestpp_options["mou_generator"] = "pso"
-    pst.pestpp_options["mou_population_size"] = 30
-    pst.pestpp_options["ies_debug_fail_subset"] = True
-    pst.pestpp_options["opt_risk"] = 0.95
-    pst.control_data.noptmax = 4
-    pst.write(os.path.join(t_d, "zdt1.pst"))
-    m1 = os.path.join("mou_tests", "zdt1_test_master_fail_1")
-    pyemu.os_utils.start_workers(t_d, exe_path, "zdt1.pst", 35, worker_root="mou_tests",
-                                 master_dir=m1, verbose=True)
-
-
-    dp_file = os.path.join(m1,"zdt1.0.nested.par_stack.csv")
-    dp = pd.read_csv(dp_file,index_col=0)
-    op_file = os.path.join(m1,"zdt1.0.nested.obs_stack.csv")
-    op = pd.read_csv(dp_file,index_col=0)
-    print(dp.shape,op.shape)
-    assert dp.shape[0] == op.shape[0]
-    
-    shutil.copy2(dp_file,os.path.join(t_d,"par_stack.csv"))
-    shutil.copy2(op_file,os.path.join(t_d,"obs_stack.csv"))
-    pst.pestpp_options["opt_par_stack"] = "par_stack.csv"
-    pst.pestpp_options["opt_obs_stack"] = "obs_stack.csv"
-    pst.control_data.noptmax = 2
-    pst.write(os.path.join(t_d, "zdt1.pst"))
-    m1 = os.path.join("mou_tests", "zdt1_test_master_fail_1")
-    pyemu.os_utils.start_workers(t_d, exe_path, "zdt1.pst", 35, worker_root="mou_tests",
-                                 master_dir=m1, verbose=True,port=port)
-
-    t_d = mou_suite_helper.setup_problem("zdt1", additive_chance=True,risk_obj=False)
-    pst = pyemu.Pst(os.path.join(t_d, "zdt1.pst"))
-    pst.pestpp_options["opt_chance_points"] = "single"
-    pst.pestpp_options["opt_recalc_chance_every"] = 1000
-    pst.pestpp_options["opt_stack_size"] = 10
-    pst.pestpp_options["mou_generator"] = "pso"
-    pst.pestpp_options["mou_population_size"] = 30
-    pst.pestpp_options["ies_debug_fail_subset"] = True
-    pst.pestpp_options["opt_risk"] = 0.95
-    pst.control_data.noptmax = 4
-    pst.write(os.path.join(t_d, "zdt1.pst"))
-    m1 = os.path.join("mou_tests", "zdt1_test_master_fail_1")
-    pyemu.os_utils.start_workers(t_d, exe_path, "zdt1.pst", 35, worker_root="mou_tests",
-                                 master_dir=m1, verbose=True,port=port)
+    _fail_stack_runs("pso")
 
 
 
@@ -1770,14 +1703,31 @@ def plot_constr_risk_pub():
 
 
 def pop_sched_test():
+    """mou_population_schedule: the population size changes by generation as the file says"""
     case = "zdt1"
     t_d = mou_suite_helper.setup_problem(case, additive_chance=True, risk_obj=False)
     pst = pyemu.Pst(os.path.join(t_d, case + ".pst"))
+    # generation 2 is left out on purpose - it should get mou_population_size
+    sched = {0: 30, 1: 12, 3: 16}
+    pop_size = 20
+    with open(os.path.join(t_d, "pop_sched.csv"), 'w') as f:
+        for gen, psize in sched.items():
+            f.write("{0},{1}\n".format(gen, psize))
+    pst.pestpp_options["mou_population_schedule"] = "pop_sched.csv"
+    pst.pestpp_options["mou_population_size"] = pop_size
+    pst.pestpp_options["mou_save_population_every"] = 1
     pst.control_data.noptmax = 3
     pst.write(os.path.join(t_d, case + ".pst"))
     m_d = os.path.join("mou_tests",case+"_master_pop_sched")
     pyemu.os_utils.start_workers(t_d, exe_path, case + ".pst", 50, worker_root="mou_tests",
                                  master_dir=m_d, verbose=True, port=port)
+
+    expected = {gen: sched.get(gen, pop_size) for gen in range(pst.control_data.noptmax + 1)}
+    for gen, psize in expected.items():
+        dv = pd.read_csv(os.path.join(m_d, "{0}.{1}.dv_pop.csv".format(case, gen)), index_col=0)
+        print(gen, psize, dv.shape[0])
+        assert dv.shape[0] == psize, "generation {0}: expected {1} members, found {2}".\
+            format(gen, psize, dv.shape[0])
 
 
 def simplex_invest_1():

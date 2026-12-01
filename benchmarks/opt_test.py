@@ -214,7 +214,10 @@ def scrap_rec(rec_file):
 
 def run_dewater_test():
     worker_d = os.path.join("opt_dewater_chance")
-    pyemu.os_utils.start_workers(os.path.join(worker_d, "template"), exe_path, "dewater_pest.base.pst",
+    # a private copy - this test writes test.pst several times and must not leave it in the
+    # tracked template
+    t_d = scratch_template(os.path.join(worker_d, "template"))
+    pyemu.os_utils.start_workers(t_d, exe_path, "dewater_pest.base.pst",
                                 master_dir=os.path.join(worker_d, "master1"), worker_root=worker_d, num_workers=10,
                                 verbose=True,port=_get_free_port())
 
@@ -225,10 +228,10 @@ def run_dewater_test():
                 opt = float(line.strip().split()[-2])
     assert opt is not None
 
-    pst = pyemu.Pst(os.path.join(worker_d,"template","dewater_pest.base.pst"))
+    pst = pyemu.Pst(os.path.join(t_d,"dewater_pest.base.pst"))
     pst.control_data.noptmax = 3
-    pst.write(os.path.join(worker_d,"template","test.pst"))
-    pyemu.os_utils.start_workers(os.path.join(worker_d, "template"), exe_path, "test.pst",
+    pst.write(os.path.join(t_d,"test.pst"))
+    pyemu.os_utils.start_workers(t_d, exe_path, "test.pst",
                                 master_dir=os.path.join(worker_d, "master2"), worker_root=worker_d, num_workers=10,
                                 verbose=True,port=_get_free_port())
     
@@ -246,7 +249,7 @@ def run_dewater_test():
     ws = os.path.join(worker_d,"ext_objfunc_master")
     if os.path.exists(ws):
         shutil.rmtree(ws)
-    shutil.copytree(os.path.join(worker_d,"template"),ws)
+    shutil.copytree(t_d,ws)
     pst.pestpp_options.pop("base_jacobian",None)
     par = pst.parameter_data
     dv_pars = par.loc[par.pargp=="q","parnme"]
@@ -256,7 +259,7 @@ def run_dewater_test():
     pst.pestpp_options["opt_objective_function"] = "ext_OBJ_func.csv"
     pst.control_data.noptmax = 3
     pst.write(os.path.join(ws,"test.pst"))
-    #pyemu.os_utils.start_workers(os.path.join(worker_d, "template"), exe_path, "test.pst",
+    #pyemu.os_utils.start_workers(t_d, exe_path, "test.pst",
     #                            master_dir=os.path.join(worker_d, "master3"), worker_root=worker_d, num_workers=10,
     #                            verbose=True,port=_get_free_port())
     pyemu.os_utils.run("{0} {1}".format(exe_path,"test.pst"),cwd=ws)
@@ -277,7 +280,7 @@ def run_dewater_test():
     ws = os.path.join(worker_d,"ext_objfunc_master2")
     if os.path.exists(ws):
         shutil.rmtree(ws)
-    shutil.copytree(os.path.join(worker_d,"template"),ws)
+    shutil.copytree(t_d,ws)
     pst.pestpp_options.pop("base_jacobian",None)
     par = pst.parameter_data
     dv_pars = par.loc[par.pargp=="q","parnme"]
@@ -287,7 +290,7 @@ def run_dewater_test():
     pst.pestpp_options["opt_objective_function"] = "ext_OBJ_func.csv"
     pst.control_data.noptmax = 3
     pst.write(os.path.join(ws,"test.pst"))
-    #pyemu.os_utils.start_workers(os.path.join(worker_d, "template"), exe_path, "test.pst",
+    #pyemu.os_utils.start_workers(t_d, exe_path, "test.pst",
     #                            master_dir=os.path.join(worker_d, "master3"), worker_root=worker_d, num_workers=10,
     #                            verbose=True,port=_get_free_port())
     pyemu.os_utils.run("{0} {1}".format(exe_path,"test.pst"),cwd=ws)
@@ -309,7 +312,7 @@ def run_dewater_test():
     ws = os.path.join(worker_d,"tied_serial_master")
     if os.path.exists(ws):
         shutil.rmtree(ws)
-    shutil.copytree(os.path.join(worker_d,"template"),ws)
+    shutil.copytree(t_d,ws)
 
     pst.pestpp_options.pop("opt_objective_function")
     pst.pestpp_options["opt_risk"] = 0.95
@@ -325,7 +328,7 @@ def run_dewater_test():
     pst.pestpp_options["opt_recalc_chance_every"] = 100
     pst.control_data.noptmax = 3
     pst.write(os.path.join(ws,"test.pst"))
-    #pyemu.os_utils.start_workers(os.path.join(worker_d, "template"), exe_path, "test.pst",
+    #pyemu.os_utils.start_workers(t_d, exe_path, "test.pst",
     #                            master_dir=os.path.join(worker_d, "master3"), worker_root=worker_d, num_workers=10,
     #                            verbose=True,port=_get_free_port())
     pyemu.os_utils.run("{0} {1}".format(exe_path,"test.pst"),cwd=ws)
@@ -345,7 +348,7 @@ def run_dewater_test():
     ws = os.path.join(worker_d,"tied_serial_master2")
     if os.path.exists(ws):
         shutil.rmtree(ws)
-    shutil.copytree(os.path.join(worker_d,"template"),ws)
+    shutil.copytree(t_d,ws)
     pst.parameter_data.loc[adj_pars,"partrans"] = "log"
     #pst.drop_parameters(os.path.join(ws,"transmissivity_layer_1.ref.tpl"),pst_path='.')
     #pst.drop_parameters(os.path.join(ws,"strt_layer_1.ref.tpl"),pst_path='.')
@@ -405,8 +408,8 @@ def run_dewater_test():
     pst.parameter_data.loc[dv_pars,"partrans"] = "none"
     pst.pestpp_options["opt_recalc_chance_every"] = 2
     pst.control_data.noptmax = 10
-    pst.write(os.path.join(worker_d,"template","test.pst"))
-    pyemu.os_utils.start_workers(os.path.join(worker_d, "template"), exe_path, "test.pst",
+    pst.write(os.path.join(t_d,"test.pst"))
+    pyemu.os_utils.start_workers(t_d, exe_path, "test.pst",
                                 master_dir=os.path.join(worker_d, "master4"), worker_root=worker_d, num_workers=10,
                                 verbose=True,port=_get_free_port())
     with open(os.path.join(worker_d,"master4","test.rec")) as f:
@@ -425,8 +428,8 @@ def run_dewater_test():
 
     pst.pestpp_options["opt_recalc_chance_every"] = 1
     pst.control_data.noptmax = 4
-    pst.write(os.path.join(worker_d,"template","test.pst"))
-    pyemu.os_utils.start_workers(os.path.join(worker_d, "template"), exe_path, "test.pst",
+    pst.write(os.path.join(t_d,"test.pst"))
+    pyemu.os_utils.start_workers(t_d, exe_path, "test.pst",
                                 master_dir=os.path.join(worker_d, "master5"), worker_root=worker_d, num_workers=10,
                                 verbose=True,port=_get_free_port())
     with open(os.path.join(worker_d,"master5","test.rec")) as f:
@@ -450,11 +453,12 @@ def run_dewater_test():
 
 def run_supply2_test():
     worker_d = os.path.join("opt_supply2_chance")
-    pst = pyemu.Pst(os.path.join(worker_d,"template","supply2_pest.base.pst"))
+    t_d = scratch_template(os.path.join(worker_d, "template"))
+    pst = pyemu.Pst(os.path.join(t_d,"supply2_pest.base.pst"))
     pst.pestpp_options["panther_agent_freeze_on_fail"] = True
     pst.control_data.noptmax = 1
-    pst.write(os.path.join(worker_d,"template","test.pst"))
-    pyemu.os_utils.start_workers(os.path.join(worker_d, "template"), exe_path, "test.pst",
+    pst.write(os.path.join(t_d,"test.pst"))
+    pyemu.os_utils.start_workers(t_d, exe_path, "test.pst",
                                 master_dir=os.path.join(worker_d, "master1"), worker_root=worker_d, num_workers=10,
                                 verbose=True,port=_get_free_port())
 
@@ -465,11 +469,11 @@ def run_supply2_test():
                 opt = float(line.strip().split()[-2])
     assert opt is not None
 
-    pst = pyemu.Pst(os.path.join(worker_d,"template","supply2_pest.base.pst"))
+    pst = pyemu.Pst(os.path.join(t_d,"supply2_pest.base.pst"))
     pst.control_data.noptmax = 1
     pst.pestpp_options["opt_iter_tol"] = 1.0e-10
-    pst.write(os.path.join(worker_d,"template","test.pst"))
-    pyemu.os_utils.start_workers(os.path.join(worker_d, "template"), exe_path, "test.pst",
+    pst.write(os.path.join(t_d,"test.pst"))
+    pyemu.os_utils.start_workers(t_d, exe_path, "test.pst",
                                 master_dir=os.path.join(worker_d, "master2"), worker_root=worker_d, num_workers=10,
                                 verbose=True,port=_get_free_port())
     
@@ -500,7 +504,7 @@ def est_res_test():
     pst.pestpp_options["opt_risk"] = 0.05
     pst.pestpp_options["opt_std_weights"] = True
     pst.write(os.path.join(t_d,"supply2_pest.base.pst"))
-    pyemu.os_utils.start_workers(os.path.join(worker_d, "template"), exe_path, "supply2_pest.base.pst",
+    pyemu.os_utils.start_workers(t_d, exe_path, "supply2_pest.base.pst",
                                 master_dir=os.path.join(worker_d, "master"), worker_root=worker_d, num_workers=10,
                                 verbose=True,port=_get_free_port())
 
@@ -530,10 +534,12 @@ def est_res_test():
     assert diff.sum() < 1.0e-10
 
 def stack_test():
+    # the external stacks are staged in a private copy of the template, never the tracked one
+    t_d = scratch_template(os.path.join("opt_dewater_chance", "template"))
     d = os.path.join("opt_dewater_chance", "stack_test")
     if os.path.exists(d):
         shutil.rmtree(d)
-    shutil.copytree(os.path.join("opt_dewater_chance", "template"), d)
+    shutil.copytree(t_d, d)
     pst_file = os.path.join(d, "dewater_pest.base.pst")
     pst = pyemu.Pst(pst_file)
     par = pst.parameter_data
@@ -556,13 +562,13 @@ def stack_test():
     assert os.path.exists(rec1)
     par_stack = "test.0.par_stack.csv"
     assert os.path.exists(os.path.join(d,par_stack))
-    shutil.copy2(os.path.join(d,par_stack),os.path.join("opt_dewater_chance", "template","par_stack.csv"))
+    shutil.copy2(os.path.join(d,par_stack),os.path.join(t_d,"par_stack.csv"))
     pst.pestpp_options["opt_par_stack"] = "par_stack.csv"
     
     d = d + "_par_stack"
     if os.path.exists(d):
         shutil.rmtree(d)
-    shutil.copytree(os.path.join("opt_dewater_chance", "template"), d)
+    shutil.copytree(t_d, d)
     pst.write(os.path.join(d,"test.pst"))
     pyemu.os_utils.run("{0} {1}".format(exe_path, "test.pst"), cwd=d)
     rec2 = os.path.join(d,"test.rec")
@@ -572,15 +578,15 @@ def stack_test():
     assert os.path.exists(os.path.join(d,par_stack))
     obs_stack = "test.1.obs_stack.csv"
     assert os.path.exists(os.path.join(d,obs_stack))
-    shutil.copy2(os.path.join(d,obs_stack),os.path.join("opt_dewater_chance", "template","obs_stack.csv"))
-    shutil.copy2(os.path.join(d,par_stack),os.path.join("opt_dewater_chance", "template","par_stack.csv"))
+    shutil.copy2(os.path.join(d,obs_stack),os.path.join(t_d,"obs_stack.csv"))
+    shutil.copy2(os.path.join(d,par_stack),os.path.join(t_d,"par_stack.csv"))
     pst.pestpp_options["opt_obs_stack"] = "obs_stack.csv"
     pst.pestpp_options["opt_par_stack"] = "par_stack.csv"
     
     d = d + "_obs_stack"
     if os.path.exists(d):
         shutil.rmtree(d)
-    shutil.copytree(os.path.join("opt_dewater_chance", "template"), d)
+    shutil.copytree(t_d, d)
     
     pst.write(os.path.join(d,"test.pst"))
     pyemu.os_utils.run("{0} {1}".format(exe_path, "test.pst"), cwd=d)   
@@ -591,7 +597,7 @@ def stack_test():
     d = d + "_calcresp"
     if os.path.exists(d):
         shutil.rmtree(d)
-    shutil.copytree(os.path.join("opt_dewater_chance", "template"), d)
+    shutil.copytree(t_d, d)
     pst.pestpp_options.pop("base_jacobian",None)
     pst.write(os.path.join(d,"test.pst"))
     pyemu.os_utils.run("{0} {1}".format(exe_path, "test.pst"), cwd=d)   
@@ -630,7 +636,7 @@ def stack_test():
     d = os.path.join("opt_dewater_chance","stack_iter_test")
     if os.path.exists(d):
         shutil.rmtree(d)
-    shutil.copytree(os.path.join("opt_dewater_chance", "template"), d)
+    shutil.copytree(t_d, d)
     pst.control_data.noptmax = 5
     pst.pestpp_options["opt_recalc_chance_every"] = 1
     pst.pestpp_options["opt_stack_size"] = 10
@@ -653,7 +659,8 @@ def stack_test():
 
 def dewater_restart_test():
     worker_d = os.path.join("opt_dewater_chance")
-    pst = pyemu.Pst(os.path.join(worker_d,"template","dewater_pest.base.pst"))
+    t_d = scratch_template(os.path.join(worker_d, "template"))
+    pst = pyemu.Pst(os.path.join(t_d,"dewater_pest.base.pst"))
     par = pst.parameter_data
     gpars = par.loc[par.parnme.str.contains("grad"),"parnme"]
     par.loc[gpars,"partrans"] = "log"
@@ -663,8 +670,8 @@ def dewater_restart_test():
     pst.control_data.noptmax = 2
     pst.pestpp_options["opt_recalc_chance_every"] = 1
     #pst.pestpp_options.pop("opt_risk",None)
-    pst.write(os.path.join(worker_d,"template","base.pst"))
-    pyemu.os_utils.start_workers(os.path.join(worker_d, "template"), exe_path, "base.pst",
+    pst.write(os.path.join(t_d,"base.pst"))
+    pyemu.os_utils.start_workers(t_d, exe_path, "base.pst",
                                 master_dir=os.path.join(worker_d, "master_base1"), worker_root=worker_d, num_workers=10,
                                 verbose=True,port=_get_free_port())
 
@@ -677,13 +684,18 @@ def dewater_restart_test():
                     lines.append(f.readline())
     base_obj_funcs = np.array([float(line.strip().split()[-1]) for line in lines])
 
+    # the restart runs in its own copy, not in the template
+    r_d = os.path.join(worker_d, "master_restart")
+    if os.path.exists(r_d):
+        shutil.rmtree(r_d)
+    shutil.copytree(t_d, r_d)
     pst.control_data.noptmax = 2
-    shutil.copy2(os.path.join(worker_d,"master_base1","base.1.jcb"),os.path.join(worker_d,"template","restart.jcb"))
+    shutil.copy2(os.path.join(worker_d,"master_base1","base.1.jcb"),os.path.join(r_d,"restart.jcb"))
     pst.pestpp_options["base_jacobian"] = "restart.jcb"
-    pst.write(os.path.join(worker_d,"template","restart.pst"))
-    pyemu.os_utils.run("{0} restart.pst".format(exe_path),cwd=os.path.join(worker_d,"template"))
-    
-    with open(os.path.join(worker_d,"template","restart.rec")) as f:
+    pst.write(os.path.join(r_d,"restart.pst"))
+    pyemu.os_utils.run("{0} restart.pst".format(exe_path),cwd=r_d)
+
+    with open(os.path.join(r_d,"restart.rec")) as f:
         for line in f:
             if "iteration       obj func" in line:
                 f.readline() # skip the initial obj func
