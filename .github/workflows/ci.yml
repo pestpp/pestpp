@@ -39,10 +39,6 @@ jobs:
           # the ergonomic layer on top of it, plus executing the example notebook so a stale
           # cell fails here rather than in front of a new user
           - { test_dir: "benchmarks", test_repo: "https://github.com/usgs/pestpp", test_script: "pestpp_api_tests.py"}
-          # runs each tool BOTH ways - executable and api - on one control file and diffs the
-          # output. The only tests that can catch an adapter quietly taking a different path
-          # through a tool; everything else judges the api against itself
-          - { test_dir: "benchmarks", test_repo: "https://github.com/usgs/pestpp", test_script: "api_vs_exe_tests.py"}
           # cross-platform reproducibility: one analytic model (g07) driven through ies, da,
           # sqp, mou and opt via the external run manager, compared against a committed
           # baseline.  Its own entry so a divergence names the tool it came from.
@@ -53,12 +49,16 @@ jobs:
           - { test_dir: "pestpp-ies_benchmarks", test_repo: "https://github.com/pestpp/pestpp-ies_benchmarks", test_script: "../benchmarks/ies_test_part2.py"}
           - { test_dir: "pestpp-ies_benchmarks", test_repo: "https://github.com/pestpp/pestpp-ies_benchmarks", test_script: "../benchmarks/ies_test_part3.py"}
           - { test_dir: "pestpp-ies_benchmarks", test_repo: "https://github.com/pestpp/pestpp-ies_benchmarks", test_script: "../benchmarks/ies_test_part4.py"}
-          - { test_dir: "benchmarks", test_repo: "https://github.com/usgs/pestpp", test_script: "anafield_tests.py"}
+          - { test_dir: "pestpp-ies_benchmarks", test_repo: "https://github.com/pestpp/pestpp-ies_benchmarks", test_script: "../benchmarks/ies_test_part5.py"}
+          # the quick scripts, run together in one job so they dont each pay the ~6-12 min
+          # build and setup.  they need two folders: the mou ones run from the mou benchmark
+          # repo (test_dir), the rest from benchmarks (also_dir).
+          # api_vs_exe_tests.py runs each tool BOTH ways - executable and api - on one control
+          # file and diffs the output. The only tests that can catch an adapter quietly taking
+          # a different path through a tool; everything else judges the api against itself
+          - { test_dir: "pestpp-mou_benchmarks", test_repo: "https://github.com/pestpp/pestpp-mou_benchmarks", test_script: "../benchmarks/mou_tests.py ../benchmarks/mou_ppd_fitness_tests.py", also_dir: "benchmarks", also_script: "anafield_tests.py api_vs_exe_tests.py glm_jacobian_tests.py"}
           - { test_dir: "benchmarks", test_repo: "https://github.com/usgs/pestpp", test_script: "structnoise_stress_tests.py"}
-          - { test_dir: "benchmarks", test_repo: "https://github.com/usgs/pestpp", test_script: "glm_jacobian_tests.py"}
           - { test_dir: "pestpp-glm_benchmarks", test_repo: "https://github.com/pestpp/pestpp-glm_benchmarks", test_script: "../benchmarks/glm_test_base.py"}
-          - { test_dir: "pestpp-mou_benchmarks", test_repo: "https://github.com/pestpp/pestpp-mou_benchmarks", test_script: "../benchmarks/mou_tests.py"}
-          - { test_dir: "pestpp-mou_benchmarks", test_repo: "https://github.com/pestpp/pestpp-mou_benchmarks", test_script: "../benchmarks/mou_ppd_fitness_tests.py"}
           - { test_dir: "pestpp-mou_benchmarks", test_repo: "https://github.com/pestpp/pestpp-mou_benchmarks", test_script: "../benchmarks/henry_test.py"}
           - { test_dir: "pestpp-da_benchmarks", test_repo: "https://github.com/pestpp/pestpp-da_benchmarks", test_script: "../benchmarks/da_tests.py"}
           - { test_dir: "pestpp-sqp_benchmarks", test_repo: "https://github.com/pestpp/pestpp-sqp_benchmarks", test_script: "../benchmarks/sqp_test_part1.py"}
@@ -261,9 +261,21 @@ jobs:
         run: |
           ls -l
           cd ${{ env.test_dir }}
+          # test_script can hold more than one script (space separated)
           pytest -v ${{ env.test_script }}
           status=$?
           echo $status
+          # optional second folder - lets quick scripts from two folders share one job.
+          # both runs always happen so one failure doesnt hide the other
+          if [ -n "${{ env.also_script }}" ]; then
+              cd "$GITHUB_WORKSPACE/${{ env.also_dir }}"
+              pytest -v ${{ env.also_script }}
+              also_status=$?
+              echo $also_status
+              if [ $also_status -ne 0 ]; then
+                  status=$also_status
+              fi
+          fi
 
           if [ $status -eq 0 ]; then
               exit 0
