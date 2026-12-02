@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <vector>
 #include <memory>
+#include "panther_auth.h"
 
 class NetPackage
 {
@@ -49,8 +50,11 @@ public:
 	}
 	const static int NULL_DA_CYCLE = -9999;
 	const static int FILE_TRANS_BUF_SIZE = 102400;
-	std::pair<int,std::string> send(int sockfd, const void *data, int64_t data_len_l);
-	std::pair<int,std::string> recv(int sockfd);
+	/// sess is the connection's hmac signing state (see panther_auth.h). nullptr = the old,
+	/// unsigned protocol, unchanged byte for byte. non-null = signed messages; a session that
+	/// is not active (no handshake yet) refuses to send or receive rather than fall back
+	std::pair<int,std::string> send(int sockfd, const void *data, int64_t data_len_l, panther_auth::Session* sess = nullptr);
+	std::pair<int,std::string> recv(int sockfd, panther_auth::Session* sess = nullptr);
 	void reset(PackType _type, int _group, int _run_id, const std::string &_desc);
 	PackType get_type() const {return type;}
 	int64_t get_run_id() const { return run_id; }
@@ -70,6 +74,8 @@ private:
 	int8_t desc[DESC_LEN];
 	static int8_t security_code[5];
 	std::vector<int8_t> data;
+	std::pair<int,std::string> send_signed(int sockfd, const void *data, int64_t data_len_l, panther_auth::Session& sess);
+	std::pair<int,std::string> recv_signed(int sockfd, panther_auth::Session& sess);
 };
 
 

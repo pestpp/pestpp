@@ -143,6 +143,35 @@ void PANTHERAgent::init_network(const string &host, const string &port)
 	fdmax = sockfd;
 	FD_ZERO(&master);
 	FD_SET(sockfd, &master);
+
+	if (hmac_on)
+	{
+		// prove this agent holds the panther_secret and get this connection's own keys. the
+		// first wait is for the master to get round to accepting us, which can take as long
+		// as whatever the master is busy with - so it is only bounded when the user set a
+		// no-ping timeout. after that the master answers straight away
+		int first_timeout_ms = (max_time_without_master_ping_seconds > 0) ? max_time_without_master_ping_seconds * 1000 : -1;
+		string why;
+		bool ok = false;
+		try
+		{
+			ok = panther_auth::agent_handshake(sockfd, hmac_base_key, hmac_session, first_timeout_ms, 60000, why);
+		}
+		catch (exception& e)
+		{
+			why = e.what();
+		}
+		if (!ok)
+		{
+			report("hmac handshake with master failed: " + why, true);
+			w_close(sockfd);
+			w_cleanup();
+			if (restart_on_error)
+				throw PANTHERAgentRestartError("hmac handshake with master failed: " + why);
+			throw PestError("hmac handshake with master failed: " + why);
+		}
+		report("hmac handshake with master ok - messages are signed", true);
+	}
 	// send run directory to master
 }
 
@@ -224,6 +253,14 @@ void PANTHERAgent::process_ctl_file(const string &ctl_filename)
     mi.set_sleep_ms(5);
 	restart_on_error = pest_scenario.get_pestpp_options().get_panther_agent_restart_on_error();
 	max_time_without_master_ping_seconds = pest_scenario.get_pestpp_options().get_panther_agent_no_ping_timeout_secs();
+	string secret = pest_scenario.get_pestpp_options().get_panther_secret();
+	hmac_on = !secret.empty();
+	if (hmac_on)
+	{
+		// throws if the secret is too short - better to stop here than be turned away by the master
+		hmac_base_key = panther_auth::derive_base_key(secret);
+		report("panther_secret set: messages to and from the master will be hmac signed", true);
+	}
 	FileManager fm("panther_agent");
 	OutputFileWriter of(fm, pest_scenario);
 	of.scenario_report(frec);
@@ -274,7 +311,7 @@ pair<int,string> PANTHERAgent::recv_message(NetPackage &net_pack, struct timeval
 		}
 		for (int i = 0; i <= fdmax; i++) {
 			if (FD_ISSET(i, &read_fds)) { // got message to read
-				err = net_pack.recv(i); // error or lost connection
+				err = net_pack.recv(i, session_ptr()); // error or lost connection
 				if (err.first == -2) {
 					vector<string> sock_name = w_getnameinfo_vec(i);
 					ss.str("");
@@ -436,7 +473,7 @@ pair<int,string> PANTHERAgent::send_message(NetPackage &net_pack, const void *da
 	stringstream ss;
 	for (err.first = -1, n = 0; err.first != 1 && n < max_send_fails; ++n)
 	{
-		err = net_pack.send(sockfd, data, data_len);
+		err = net_pack.send(sockfd, data, data_len, session_ptr());
 		if (err.first <= 0)
 		{
 			ss.str("");

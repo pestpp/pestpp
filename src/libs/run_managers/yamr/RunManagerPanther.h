@@ -100,7 +100,10 @@ public:
 	const std::vector<int>& get_timed_out_run_ids() const { return timed_out_run_ids; }
 
 	~AgentInfoRec(){}
+	/// this connection's hmac signing state - only used when panther_secret is set
+	panther_auth::Session& get_session() { return session; }
 private:
+	panther_auth::Session session;
 	bool supports_partial = false;
 	int socket_fd;
 	int run_id;
@@ -494,7 +497,20 @@ public:
 
 	void set_max_failed_run_delta(int d) { max_failed_run_delta = d; }
 
+	/// turns on hmac signing of every message (see panther_auth.h). an empty secret leaves it
+	/// off. must be called before any agent connects - i.e. right after construction. throws
+	/// if the secret is too short
+	void set_panther_secret(const std::string& secret);
+	bool get_hmac_on() const { return hmac_on; }
+
 private:
+	bool hmac_on = false;
+	panther_auth::Key hmac_base_key{};
+	// handed out for a socket with no agent record while signing is on: it is never active,
+	// so NetPackage refuses the send rather than fall back to an unsigned message
+	panther_auth::Session no_session;
+	/// the session to sign with for this socket: nullptr when signing is off
+	panther_auth::Session* session_for(int sock);
 	
 	/*string get_time_string();
 	string get_time_string_short();*/

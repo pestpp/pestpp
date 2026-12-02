@@ -845,6 +845,9 @@ public:
     /// there does today.
     void set_panther_worker_status_file(const string& _fname) { panther_worker_status_file = _fname; }
     string get_panther_worker_status_file() const { return panther_worker_status_file; }
+    // shared secret for hmac-signed panther messages. empty = off (the old, unsigned protocol)
+    void set_panther_secret(const string& _secret) { panther_secret = _secret; }
+    string get_panther_secret() const { return panther_secret; }
     void set_panther_agent_no_ping_timeout_secs(int _timeout_secs) { panther_agent_no_ping_timeout_secs = _timeout_secs; }
     int get_panther_agent_no_ping_timeout_secs() const { return panther_agent_no_ping_timeout_secs; }
     void set_panther_agent_max_failed_run_delta(int _d) { panther_agent_max_failed_run_delta = _d; }
@@ -1180,6 +1183,7 @@ private:
 	bool reg_use_achievable_target;
 	string panther_worker_partial_obs_command;
 	string panther_worker_status_file;
+	string panther_secret;
 	int panther_agent_no_ping_timeout_secs;
 	int panther_agent_max_failed_run_delta;
 	bool panther_debug_loop;

@@ -198,6 +198,7 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
             - [5.3.5.21 panther_worker_partial_obs_command()](#s9-3-5-21)
             - [5.3.5.22 panther_worker_status_file()](#s9-3-5-22)
             - [5.3.5.23 panther_agent_max_failed_run_delta()](#s9-3-5-23)
+            - [5.3.5.24 panther_secret()](#s9-3-5-24)
     - [5.4 Run Book-Keeping Files](#s9-4)
         - [5.4.1 Failed Run Storage File](#s9-4-1)
         - [5.4.2 All Runs Storage File](#s9-4-2)
@@ -2675,6 +2676,22 @@ A summary of quarantined hosts is written to the run management record file at t
 The check applies only when agents are connected from more than one host, since a single host has nothing to be compared against. This is re-evaluated continually, so the check begins to apply as soon as a second host connects. PEST++ will not quarantine the last host still in service, as this would leave no agents to complete the batch.
 
 The default value is 0, which disables the check. A value of 3 is a reasonable starting point when it is wanted.
+
+#### <a id='s9-3-5-24' />5.3.5.24 panther_secret()
+
+By default anything that can reach the manager's port can talk to it. Every message starts with the same fixed five bytes, which are there to screen out stray traffic, not to keep anyone out. Someone on the same network could send the manager made-up model results, or send agents requests to kill runs.
+
+Supplying *panther_secret(<string>)* turns on signing of every message between the manager and its agents. The manager and all agents must be given the same string. Because agents read the same control file as the manager, putting the option in that control file is usually all that is needed. When it is set:
+
+- when an agent connects, the manager and agent each prove to the other that they hold the secret, without sending the secret itself. An agent that cannot prove it is turned away before the manager acts on anything it sends, and the run management record file says why.
+- every message after that carries a short code worked out from the secret and the message's contents. A message that has been changed, made up, replayed or reordered fails the check and the connection is closed. Any run that agent had is returned to the waiting queue.
+- each connection gets its own keys, made fresh when it connects, so nothing recorded on one connection is any use on another, or after an agent reconnects.
+
+The secret must be at least 20 characters long, and the manager and agents stop with an error if it is shorter. Use a long random string, not a word or a number. The secret is only as safe as the control file that holds it, and anyone who has that file can sign messages. The secret is never written to the record file or the run management record file.
+
+Signing stops messages from being forged or changed. It does not hide them: parameter values, model outputs and transferred files can still be read by anyone who can watch the network traffic.
+
+When *panther_secret* is not supplied, which is the default, the manager and agents use the original, unsigned messages, and builds of PEST++ with and without this option work together as before. When it is supplied, every agent must also have it and must be a build that supports it. An agent from an older build, or one given no secret or a different secret, is turned away by the manager with a message in the run management record file. An agent that has the secret but connects to a manager without it stops with a message saying so.
 
 ## <a id='s9-4' />5.4 Run Book-Keeping Files
 

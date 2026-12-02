@@ -1504,6 +1504,13 @@ bool PestppOptions::assign_value_by_key_continued(const string& key, const strin
 		return true;
 	}
 
+	if (key == "PANTHER_SECRET")
+	{
+		// org_value, not value: the secret must keep its case
+		panther_secret = org_value;
+		return true;
+	}
+
 	if (key == "PANTHER_AGENT_NO_PING_TIMEOUT_SECS")
 	{
 		convert_ip(value, panther_agent_no_ping_timeout_secs);
@@ -2146,6 +2153,8 @@ void PestppOptions::summary_legacy(ostream& os) const
 	os << "panther_agent_restart_on_error: " << panther_agent_restart_on_error << endl;
 	os << "panther_worker_partial_obs_command: " << panther_worker_partial_obs_command << endl;
 	os << "panther_worker_status_file: " << panther_worker_status_file << endl;
+	// never echo the secret itself
+	os << "panther_secret: " << (panther_secret.empty() ? "" : "<set>") << endl;
 	os << "reg_use_achievable_target: " << reg_use_achievable_target << endl;
 	os << "panther_agent_no_ping_timeout_secs: " << panther_agent_no_ping_timeout_secs << endl;
 	os << "panther_debug_loop: " << panther_debug_loop << endl;
@@ -2733,6 +2742,7 @@ void PestppOptions::set_defaults_legacy()
 	set_panther_agent_restart_on_error(false);
 	set_panther_worker_partial_obs_command("");
 	set_panther_worker_status_file("");
+	set_panther_secret("");
 	set_reg_use_achievable_target(true);
 	set_panther_agent_no_ping_timeout_secs(-1);
 	set_panther_agent_max_failed_run_delta(0);
