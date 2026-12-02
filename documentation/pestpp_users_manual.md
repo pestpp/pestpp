@@ -172,6 +172,7 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
     - [5.3 Model Runs in Parallel](#s9-3)
         - [5.3.1 Concepts](#s9-3-1)
         - [5.3.2 Manager to Agent Communication](#s9-3-2)
+            - [5.3.2.1 Network Security](#s9-3-2-1)
         - [5.3.3 Running PESTPP-XXX as Manager and Agent](#s9-3-3)
         - [5.3.4 Run Management Record File](#s9-3-4)
         - [5.3.5 Run Management Control Variables](#s9-3-5)
@@ -2482,6 +2483,16 @@ In order to write model input files and read model output files, each instance o
 The PESTPP-XXX manager and the PESTPP-XXX agent communicate with each other using the TCP/IP communications protocol. Where a agent resides on a different machine from that of the manager, network management must permit this kind of communication between them. If the manager’s machine can be “pinged” from the agent’s machine, and if the agent’s machine can be “pinged” from the manager’s machine, then you have this permission.
 
 When the PESTPP-XXX manager commences execution, it opens a so-called “port”. Agents must be informed of the IP address or hostname of the machine on which the manager is operating, and of the number of this port (see below). In contrast, the PESTPP-XXX manager does not need to know the locations of its agents. It knows that a agent exists through the TCP/IP connection which the agent initiates when it commences execution. Acceptance of this connection is sufficient for the communications pathway to exist. Then, whenever the manager requires that a agent carry out a model run, it sends parameter values to that agent through this connection. When the model run that is supervised by the agent is complete, the manager receives the values of model-calculated observations read from model output files by the agent through the same connection. It is oblivious to the location of the agent, and hence of the computer and folder in which these model runs are being carried out.
+
+#### <a id='s9-3-2-1' />5.3.2.1 Network Security
+
+The manager opens a TCP/IP port and accepts a connection from any program that can reach it. Messages between the manager and its agents are not encrypted. Anyone who can reach the manager's port can therefore join a run as an agent and return made-up model results. Anyone who can watch the network traffic can read parameter values, model outputs and transferred files.
+
+How much this matters depends on the network. On a trusted local network, or the internal network of a computing cluster, the risk is low. The risk is greater on public or shared networks, and on cloud machines whose ports are open to the internet.
+
+The *panther_secret()* option (see section 5.3.5.24) stops agents that do not hold a shared secret from joining a run, and detects messages that have been changed or replayed. It does not encrypt messages.
+
+Where network security is a concern, run the manager and agents over a virtual private network (VPN), or a mesh VPN such as Tailscale. This encrypts all traffic between machines and limits who can reach the manager's port. On cloud machines, also set firewall rules so that only the agents' addresses can reach the manager's port. *panther_secret()* can be used in addition to either.
 
 ### <a id='s9-3-3' />5.3.3 Running PESTPP-XXX as Manager and Agent
 
