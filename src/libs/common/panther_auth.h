@@ -105,6 +105,28 @@ namespace panther_auth
 	// timeout_ms bounds each wait for the other side; the agent's first wait (for the
 	// master's opening message) uses first_timeout_ms, where < 0 means wait as long as it takes
 	bool master_handshake(int sockfd, const Key& base_key, Session& sess, int timeout_ms, std::string& msg);
+
+	// the master's side of the handshake in two steps that never touch a socket, so the
+	// master can wait for an agent's reply in its normal message loop instead of stopping
+	// everything until it arrives. master_handshake() above is the same thing, blocking.
+	struct MasterHandshake
+	{
+		Key nm{};                   // the master's random value, sent in the opening message
+		std::vector<uint8_t> got;   // the agent's reply so far
+	};
+	// starts a handshake: fills hs and returns the opening message to send to the agent
+	std::vector<uint8_t> master_hello(MasterHandshake& hs);
+	// how many more bytes of the agent's reply are still to come. read no more than this, so
+	// nothing that follows the reply is taken by mistake
+	size_t master_reply_needed(const MasterHandshake& hs);
+	// feed bytes of the agent's reply as they arrive. returns
+	//   0 - need more bytes
+	//   1 - agent proved it holds the secret: sess is filled in and active, send out to the agent
+	//  -1 - refused: msg says why; send out to the agent if it is not empty, then close
+	int master_take_reply(MasterHandshake& hs, const uint8_t* bytes, size_t n, const Key& base_key,
+		Session& sess, std::vector<uint8_t>& out, std::string& msg);
+	// what to say about an agent that went quiet or closed before its reply was complete
+	std::string master_incomplete_reply_msg(const MasterHandshake& hs, const std::string& why);
 	bool agent_handshake(int sockfd, const Key& base_key, Session& sess, int first_timeout_ms,
 		int timeout_ms, std::string& msg);
 }

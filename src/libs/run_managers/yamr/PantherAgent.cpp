@@ -422,12 +422,13 @@ void PANTHERAgent::transfer_files(const vector<string>& tfiles, int group, int r
         pack = NetPackage(NetPackage::PackType::START_FILE_WRKR2MSTR,group,run_id,filename_desc);
         send_message(pack);
         report("starting file transfer of '" + filename + "' for info '" + filename_desc + "' ",true);
-        int total_size = 0;
+        // int64_t, not int: an int overflows on any file over 2 GB
+        int64_t total_size = 0;
         pack = NetPackage(NetPackage::PackType::CONT_FILE_WRKR2MSTR,group,run_id,filename_desc);
         char buf[NetPackage::FILE_TRANS_BUF_SIZE]={'\0'};
         in.seekg(0,in.end);
 
-        int file_size = in.tellg();
+        int64_t file_size = in.tellg();
         in.seekg(0,in.beg);
         if (file_size > NetPackage::FILE_TRANS_BUF_SIZE) {
             while ((total_size < file_size) && (in.read(buf, sizeof(buf)))) {
@@ -837,12 +838,12 @@ std::pair<NetPackage::PackType,std::string> PANTHERAgent::run_model(Parameters &
 			{
 				ss.str("");
 				ss << "Received unsupported message from master, only PING REQ_KILL REQ_PARTIAL or TERMINATE can be sent during model run, not: ";
-				ss << net_pack.pack_strings[static_cast<int>(net_pack.get_type())] <<  " run_id:" << net_pack.get_run_id();
+				ss << net_pack.type_name() <<  " run_id:" << net_pack.get_run_id();
 				report(ss.str(), true);
 				f_terminate.set(true);
 				final_run_status = NetPackage::PackType::CORRUPT_MESG;
 				smessage << "Received unsupported message from master, only PING REQ_KILL REQ_PARTIAL or TERMINATE can be sent during model run, not:";
-				smessage << net_pack.pack_strings[static_cast<int>(net_pack.get_type())] << " run_id:" << net_pack.get_run_id();
+				smessage << net_pack.type_name() << " run_id:" << net_pack.get_run_id();
 				//terminate_or_restart(-1);
 				break;
 			}

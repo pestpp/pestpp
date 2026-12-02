@@ -286,7 +286,10 @@ jobs:
 
   # the slow mf6 freyberg runs (the mf6_v5_* tests, moved out of basic_tests.py) - only on
   # the nightly run and manual runs, not on every push. win and linux only, so they dont take
-  # a mac slot
+  # a mac slot.
+  # panther_stress_tests.py runs real masters and agents through a proxy that makes the network
+  # misbehave (delays, tiny pieces, stalls, cut connections, changed bytes, agent churn, port
+  # scanners), with and without panther_secret - about 20 min, so nightly only
   pestppCI-infrequent:
     name: infrequent benchmarks
     if: >-
@@ -299,6 +302,7 @@ jobs:
         os: [windows-latest, ubuntu-latest]
         env:
           - { test_dir: "benchmarks", test_repo: "https://github.com/usgs/pestpp", test_script: "mf6_freyberg_tests.py"}
+          - { test_dir: "benchmarks", test_repo: "https://github.com/usgs/pestpp", test_script: "panther_stress_tests.py"}
     env: ${{ matrix.env }}
     steps: *ci_steps
 

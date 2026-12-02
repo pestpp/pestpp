@@ -312,10 +312,10 @@ std::pair<int,std::string> NetPackage::send(int sockfd, const void *data, int64_
  *
  * @return Description.
  */
-pair<int,string>  NetPackage::recv(int sockfd, panther_auth::Session* sess)
+pair<int,string>  NetPackage::recv(int sockfd, panther_auth::Session* sess, int64_t max_buf_sz)
 {
 	if (sess != nullptr)
-		return recv_signed(sockfd, *sess);
+		return recv_signed(sockfd, *sess, max_buf_sz);
 	long n;
 	int64_t header_sz = 0;
 	int64_t buf_sz = 0;
@@ -419,6 +419,22 @@ pair<int,string>  NetPackage::recv(int sockfd, panther_auth::Session* sess)
 			}
 			i_start += sizeof(desc);
 			desc[DESC_LEN - 1] = '\0';
+			// the size comes off the network. too small and the data length goes negative;
+			// too big and resize() below tries to allocate it all (and zero it) - a made-up
+			// size of a terabyte gets this process killed for running out of memory
+			if (buf_sz < header_sz)
+			{
+				ss.str("");
+				ss << "NetPackage::recv message size " << buf_sz << " is smaller than the header (" << header_sz << " bytes)";
+				return pair<int,string>(-2, ss.str());
+			}
+			if (buf_sz > max_buf_sz)
+			{
+				ss.str("");
+				ss << "NetPackage::recv message size " << buf_sz << " bytes is over the limit of " << max_buf_sz
+					<< " bytes for this run";
+				return pair<int,string>(-2, ss.str());
+			}
 			//get data
 			data_len = buf_sz - i_start;
 			data.resize(data_len, '\0');
@@ -507,7 +523,7 @@ pair<int,string> NetPackage::send_signed(int sockfd, const void *data_ptr, int64
 	return pair<int,string>(1, ss.str());
 }
 
-pair<int,string> NetPackage::recv_signed(int sockfd, panther_auth::Session& sess)
+pair<int,string> NetPackage::recv_signed(int sockfd, panther_auth::Session& sess, int64_t max_buf_sz)
 {
 	if (!sess.active)
 		return pair<int,string>(-2, "NetPackage::recv: panther_secret is set but this connection has no hmac session");
@@ -567,6 +583,14 @@ pair<int,string> NetPackage::recv_signed(int sockfd, panther_auth::Session& sess
 		desc[DESC_LEN - 1] = '\0';
 		if (buf_sz < header_sz)
 			return pair<int,string>(-2, "NetPackage::recv signed message has a size smaller than its header");
+		// the header is genuine, but the agent that sent it could still be a bad one
+		if (buf_sz > max_buf_sz)
+		{
+			stringstream ss;
+			ss << "NetPackage::recv signed message size " << buf_sz << " bytes is over the limit of " << max_buf_sz
+				<< " bytes for this run";
+			return pair<int,string>(-2, ss.str());
+		}
 
 		data_len = buf_sz - header_sz;
 		data.assign(size_t(data_len), '\0');
@@ -605,7 +629,17 @@ pair<int,string> NetPackage::recv_signed(int sockfd, panther_auth::Session& sess
 void NetPackage::print_header(std::ostream &fout)
 {
 	fout << "NetPackage: type = " << int(type) <<", group = " << group << ", run_id = " << run_id << ", description = " << desc <<
-		", data package size = " << data.size() <<", pack type = " << pack_strings[static_cast<int>(get_type())] << endl;
+		", data package size = " << data.size() <<", pack type = " << type_name() << endl;
+}
+
+std::string NetPackage::type_name() const
+{
+	uint32_t i = static_cast<uint32_t>(type);
+	if (i < pack_strings.size())
+		return pack_strings[i];
+	stringstream ss;
+	ss << "unknown type " << i;
+	return ss.str();
 }
 
 

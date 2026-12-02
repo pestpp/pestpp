@@ -9,6 +9,7 @@
  */
 #include "network_wrapper.h"
 #include "panther_auth.h"
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -383,76 +384,137 @@ static string read_code(int sockfd, int timeout_ms)
 	return "unknown";
 }
 
-bool master_handshake(int sockfd, const Key& base_key, Session& sess, int timeout_ms, string& msg)
+vector<uint8_t> master_hello(MasterHandshake& hs)
 {
 	const uint8_t version = 1;
-	sess = Session();
-	Key nm, nw;
-	random_bytes(nm.data(), nm.size());
-
+	hs = MasterHandshake();
+	random_bytes(hs.nm.data(), hs.nm.size());
 	// 1. master -> agent: code | 'H' | version | master random value
 	vector<uint8_t> m1 = start_msg('H');
 	m1.push_back(version);
-	m1.insert(m1.end(), nm.begin(), nm.end());
-	if (!send_all(sockfd, m1))
+	m1.insert(m1.end(), hs.nm.begin(), hs.nm.end());
+	return m1;
+}
+
+// 2. agent -> master: code | 'R' | agent random value | agent proof
+static size_t master_reply_len()
+{
+	return code_len() + 1 + 32 + 32;
+}
+
+size_t master_reply_needed(const MasterHandshake& hs)
+{
+	return hs.got.size() >= master_reply_len() ? 0 : master_reply_len() - hs.got.size();
+}
+
+string master_incomplete_reply_msg(const MasterHandshake& hs, const string& why)
+{
+	// nothing at all, or not even the code: most likely an agent without the secret, or
+	// something that is not an agent at all
+	if (hs.got.size() < code_len())
+		return "agent " + string(why == "timeout" ? "said nothing" : "closed the connection") +
+			" during the hmac handshake - most likely it has no panther_secret set or is an older pest++ build";
+	return "agent's hmac handshake reply was cut short (" + why + ")";
+}
+
+int master_take_reply(MasterHandshake& hs, const uint8_t* bytes, size_t n, const Key& base_key,
+	Session& sess, vector<uint8_t>& out, string& msg)
+{
+	out.clear();
+	size_t take = min(n, master_reply_needed(hs));
+	size_t before = hs.got.size();
+	hs.got.insert(hs.got.end(), bytes, bytes + take);
+	// the code can be judged as soon as it is in, so a wrong one is turned away at once
+	if ((before < code_len()) && (hs.got.size() >= code_len()))
+	{
+		if (memcmp(hs.got.data(), legacy_code(), code_len()) == 0)
+		{
+			msg = "agent answered with the old, unsigned protocol - it has no panther_secret set or is an older pest++ build";
+			return -1;
+		}
+		if (memcmp(hs.got.data(), signed_code(), code_len()) != 0)
+		{
+			msg = "agent sent something that is not a pest++ panther message";
+			return -1;
+		}
+	}
+	if (master_reply_needed(hs) > 0)
+		return 0;
+	const uint8_t* rest = hs.got.data() + code_len();
+	if (rest[0] != uint8_t('R'))
+	{
+		msg = "agent's hmac handshake reply was the wrong message type";
+		return -1;
+	}
+	Key nw;
+	memcpy(nw.data(), rest + 1, nw.size());
+	Key want = labelled(base_key, "pestpp-panther-v1 agent proof", hs.nm, nw);
+	if (!equal_ct(want.data(), rest + 1 + 32, want.size()))
+	{
+		// tell the agent so it can say so plainly rather than just seeing a closed socket
+		out = start_msg('X');
+		msg = "agent's hmac proof failed - its panther_secret does not match this master's";
+		return -1;
+	}
+	// 3. master -> agent: code | 'C' | master proof
+	Key proof = labelled(base_key, "pestpp-panther-v1 master proof", hs.nm, nw);
+	out = start_msg('C');
+	out.insert(out.end(), proof.begin(), proof.end());
+	sess = Session();
+	sess.k_send = labelled(base_key, "pestpp-panther-v1 master to agent", hs.nm, nw);
+	sess.k_recv = labelled(base_key, "pestpp-panther-v1 agent to master", hs.nm, nw);
+	sess.active = true;
+	return 1;
+}
+
+bool master_handshake(int sockfd, const Key& base_key, Session& sess, int timeout_ms, string& msg)
+{
+	sess = Session();
+	MasterHandshake hs;
+	if (!send_all(sockfd, master_hello(hs)))
 	{
 		msg = "could not send the hmac handshake to the agent";
 		return false;
 	}
-
-	// 2. agent -> master: code | 'R' | agent random value | agent proof
-	string c = read_code(sockfd, timeout_ms);
-	if (c == "legacy")
+	auto start = chrono::steady_clock::now();
+	while (true)
 	{
-		msg = "agent answered with the old, unsigned protocol - it has no panther_secret set or is an older pest++ build";
-		return false;
+		int remaining = -1;
+		if (timeout_ms >= 0)
+		{
+			long long used = chrono::duration_cast<chrono::milliseconds>(chrono::steady_clock::now() - start).count();
+			remaining = int(max(0LL, (long long)timeout_ms - used));
+		}
+		int r = wait_readable(sockfd, remaining);
+		if (r <= 0)
+		{
+			msg = master_incomplete_reply_msg(hs, r == 0 ? "timeout" : "error");
+			return false;
+		}
+		uint8_t buf[128];
+		size_t want = min(sizeof(buf), master_reply_needed(hs));
+		int k = w_recv(sockfd, reinterpret_cast<int8_t*>(buf), int64_t(want), 0);
+		if (k <= 0)
+		{
+			msg = master_incomplete_reply_msg(hs, k == 0 ? "closed" : "error");
+			return false;
+		}
+		Session s;
+		vector<uint8_t> out;
+		int res = master_take_reply(hs, buf, size_t(k), base_key, s, out, msg);
+		if (res == 0)
+			continue;
+		bool sent = out.empty() || send_all(sockfd, out);
+		if (res < 0)
+			return false;
+		if (!sent)
+		{
+			msg = "could not send the hmac handshake confirmation to the agent";
+			return false;
+		}
+		sess = s;
+		return true;
 	}
-	if (c == "unknown")
-	{
-		msg = "agent sent something that is not a pest++ panther message";
-		return false;
-	}
-	if (!c.empty())
-	{
-		msg = "agent " + string(c == "timeout" ? "said nothing" : "closed the connection") +
-			" during the hmac handshake - most likely it has no panther_secret set or is an older pest++ build";
-		return false;
-	}
-	uint8_t rest[1 + 32 + 32];
-	string why;
-	if (!recv_exact(sockfd, rest, sizeof(rest), timeout_ms, why))
-	{
-		msg = "agent's hmac handshake reply was cut short (" + why + ")";
-		return false;
-	}
-	if (rest[0] != uint8_t('R'))
-	{
-		msg = "agent's hmac handshake reply was the wrong message type";
-		return false;
-	}
-	memcpy(nw.data(), rest + 1, nw.size());
-	Key want = labelled(base_key, "pestpp-panther-v1 agent proof", nm, nw);
-	if (!equal_ct(want.data(), rest + 1 + 32, want.size()))
-	{
-		// tell the agent so it can say so plainly rather than just seeing a closed socket
-		send_all(sockfd, start_msg('X'));
-		msg = "agent's hmac proof failed - its panther_secret does not match this master's";
-		return false;
-	}
-
-	// 3. master -> agent: code | 'C' | master proof
-	Key proof = labelled(base_key, "pestpp-panther-v1 master proof", nm, nw);
-	vector<uint8_t> m3 = start_msg('C');
-	m3.insert(m3.end(), proof.begin(), proof.end());
-	if (!send_all(sockfd, m3))
-	{
-		msg = "could not send the hmac handshake confirmation to the agent";
-		return false;
-	}
-	sess.k_send = labelled(base_key, "pestpp-panther-v1 master to agent", nm, nw);
-	sess.k_recv = labelled(base_key, "pestpp-panther-v1 agent to master", nm, nw);
-	sess.active = true;
-	return true;
 }
 
 bool agent_handshake(int sockfd, const Key& base_key, Session& sess, int first_timeout_ms, int timeout_ms, string& msg)

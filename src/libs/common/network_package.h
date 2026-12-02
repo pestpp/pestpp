@@ -54,7 +54,12 @@ public:
 	/// unsigned protocol, unchanged byte for byte. non-null = signed messages; a session that
 	/// is not active (no handshake yet) refuses to send or receive rather than fall back
 	std::pair<int,std::string> send(int sockfd, const void *data, int64_t data_len_l, panther_auth::Session* sess = nullptr);
-	std::pair<int,std::string> recv(int sockfd, panther_auth::Session* sess = nullptr);
+	/// max_buf_sz: the biggest whole message (header + data) this side will take. the size
+	/// comes off the network, so without a cap a made-up size makes this side try to allocate
+	/// it. files are sent in FILE_TRANS_BUF_SIZE pieces, so the cap only has to cover the
+	/// biggest single message - the master works its cap out from npar and nobs, an agent
+	/// (which gets the names before it knows how many there are) takes this default
+	std::pair<int,std::string> recv(int sockfd, panther_auth::Session* sess = nullptr, int64_t max_buf_sz = int64_t(10) << 30);
 	void reset(PackType _type, int _group, int _run_id, const std::string &_desc);
 	PackType get_type() const {return type;}
 	int64_t get_run_id() const { return run_id; }
@@ -62,6 +67,9 @@ public:
 	std::string get_info_txt();
 	const std::vector<int8_t> &get_data(){ return data; }
 	void print_header(std::ostream &fout);
+	/// the name of this message's type, or "unknown type N" when the type number is out of
+	/// range. the type comes off the network, so it is never used to index pack_strings directly
+	std::string type_name() const;
 
 
 private:
@@ -75,7 +83,7 @@ private:
 	static int8_t security_code[5];
 	std::vector<int8_t> data;
 	std::pair<int,std::string> send_signed(int sockfd, const void *data, int64_t data_len_l, panther_auth::Session& sess);
-	std::pair<int,std::string> recv_signed(int sockfd, panther_auth::Session& sess);
+	std::pair<int,std::string> recv_signed(int sockfd, panther_auth::Session& sess, int64_t max_buf_sz);
 };
 
 
