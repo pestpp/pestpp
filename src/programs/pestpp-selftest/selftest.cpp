@@ -3254,11 +3254,25 @@ static void test_panther_input_checks()
 
         vector<string> pn{ "P" }, on{ "O" };
         Observations obs;
-        double rt = 0;
+        double rt = -1;
         msg.clear();
         try { Serialization::unserialize(doubles({ 1.0, 2.0 }), pars, pn, obs, on, rt); }
         catch (const exception& e) { msg = e.what(); }
-        CHK(msg.find("run time") != string::npos, "a result with no run time is refused (" + msg + ")");
+        CHK(msg.empty() && rt == 0.0 && obs.get_rec("O") == 2.0,
+            "a result with no run time reads with run time 0 (" + msg + ")");
+        // exactly what pyemu's PyPestWorker sent before its fix: par and obs values then one zero byte
+        vector<int8_t> ppw = doubles({ 1.0, 2.0 });
+        ppw.push_back(0);
+        rt = -1;
+        msg.clear();
+        try { Serialization::unserialize(ppw, pars, pn, obs, on, rt); }
+        catch (const exception& e) { msg = e.what(); }
+        CHK(msg.empty() && rt == 0.0 && pars.get_rec("P") == 1.0 && obs.get_rec("O") == 2.0,
+            "a PyPestWorker result (values plus one zero byte) reads with run time 0 (" + msg + ")");
+        msg.clear();
+        try { Serialization::unserialize(doubles({ 1.0 }), pars, pn, obs, on, rt); }
+        catch (const exception& e) { msg = e.what(); }
+        CHK(msg.find("too short") != string::npos, "a result missing its obs values is still refused (" + msg + ")");
         Serialization::unserialize(doubles({ 1.0, 2.0, 4.5 }), pars, pn, obs, on, rt);
         CHK(rt == 4.5 && obs.get_rec("O") == 2.0, "a whole result still reads");
 

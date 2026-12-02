@@ -425,13 +425,13 @@ unsigned long Serialization::unserialize(const vector<int8_t> &ser_data, Paramet
 
 	bytes_read = unserialize(ser_data, pars, par_names, 0);
 	bytes_read += unserialize(ser_data, obs, obs_names, bytes_read);
+	// the run time is optional: pyemu's PyPestWorker (before its fix) sends the par and obs
+	// values followed by one zero byte and no run time. treat a missing run time as 0 rather
+	// than refusing the result - refusing it dropped the agent, its run went back in the
+	// queue, it reconnected and sent the same thing again, forever. never read past the end
 	if (ser_data.size() < bytes_read + sizeof(double))
-	{
-		stringstream ss;
-		ss << "Serialization::unserialize: data too short - no room for the run time after "
-			<< bytes_read << " bytes of parameter and observation values";
-		throw runtime_error(ss.str());
-	}
-	w_memcpy_s(&run_time, sizeof(double), ser_data.data() + bytes_read, sizeof(double));
+		run_time = 0.0;
+	else
+		w_memcpy_s(&run_time, sizeof(double), ser_data.data() + bytes_read, sizeof(double));
 	return bytes_read;
 }
