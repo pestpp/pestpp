@@ -50,6 +50,8 @@ jobs:
         run: |
           mkdir -p docs/media
           cp -r documentation/media/. docs/media/
+          mkdir -p docs/logo
+          cp documentation/logo/pestpp_logo_banner.png docs/logo/
 
       # Not -W, because these classes of warning cannot be fixed and cannot be silenced.
       # Instead every OTHER warning is an error, which is the gate -W was wanted for.
