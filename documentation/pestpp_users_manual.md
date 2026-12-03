@@ -1,5 +1,5 @@
 
- <img src="./media/image1.png" style="width:6.26806in;height:1.68194in" alt="A close up of a purple sign Description automatically generated" />
+ <img src="./logo/pestpp_logo_banner.png" style="width:6.26806in;height:2.2126in" alt="PEST++ logo" />
 
 # <a id='s1' />PEST++ Users Manual
 
@@ -172,6 +172,7 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
     - [5.3 Model Runs in Parallel](#s9-3)
         - [5.3.1 Concepts](#s9-3-1)
         - [5.3.2 Manager to Agent Communication](#s9-3-2)
+            - [5.3.2.1 Network Security](#s9-3-2-1)
         - [5.3.3 Running PESTPP-XXX as Manager and Agent](#s9-3-3)
         - [5.3.4 Run Management Record File](#s9-3-4)
         - [5.3.5 Run Management Control Variables](#s9-3-5)
@@ -198,6 +199,7 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
             - [5.3.5.21 panther_worker_partial_obs_command()](#s9-3-5-21)
             - [5.3.5.22 panther_worker_status_file()](#s9-3-5-22)
             - [5.3.5.23 panther_agent_max_failed_run_delta()](#s9-3-5-23)
+            - [5.3.5.24 panther_secret()](#s9-3-5-24)
     - [5.4 Run Book-Keeping Files](#s9-4)
         - [5.4.1 Failed Run Storage File](#s9-4-1)
         - [5.4.2 All Runs Storage File](#s9-4-2)
@@ -2482,6 +2484,16 @@ The PESTPP-XXX manager and the PESTPP-XXX agent communicate with each other usin
 
 When the PESTPP-XXX manager commences execution, it opens a so-called “port”. Agents must be informed of the IP address or hostname of the machine on which the manager is operating, and of the number of this port (see below). In contrast, the PESTPP-XXX manager does not need to know the locations of its agents. It knows that a agent exists through the TCP/IP connection which the agent initiates when it commences execution. Acceptance of this connection is sufficient for the communications pathway to exist. Then, whenever the manager requires that a agent carry out a model run, it sends parameter values to that agent through this connection. When the model run that is supervised by the agent is complete, the manager receives the values of model-calculated observations read from model output files by the agent through the same connection. It is oblivious to the location of the agent, and hence of the computer and folder in which these model runs are being carried out.
 
+#### <a id='s9-3-2-1' />5.3.2.1 Network Security
+
+The manager opens a TCP/IP port and accepts a connection from any program that can reach it. Messages between the manager and its agents are not encrypted. Anyone who can reach the manager's port can therefore join a run as an agent and return made-up model results. Anyone who can watch the network traffic can read parameter values, model outputs and transferred files.
+
+How much this matters depends on the network. On a trusted local network, or the internal network of a computing cluster, the risk is low. The risk is greater on public or shared networks, and on cloud machines whose ports are open to the internet.
+
+The *panther_secret()* option (see section 5.3.5.24) stops agents that do not hold a shared secret from joining a run, and detects messages that have been changed or replayed. It does not encrypt messages.
+
+Where network security is a concern, run the manager and agents over a virtual private network (VPN), or a mesh VPN such as Tailscale. This encrypts all traffic between machines and limits who can reach the manager's port. On cloud machines, also set firewall rules so that only the agents' addresses can reach the manager's port. *panther_secret()* can be used in addition to either.
+
 ### <a id='s9-3-3' />5.3.3 Running PESTPP-XXX as Manager and Agent
 
 When model runs are parallelized, execution of the PESTPP-XXX manager must be initiated using the following command:
@@ -2675,6 +2687,22 @@ A summary of quarantined hosts is written to the run management record file at t
 The check applies only when agents are connected from more than one host, since a single host has nothing to be compared against. This is re-evaluated continually, so the check begins to apply as soon as a second host connects. PEST++ will not quarantine the last host still in service, as this would leave no agents to complete the batch.
 
 The default value is 0, which disables the check. A value of 3 is a reasonable starting point when it is wanted.
+
+#### <a id='s9-3-5-24' />5.3.5.24 panther_secret()
+
+By default anything that can reach the manager's port can talk to it. Every message starts with the same fixed five bytes, which are there to screen out stray traffic, not to keep anyone out. Someone on the same network could send the manager made-up model results, or send agents requests to kill runs.
+
+Supplying *panther_secret(<string>)* turns on signing of every message between the manager and its agents. The manager and all agents must be given the same string. Because agents read the same control file as the manager, putting the option in that control file is usually all that is needed. When it is set:
+
+- when an agent connects, the manager and agent each prove to the other that they hold the secret, without sending the secret itself. An agent that cannot prove it is turned away before the manager acts on anything it sends, and the run management record file says why.
+- every message after that carries a short code worked out from the secret and the message's contents. A message that has been changed, made up, replayed or reordered fails the check and the connection is closed. Any run that agent had is returned to the waiting queue.
+- each connection gets its own keys, made fresh when it connects, so nothing recorded on one connection is any use on another, or after an agent reconnects.
+
+The secret must be at least 20 characters long, and the manager and agents stop with an error if it is shorter. Use a long random string, not a word or a number. The secret is only as safe as the control file that holds it, and anyone who has that file can sign messages. The secret is never written to the record file or the run management record file.
+
+Signing stops messages from being forged or changed. It does not hide them: parameter values, model outputs and transferred files can still be read by anyone who can watch the network traffic.
+
+When *panther_secret* is not supplied, which is the default, the manager and agents use the original, unsigned messages, and builds of PEST++ with and without this option work together as before. When it is supplied, every agent must also have it and must be a build that supports it. An agent from an older build, or one given no secret or a different secret, is turned away by the manager with a message in the run management record file. An agent that has the secret but connects to a manager without it stops with a message saying so.
 
 ## <a id='s9-4' />5.4 Run Book-Keeping Files
 

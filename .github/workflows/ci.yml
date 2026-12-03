@@ -55,8 +55,9 @@ jobs:
           # repo (test_dir), the rest from benchmarks (also_dir).
           # api_vs_exe_tests.py runs each tool BOTH ways - executable and api - on one control
           # file and diffs the output. The only tests that can catch an adapter quietly taking
-          # a different path through a tool; everything else judges the api against itself
-          - { test_dir: "pestpp-mou_benchmarks", test_repo: "https://github.com/pestpp/pestpp-mou_benchmarks", test_script: "../benchmarks/mou_tests.py ../benchmarks/mou_ppd_fitness_tests.py", also_dir: "benchmarks", also_script: "anafield_tests.py api_vs_exe_tests.py glm_jacobian_tests.py"}
+          # a different path through a tool; everything else judges the api against itself.
+          # panther_hmac_tests.py runs real masters and agents with and without panther_secret
+          - { test_dir: "pestpp-mou_benchmarks", test_repo: "https://github.com/pestpp/pestpp-mou_benchmarks", test_script: "../benchmarks/mou_tests.py ../benchmarks/mou_ppd_fitness_tests.py", also_dir: "benchmarks", also_script: "anafield_tests.py api_vs_exe_tests.py glm_jacobian_tests.py panther_hmac_tests.py"}
           - { test_dir: "benchmarks", test_repo: "https://github.com/usgs/pestpp", test_script: "structnoise_stress_tests.py"}
           - { test_dir: "pestpp-glm_benchmarks", test_repo: "https://github.com/pestpp/pestpp-glm_benchmarks", test_script: "../benchmarks/glm_test_base.py"}
           - { test_dir: "pestpp-mou_benchmarks", test_repo: "https://github.com/pestpp/pestpp-mou_benchmarks", test_script: "../benchmarks/henry_test.py"}
@@ -285,7 +286,10 @@ jobs:
 
   # the slow mf6 freyberg runs (the mf6_v5_* tests, moved out of basic_tests.py) - only on
   # the nightly run and manual runs, not on every push. win and linux only, so they dont take
-  # a mac slot
+  # a mac slot.
+  # panther_stress_tests.py runs real masters and agents through a proxy that makes the network
+  # misbehave (delays, tiny pieces, stalls, cut connections, changed bytes, agent churn, port
+  # scanners), with and without panther_secret - about 20 min, so nightly only
   pestppCI-infrequent:
     name: infrequent benchmarks
     if: >-
@@ -298,6 +302,7 @@ jobs:
         os: [windows-latest, ubuntu-latest]
         env:
           - { test_dir: "benchmarks", test_repo: "https://github.com/usgs/pestpp", test_script: "mf6_freyberg_tests.py"}
+          - { test_dir: "benchmarks", test_repo: "https://github.com/usgs/pestpp", test_script: "panther_stress_tests.py"}
     env: ${{ matrix.env }}
     steps: *ci_steps
 

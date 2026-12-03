@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="documentation/pestpplogo.png" alt="pestpplogo image">
+  <img src="documentation/logo/pestpp_logo_banner.png" alt="PEST++ logo" width="600">
 </p>
 
 
@@ -71,6 +71,11 @@ The PEST++ software suite includes several stand-alone tools for model-independe
 * ``pestpp-appl``: a utility run from the forward run script that applies the multiplier files set up by pyemu's ``PstFrom`` to the model input files - a compiled equivalent of ``pyemu.helpers.apply_list_and_array_pars()``. See section 5.6 of the user's manual.
 
 All members of the software suite can be compiled for PC, MAC, or Linux and have several run managers to support parallelization.  Windows users with older OS versions should use the ``iwin`` binaries (starting "i", compiled with intel C++) to avoid the dreaded MSVC missing runtime DLL issue.
+
+<br>
+
+## Network Security
+When model runs are spread across machines, the manager and agents talk over TCP/IP. These messages are not encrypted, and by default any program that can reach the manager's port can join a run. The risk is low on a trusted local network or cluster, and greater on public networks and cloud machines with open ports. The ``panther_secret()`` option keeps out agents that do not hold a shared secret and detects changed messages, but it does not encrypt traffic. Where security is a concern, run the manager and agents over a VPN or Tailscale. See section 5.3.2.1 of the user's manual.
 
 <br>
 

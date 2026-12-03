@@ -21,6 +21,7 @@
 #include "network_wrapper.h"
 #include <string>
 #include <set>
+#include <map>
 #include <deque>
 #include <unordered_map>
 #include <chrono>
@@ -100,7 +101,10 @@ public:
 	const std::vector<int>& get_timed_out_run_ids() const { return timed_out_run_ids; }
 
 	~AgentInfoRec(){}
+	/// this connection's hmac signing state - only used when panther_secret is set
+	panther_auth::Session& get_session() { return session; }
 private:
+	panther_auth::Session session;
 	bool supports_partial = false;
 	int socket_fd;
 	int run_id;
@@ -222,6 +226,11 @@ public:
 		const std::set<std::string>& quarantined, int max_failed_run_delta);
 	/// whether an agent in this state gets pinged
 	static bool pingable_state(AgentInfoRec::State state);
+	/// what to do with a RUN_FINISHED, RUN_FAILED or PARTIAL_OBS, given the run id in it and
+	/// the run id on the sending agent's record. a match is used. a mismatch is reported, and
+	/// then ignored with panther_secret set or used as before without it
+	enum class RunReportAction { USE, REPORT_AND_USE, REPORT_AND_IGNORE };
+	static RunReportAction decide_run_report(int64_t reported_run_id, int sent_run_id, bool hmac_on);
 
 	RunManagerPanther(const std::string &stor_filename, const std::string &port, std::ofstream &_f_rmr, int _max_n_failure,
 		double overdue_reched_fac, double overdue_giveup_fac, double overdue_giveup_minutes, bool _should_echo = true, const vector<string>& par_names=vector<string>(),
@@ -494,7 +503,51 @@ public:
 
 	void set_max_failed_run_delta(int d) { max_failed_run_delta = d; }
 
+	/// turns on hmac signing of every message (see panther_auth.h). an empty secret leaves it
+	/// off. must be called before any agent connects - i.e. right after construction. throws
+	/// if the secret is too short
+	void set_panther_secret(const std::string& secret);
+	bool get_hmac_on() const { return hmac_on; }
+
 private:
+	bool hmac_on = false;
+	panther_auth::Key hmac_base_key{};
+	// handed out for a socket with no agent record while signing is on: it is never active,
+	// so NetPackage refuses the send rather than fall back to an unsigned message
+	panther_auth::Session no_session;
+	/// the session to sign with for this socket: nullptr when signing is off
+	panther_auth::Session* session_for(int sock);
+	/// the biggest message the master will take from an agent: 1.5x a full set of par and
+	/// obs values plus the run time, plus the header, never less than a few file-transfer
+	/// pieces. worked out each time since the names can change (da cycles)
+	int64_t max_recv_bytes();
+	/// true if a RUN_FINISHED, RUN_FAILED or PARTIAL_OBS is about the run this agent was
+	/// sent. on a mismatch, writes it to the rmr file, then: panther_secret set - false, the
+	/// message is ignored; no secret - true, the message is used as before
+	bool accept_run_report(list<AgentInfoRec>::iterator agent_info_iter, NetPackage& net_pack);
+	/// with panther_secret set, a new connection waits here until it has proved it holds the
+	/// secret. the reply is read in the normal message loop as it arrives, so a connection
+	/// that says nothing (a port scanner, say) only holds up itself, never the master
+	struct PendingHandshake
+	{
+		panther_auth::MasterHandshake hs;
+		std::chrono::steady_clock::time_point start;
+		std::string peer;
+	};
+	std::map<int, PendingHandshake> pending_handshakes;
+	/// how long a new connection gets to finish the handshake
+	int handshake_timeout_ms = 10000;
+	/// at most this many handshakes at once; past it new connections are turned away
+	/// straight off, so a flood of connections can't use up the master's sockets
+	size_t max_pending_handshakes = 100;
+	void start_handshake(int sock);
+	void continue_handshake(int sock);
+	/// turns away any handshake that has run past handshake_timeout_ms
+	void expire_handshakes();
+	void reject_handshake(int sock, const std::string& why);
+	/// process_message() threw on a message from this socket: report it and drop the agent
+	/// (if process_message hasn't already) so its run goes back in the queue
+	void handle_message_error(int i_sock, const std::string& what);
 	
 	/*string get_time_string();
 	string get_time_string_short();*/
