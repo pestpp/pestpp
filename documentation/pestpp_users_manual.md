@@ -1,5 +1,5 @@
 
- <img src="./media/image1.png" style="width:6.26806in;height:1.68194in" alt="A close up of a purple sign Description automatically generated" />
+ <img src="./logo/pestpp_logo_banner.png" style="width:6.26806in;height:2.2126in" alt="PEST++ logo" />
 
 # <a id='s1' />PEST++ Users Manual
 

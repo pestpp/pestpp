@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="documentation/pestpplogo.png" alt="pestpplogo image">
+  <img src="documentation/logo/pestpp_logo_banner.png" alt="PEST++ logo" width="600">
 </p>
 
 
