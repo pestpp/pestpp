@@ -179,12 +179,31 @@ protected:
 	virtual void iteration_update_and_report(ostream &os, const ModelRun &base_run, ModelRun &upgrade, TerminationController &termination_ctl, RunManagerAbstract &run_manager);
 	void param_change_stats(double p_old, double p_new, bool &have_fac, double &fac_change, bool &have_rel,
 		double &rel_change);
+	// solve from test_upgrade_to_find_freeze_pars(), reusable by calc_upgrade_vec() when the test froze nothing new
+	struct UpgradeCache
+	{
+		Parameters upgrade;
+		Parameters grad;
+		bool valid = false;
+	};
+	// lambda-independent pieces of the upgrade solve, reused across lambdas with the same non-frozen pars
+	struct LambdaSolveCache
+	{
+		bool active = false;
+		vector<string> par_names;
+		Eigen::SparseMatrix<double> S; // DIAG scaling matrix
+		Eigen::VectorXd Sigma; // IDENT SVD of JtQJ
+		Eigen::VectorXd Sigma_trunc;
+		Eigen::SparseMatrix<double> U;
+		Eigen::SparseMatrix<double> Vt;
+	};
+	LambdaSolveCache lambda_solve_cache;
 	void calc_upgrade_vec(double i_lambda, Parameters &frozen_ctl_pars, QSqrtMatrix &Q_sqrt, const DynamicRegularization &regul,
 		Eigen::VectorXd &residuals_vec, vector<string> &obs_names_vec, const Parameters &base_run_ctl_pars,
-		Parameters &new_ctl_pars, Pest::LimitType &limit_type);
+		Parameters &new_ctl_pars, Pest::LimitType &limit_type, const UpgradeCache *cache = nullptr);
 	void test_upgrade_to_find_freeze_pars(double i_lambda, Parameters &frozen_ctl_pars, QSqrtMatrix &Q_sqrt, const DynamicRegularization &regul,
 		Eigen::VectorXd &residuals_vec, vector<string> &obs_names_vec, const Parameters &base_run_ctl_pars,
-		Parameters &new_ctl_pars);
+		Parameters &new_ctl_pars, UpgradeCache *cache = nullptr);
 	
 	
 	Eigen::VectorXd calc_residual_corrections(const Jacobian &jacobian, const Parameters &del_numeric_pars,
@@ -199,6 +218,7 @@ protected:
 		const Eigen::VectorXd &residuals_vec, const vector<string> &obs_names_vec,
 		const Parameters &base_run_active_ctl_par, const Parameters &freeze_active_ctl_pars,
 		DynamicRegularization &tmp_regul_scheme, bool scale_upgrade = false);
+	int clamp_model_pars_to_bounds(Parameters &model_pars);
 	int check_bnd_par(Parameters &new_freeze_active_ctl_pars, const Parameters &current_active_ctl_pars, 
 		const Parameters &new_upgrade_active_ctl_pars, 
 		const Parameters &new_grad_active_ctl_pars = Parameters(),
