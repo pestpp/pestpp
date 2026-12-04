@@ -1619,25 +1619,38 @@ ModelRun SVDSolver::iteration_upgrd(RunManagerAbstract &run_manager, Termination
 					std::cout << "Number of connected agents to be used for lambda upgrades: " << lmrun << std::endl;
 					fout_rec << "Number of connected agents to be used for lambda upgrade: " << lmrun << endl;
 
-					int current_product = lambda_vec.size() * lambda_scale_vec.size();
+					// each lambda gets the normal run plus one run per scale that isn't 1.0
+					std::sort(lambda_scale_vec.begin(), lambda_scale_vec.end());
+					size_t runs_per_lambda = 1;
+					for (double s : lambda_scale_vec)
+						if (s != 1.0)
+							runs_per_lambda++;
+					int current_product = lambda_vec.size() * runs_per_lambda;
 
 					// Loop until the product is less than or equal to lmrun
 					while (current_product > lmrun) {
 						// Decide whether to remove from lambda_vec or lambda_scale_vec
 						// A simple heuristic is to remove from the larger vector to balance them
-						if (lambda_vec.size() > lambda_scale_vec.size()) 
+						if ((lambda_vec.size() > runs_per_lambda || runs_per_lambda == 1) && lambda_vec.size() > 1)
 						{
 							lambda_vec.pop_back(); // Remove the largest lambda
 						} 
-						else 
+						else if (runs_per_lambda > 1)
 						{
-							lambda_scale_vec.pop_back(); // Remove the largest scale
+							// Remove the largest scale, but keep 1.0 since the normal run always happens
+							if (lambda_scale_vec.back() == 1.0)
+								lambda_scale_vec.erase(lambda_scale_vec.end() - 2);
+							else
+								lambda_scale_vec.pop_back();
+							runs_per_lambda--;
 						}
-						current_product = lambda_vec.size() * lambda_scale_vec.size();
+						else
+							break;
+						current_product = lambda_vec.size() * runs_per_lambda;
 					}
 
-					// Now, add lambdas if the product is still too small
-					while (current_product < lmrun) {
+					// Now, add lambdas while the runs for another lambda still fit
+					while (current_product + static_cast<int>(runs_per_lambda) <= lmrun) {
 						// Add a new lambda value.
 						double lowest_lambda = lambda_vec.front();
 						double highest_lambda = lambda_vec.back();
@@ -1654,8 +1667,8 @@ ModelRun SVDSolver::iteration_upgrd(RunManagerAbstract &run_manager, Termination
 						// Keep lambda_vec sorted after adding
 						std::sort(lambda_vec.begin(), lambda_vec.end());
 
-						current_product = lambda_vec.size() * lambda_scale_vec.size();
-						}
+						current_product = lambda_vec.size() * runs_per_lambda;
+					}
 					// set the new lambda vector and lambda scale vector back to the base scenario
 					std::sort(lambda_vec.begin(), lambda_vec.end());
 					std::sort(lambda_scale_vec.begin(), lambda_scale_vec.end());
@@ -1683,6 +1696,7 @@ ModelRun SVDSolver::iteration_upgrd(RunManagerAbstract &run_manager, Termination
 		ofstream &fout_frz = file_manager.open_ofile_ext("fpr");
 		frozen_active_ctl_pars.insert(failed_jac_pars.begin(), failed_jac_pars.end());
 		
+		Parameters base_numeric_pars = par_transform.model2numeric_cp(base_model_pars);
 		for (double i_lambda : lambda_vec)
 		{
 			prf_message.str("");
@@ -1720,15 +1734,16 @@ ModelRun SVDSolver::iteration_upgrd(RunManagerAbstract &run_manager, Termination
 			num_success_calc++;
 			performance_log->log_event("transforming upgrade pars to model pars");
 			Parameters new_par_model = par_transform.active_ctl2model_cp(new_pars);
+			clamp_model_pars_to_bounds(new_par_model);
 			performance_log->log_event("writing upgrade vector to csv file");
 			output_file_writer.write_upgrade(termination_ctl.get_iteration_number(), 0, i_lambda, 1.0, new_pars);
 			int run_id = run_manager.add_run(new_par_model, "normal", i_lambda);
 			num_lamb_runs++;
-			save_frozen_pars(fout_frz, frozen_active_ctl_pars, run_id);
+			save_frozen_pars(fout_frz, lam_frozen_active_ctl_pars, run_id);
 
 			//Add Scaled Upgrade Vectors
+            vector<string> frozen_par_names = lam_frozen_active_ctl_pars.get_keys();
             Parameters new_numeric_pars = par_transform.model2numeric_cp(new_par_model);
-            Parameters base_numeric_pars = par_transform.model2numeric_cp(base_model_pars);
             Parameters del_numeric_pars = new_numeric_pars - base_numeric_pars;
             
             for (double i_scale : lambda_scale_vec)
@@ -1741,7 +1756,7 @@ ModelRun SVDSolver::iteration_upgrd(RunManagerAbstract &run_manager, Termination
 
                 // Take frozen parameters OUT of the active control parameters
                 vector<string> erased_frozen_pars;
-                for (const auto& frozen_par_name : lam_frozen_active_ctl_pars.get_keys())
+                for (const auto& frozen_par_name : frozen_par_names)
                 {
                     if (scaled_active_ctl_pars.find(frozen_par_name) != scaled_active_ctl_pars.end())
                     {
@@ -1750,8 +1765,16 @@ ModelRun SVDSolver::iteration_upgrd(RunManagerAbstract &run_manager, Termination
                     }
                 }
 
-                // Enforce limits strictly on the parameters that are still in the collection
-                pest_scenario.enforce_par_limits(performance_log, scaled_active_ctl_pars, base_run_active_ctl_par, true, true);
+                // scales < 1 fall between the base pars and the already limited upgrade, so they can't
+                // violate limits and need no enforcement
+                if (i_scale > 1.0)
+                {
+                    // Enforce change limits on the parameters that are still in the collection; bounds are
+                    // clamped per parameter rather than shrinking the whole vector, unless tied bounds are
+                    // enforced since the final clamp in enforce_par_limits() doesn't reach tied pars
+                    pest_scenario.enforce_par_limits(performance_log, scaled_active_ctl_pars, base_run_active_ctl_par, true,
+                        pest_scenario.get_pestpp_options().get_enforce_tied_bounds());
+                }
 
                 // Put the frozen parameters back IN with their exact base values using insert().
                 // Record those same values as this run's frozen set: the frozen set is applied to
@@ -1767,6 +1790,7 @@ ModelRun SVDSolver::iteration_upgrd(RunManagerAbstract &run_manager, Termination
                 // --------------------------------------------------
 
                 scaled_pars = par_transform.active_ctl2model_cp(scaled_active_ctl_pars);
+                clamp_model_pars_to_bounds(scaled_pars);
                 
                 //now flip back to all ctl pars not just active...
                 // scaled_ctl_pars = par_transform.numeric2ctl_cp(scaled_pars);
@@ -2340,6 +2364,40 @@ void SVDSolver::irls_reweight(ostream &os, const ModelRun &run, int global_iter_
  *
  * @return Description.
  */
+int SVDSolver::clamp_model_pars_to_bounds(Parameters &model_pars)
+{
+	// last check before a run is added: clamp any par that ended up out of bounds (usually just round-off).
+	// tied pars can't be clamped on their own since they're recomputed from their parent, so just warn
+	Parameters ctl_pars = par_transform.model2ctl_cp(model_pars);
+	int num_clamped = 0;
+	stringstream ss;
+	for (auto &p : ctl_pars)
+	{
+		const ParameterRec *p_rec = ctl_par_info_ptr->get_parameter_rec_ptr(p.first);
+		if ((p.second >= p_rec->lbnd) && (p.second <= p_rec->ubnd))
+			continue;
+		if (p_rec->tranform_type == ParameterRec::TRAN_TYPE::TIED)
+		{
+			ss.str("");
+			ss << "WARNING: tied parameter " << p.first << " is out of bounds in upgrade run: " << p.second
+				<< " (bounds " << p_rec->lbnd << ", " << p_rec->ubnd << ")";
+			file_manager.rec_ofstream() << ss.str() << endl;
+			performance_log->log_event(ss.str());
+			continue;
+		}
+		p.second = (p.second < p_rec->lbnd) ? p_rec->lbnd : p_rec->ubnd;
+		num_clamped++;
+	}
+	if (num_clamped > 0)
+	{
+		ss.str("");
+		ss << "clamped " << num_clamped << " out of bounds parameters before adding upgrade run";
+		performance_log->log_event(ss.str());
+		model_pars = par_transform.ctl2model_cp(ctl_pars);
+	}
+	return num_clamped;
+}
+
 bool SVDSolver::par_heading_out_bnd(double p_org, double p_new, double lower_bnd, double upper_bnd)
 {
 	/*bool out_of_bnd = false;
@@ -2352,11 +2410,11 @@ bool SVDSolver::par_heading_out_bnd(double p_org, double p_new, double lower_bnd
 
 	int out_of_bnd = 0;
 	double tolerance = 1.0e-7;
-	if (((1.0 + tolerance) * p_org >= upper_bnd) && (p_new >= p_org))
+	if ((p_org >= upper_bnd - tolerance * abs(upper_bnd)) && (p_new >= p_org))
 	{
 		out_of_bnd = 1;
 	}
-	else if (((1.0 - tolerance) * p_org) <= lower_bnd && (p_new <= p_org)){
+	else if ((p_org <= lower_bnd + tolerance * abs(lower_bnd)) && (p_new <= p_org)){
 		out_of_bnd = 2;
 	}
 	return out_of_bnd;
@@ -2366,7 +2424,6 @@ int SVDSolver::check_bnd_par(Parameters &new_freeze_active_ctl_pars, const Param
     const Parameters &upgrade_active_ctl_pars, const Parameters &del_grad_active_ctl_pars,
     bool include_bound, bool clamp)
 {
-    double tolerance = 1.0e-3;
     int num_upgrade_out_grad_in = 0;
     double p_org;
     double p_new;
@@ -2411,14 +2468,14 @@ int SVDSolver::check_bnd_par(Parameters &new_freeze_active_ctl_pars, const Param
                 continue;
             
             //if ((include_bound) && ((1.0 + tolerance) * p_new >= upper_bnd) && (abs(p_new - upper_bnd) <= tolerance) && (clamp))
-			if ((include_bound) && ((1.0 + tolerance) * p_new >= upper_bnd) && (p_new != upper_bnd) && (clamp))
+			if ((include_bound) && (p_new > upper_bnd) && (clamp))
                 enforce_and_freeze(name_ptr, upper_bnd);
-			else if ((include_bound) && ((1.0 + tolerance) * p_new >= upper_bnd))
+			else if ((include_bound) && (p_new >= upper_bnd))
 				just_freeze(name_ptr, upper_bnd);
 			//else if ((include_bound) && ((1.0 + tolerance) * p_new >= upper_bnd) && (abs(p_new - lower_bnd) <= tolerance) && (clamp))
-            else if ((include_bound) && ((1.0 - tolerance) * p_new <= lower_bnd) && (p_new != lower_bnd) && (clamp))
+            else if ((include_bound) && (p_new < lower_bnd) && (clamp))
                 enforce_and_freeze(name_ptr, lower_bnd);
-			else if ((include_bound) && ((1.0 + tolerance) * p_new <= lower_bnd))
+			else if ((include_bound) && (p_new <= lower_bnd))
 				just_freeze(name_ptr, lower_bnd);
             else
             {

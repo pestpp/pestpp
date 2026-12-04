@@ -1741,19 +1741,21 @@ pair<string,double> Pest::enforce_par_limits(PerformanceLog* performance_log, Pa
 			}
 
 			else if (p.second < chg_lb)
+			{
 				temp = abs((last_val - chg_lb) / (last_val - p.second));
-			if ((temp > 1.0) || (temp < 0.0))
-			{
-				ss.str("");
-				ss << "Pest::enforce_par_limts() error: invalid lower parchglim scaling factor " << temp << " for par " << p.first << endl;
-				ss << " chglim:" << chg_lb << ", last_val:" << last_val << ", current_val:" << p.second << endl;
-				throw runtime_error(ss.str());
-			}
-			if (temp < scaling_factor)
-			{
-				scaling_factor = temp;
-				controlling_par = p.first;
-				control_type = "lower change limit";
+				if ((temp > 1.0) || (temp < 0.0))
+				{
+					ss.str("");
+					ss << "Pest::enforce_par_limts() error: invalid lower parchglim scaling factor " << temp << " for par " << p.first << endl;
+					ss << " chglim:" << chg_lb << ", last_val:" << last_val << ", current_val:" << p.second << endl;
+					throw runtime_error(ss.str());
+				}
+				if (temp < scaling_factor)
+				{
+					scaling_factor = temp;
+					controlling_par = p.first;
+					control_type = "lower change limit";
+				}
 			}
 		}
 
