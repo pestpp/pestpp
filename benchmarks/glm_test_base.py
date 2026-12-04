@@ -1116,9 +1116,10 @@ def glm_frozen_scaled_upgrade_test():
     parameters at their base value, so that is the value the .par must report.
     """
     import sys
-    test_d = "glm_frozen_scaled_test"
-    if os.path.exists(test_d):
-        shutil.rmtree(test_d)
+    # two levels down, like the other tests, so the module's relative exe_path resolves
+    test_d = os.path.join("glm_frozen_scaled_test", "run")
+    if os.path.exists("glm_frozen_scaled_test"):
+        shutil.rmtree("glm_frozen_scaled_test")
     os.makedirs(test_d)
     xs, ys = [1.0, 2.0, 3.0, 4.0], [1.0, -1.0, 2.0, 0.5]
     with open(os.path.join(test_d, "model.py"), "w") as f:
@@ -1152,12 +1153,8 @@ def glm_frozen_scaled_upgrade_test():
         df = pd.read_csv(os.path.join(test_d, name + ".iobj"), index_col=0)
         return df.loc[iteration, "total_phi"]
 
-    # not pyemu.os_utils.run: on Windows it appends ".exe" to a first token that ends in a
-    # quote, and unquoted it breaks on a path with spaces. subprocess takes the path as is;
-    # abspath because the child resolves a relative executable against cwd
     def run_glm(pst_name):
-        import subprocess
-        subprocess.check_call([os.path.abspath(exe_path), pst_name], cwd=test_d)
+        pyemu.os_utils.run("{0} {1}".format(exe_path, pst_name), cwd=test_d)
 
     write_pst("pest.pst", 0.99, 1.0, 1)
     run_glm("pest.pst")
