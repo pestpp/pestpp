@@ -2436,8 +2436,11 @@ int SVDSolver::check_bnd_par(Parameters &new_freeze_active_ctl_pars, const Param
     auto enforce_and_freeze = [&](const string* n_ptr, double val) {
         Parameters single_par;
         single_par.insert(*n_ptr, val);
+        // only pass the current value of this par so enforce_par_limits doesn't copy the full par set each call
+        Parameters single_current_par;
+        single_current_par.insert(*n_ptr, current_active_ctl_pars.get_rec(*n_ptr));
         
-        pest_scenario.enforce_par_limits(performance_log, single_par, current_active_ctl_pars, true, true);
+        pest_scenario.enforce_par_limits(performance_log, single_par, single_current_par, true, true);
         
         new_freeze_active_ctl_pars.insert(*n_ptr, single_par.get_rec(*n_ptr));
     };
@@ -2521,7 +2524,9 @@ int SVDSolver::check_bnd_par(Parameters &new_freeze_active_ctl_pars, const Param
                 // Apply the same individual isolation for tied bounds
                 Parameters single_tied_par;
                 single_tied_par.insert(tt_item.first, current_ctl_pars.get_rec(tt_item.first));
-                pest_scenario.enforce_par_limits(performance_log, single_tied_par, current_active_ctl_pars, true, true);
+                Parameters single_current_par;
+                single_current_par.insert(tt_item.first, current_active_ctl_pars.get_rec(tt_item.first));
+                pest_scenario.enforce_par_limits(performance_log, single_tied_par, single_current_par, true, true);
                 new_freeze_active_ctl_pars.insert(tt_item.first, single_tied_par.get_rec(tt_item.first));
             }
         }
