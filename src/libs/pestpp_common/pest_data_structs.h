@@ -374,6 +374,8 @@ public:
 	void set_opt_constraint_groups(vector<string> _grps) { opt_constraint_groups = _grps; }
 	double get_opt_risk()const { return opt_risk; }
 	void set_opt_risk(double _risk) { opt_risk = _risk; }
+	double get_opt_chance_share_dv_weight()const { return opt_chance_share_dv_weight; }
+	void set_opt_chance_share_dv_weight(double _w) { opt_chance_share_dv_weight = _w; }
 	//robust optimization: pair each decision-variable realization with its own uncertain
 	//parameter realization and optimize over that ensemble. pestpp-sqp only, and mutually
 	//exclusive with opt_risk - a robust run does no risk shifting at all.
@@ -963,6 +965,7 @@ private:
 	vector<string> opt_external_var_groups;
 	vector<string> opt_constraint_groups;
 	double opt_risk;
+	double opt_chance_share_dv_weight;
 	bool opt_use_robust;
 	double opt_direction;
 	double opt_iter_tol;

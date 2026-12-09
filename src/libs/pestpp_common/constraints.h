@@ -197,7 +197,8 @@ public:
 	Observations get_chance_shifted_constraints(Observations& _constraints_sim, double _risk, bool use_stack_anomalies=true);
 	Observations get_chance_shifted_constraints(Observations& current_obs, ObservationEnsemble& ensemble_oe, double _risk);
 
-	ObservationEnsemble get_chance_shifted_constraints(ParameterEnsemble& pe, ObservationEnsemble& oe, int gen, string risk_obj = string(), string opt_member=string());
+	ObservationEnsemble get_chance_shifted_constraints(ParameterEnsemble& pe, ObservationEnsemble& oe, int gen, string risk_obj = string(), string opt_member=string(),
+		const vector<string>& obs_obj_names = vector<string>());
 
 	double get_sum_of_violations(Parameters& pars, Observations& obs);
 	vector<double> get_sum_of_violations(ParameterEnsemble& pe, ObservationEnsemble& oe);
@@ -243,6 +244,10 @@ private:
 	
 	map<string, ObservationEnsemble> stack_oe_map;
 	map<string, Parameters> stack_pe_map;
+	//each stacked member's own (unshifted) run, recorded when the member is chance-shifted.  used
+	//to place stacked members in constraint/objective space when sharing stacks with members
+	//that aren't in the stack
+	map<string, Observations> stack_member_sim_map;
 
 	Observations get_stack_shifted_chance_constraints(Observations& current_obs, ObservationEnsemble& _stack_oe, double _risk, bool full_obs, bool use_stack_anomalies);
 

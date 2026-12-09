@@ -1271,7 +1271,7 @@ void RunManagerPanther::run_idle_async()
 			}
 
 			// Receive any waiting data from agents
-			listen(&terminate_idle_thread);
+			listen(&terminate_idle_thread, true);
 
 			if(terminate_idle_thread.get())
 			{
@@ -1525,7 +1525,7 @@ bool RunManagerPanther::ping(int i_sock)
  *
  * @return Description.
  */
-bool RunManagerPanther::listen(pest_utils::thread_flag* terminate/* = nullptr*/)
+bool RunManagerPanther::listen(pest_utils::thread_flag* terminate/* = nullptr*/, bool on_idle_thread/* = false*/)
 {
 	bool got_message = false;
 	struct sockaddr_storage remote_addr;
@@ -1585,7 +1585,7 @@ bool RunManagerPanther::listen(pest_utils::thread_flag* terminate/* = nullptr*/)
 				// carry on with the rest
 				try
 				{
-					process_message(i);
+					process_message(i, on_idle_thread);
 				}
 				catch (const exception& e)
 				{
@@ -2343,7 +2343,7 @@ void RunManagerPanther::report(std::string message,bool to_cout)
  *
  * @param i_sock Description.
  */
-void RunManagerPanther::process_message(int i_sock)
+void RunManagerPanther::process_message(int i_sock, bool on_idle_thread/* = false*/)
 {
 	NetPackage net_pack;
 	pair<int,string>  err;
@@ -2456,6 +2456,21 @@ void RunManagerPanther::process_message(int i_sock)
 			agent_info_iter->set_supports_partial(true);
 	}
 
+	else if (ignore_run_report_on_idle_thread(net_pack.get_type(), on_idle_thread))
+	{
+		// a run that was killed (overdue) or given up can still finish, and its report can land
+		// here between batches. storing it would read and write run storage from this thread
+		// while the caller reads results back from the same file stream on the main thread -
+		// that race is what threw "get_run_status_native() stream not good"
+		stringstream ss;
+		ss << " run_id:" << net_pack.get_run_id() << " " << net_pack.type_name() << " from:" << host_name << "$"
+			<< agent_info_iter->get_work_dir() << " arrived between batches - ignoring";
+		report(ss.str(), false);
+		// still free the agent's slot (in memory only, same as a kill report) so it isn't seen
+		// as busy when the next batch starts
+		auto it = get_active_run_iter(i_sock);
+		unschedule_run(it);
+	}
 	else if ( (net_pack.get_type() == NetPackage::PackType::RUN_FINISHED
 		|| net_pack.get_type() == NetPackage::PackType::RUN_FAILED
 		|| net_pack.get_type() == NetPackage::PackType::RUN_KILLED)
@@ -3049,6 +3064,15 @@ bool RunManagerPanther::accept_run_report(list<AgentInfoRec>::iterator agent_inf
 		ss << " - using it anyway since panther_secret is not set";
 	report(ss.str(), false);
 	return action == RunReportAction::REPORT_AND_USE;
+}
+
+bool RunManagerPanther::ignore_run_report_on_idle_thread(NetPackage::PackType type, bool on_idle_thread)
+{
+	// only the reports that read or write run storage when acted on. a kill report only touches
+	// the in-memory schedule, and late partial results have their own between-batch rule
+	if (!on_idle_thread)
+		return false;
+	return (type == NetPackage::PackType::RUN_FINISHED) || (type == NetPackage::PackType::RUN_FAILED);
 }
 
 RunManagerPanther::RunReportAction RunManagerPanther::decide_run_report(int64_t reported_run_id, int sent_run_id, bool hmac_on)

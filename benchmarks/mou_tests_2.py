@@ -2668,6 +2668,227 @@ def pi_output_test():
     assert len([f for f in os.listdir(m1) if "pi_pop" in f]) > 0
 
 
+def _chance_share_run(name, n_extra_dv=0, dv_weight=None, _exe_path=None, _port=None, _root=None, extra_options=None):
+    """runs the chance stack-sharing test problem and returns what the checks need.
+
+    two dec vars: q (0 to 25) drives the constraints, big (0 to 900) does nothing to them, plus
+    n_extra_dv more do-nothing dec vars (0 to 100). one uncertain par u, with a supplied stack of
+    20 values centered on parval1 (0). con_a = 20 - 0.8q + u has the same spread everywhere,
+    con_b = 20 - 0.8q + (0.5 + 0.2q)u has a spread that grows with q. the stack is only run at
+    generation 0, so every generation 1 child shares stacks with the generation 0 members.
+    """
+    _exe_path = exe_path if _exe_path is None else _exe_path
+    _port = port if _port is None else _port
+    _root = test_root if _root is None else _root
+    t_d = os.path.join(_root, name + "_template")
+    if os.path.exists(t_d):
+        shutil.rmtree(t_d)
+    os.makedirs(t_d)
+
+    extra = ["x{0:02d}".format(i) for i in range(n_extra_dv)]
+    dvs = ["q", "big"] + extra
+    with open(os.path.join(t_d, "forward_run.py"), "w") as f:
+        f.write("v = dict((l.split()[0], float(l.split()[1])) for l in open('in.dat'))\n")
+        f.write("q, big, u = v['q'], v['big'], v['u']\n")
+        f.write("with open('out.dat', 'w') as f:\n")
+        f.write("    f.write('obj_q {0:.15e}\\n'.format(q))\n")
+        f.write("    f.write('obj_big {0:.15e}\\n'.format(abs(big - 450.0)))\n")
+        f.write("    f.write('con_a {0:.15e}\\n'.format(20.0 - 0.8 * q + u))\n")
+        f.write("    f.write('con_b {0:.15e}\\n'.format(20.0 - 0.8 * q + (0.5 + 0.2 * q) * u))\n")
+    with open(os.path.join(t_d, "in.dat.tpl"), "w") as f:
+        f.write("ptf ~\n")
+        for pname in dvs + ["u"]:
+            f.write("{0} ~{0:<20s}~\n".format(pname))
+    onames = ["obj_q", "obj_big", "con_a", "con_b"]
+    with open(os.path.join(t_d, "out.dat.ins"), "w") as f:
+        f.write("pif ~\n")
+        for oname in onames:
+            f.write("l1 w !{0}!\n".format(oname))
+    bounds = {"q": (0.0, 25.0, 12.5), "big": (0.0, 900.0, 450.0), "u": (-5.0, 5.0, 0.0)}
+    for x in extra:
+        bounds[x] = (0.0, 100.0, 50.0)
+    with open(os.path.join(t_d, "in.dat"), "w") as f:
+        for pname in dvs + ["u"]:
+            f.write("{0} {1}\n".format(pname, bounds[pname][2]))
+    pyemu.os_utils.run("python forward_run.py", cwd=t_d)
+
+    pst = pyemu.Pst.from_io_files([os.path.join(t_d, "in.dat.tpl")], [os.path.join(t_d, "in.dat")],
+                                  [os.path.join(t_d, "out.dat.ins")], [os.path.join(t_d, "out.dat")],
+                                  pst_path=".")
+    par = pst.parameter_data
+    par.loc[:, "partrans"] = "none"
+    par.loc[:, "parchglim"] = "relative"
+    for pname, (lb, ub, val) in bounds.items():
+        par.loc[pname, "parlbnd"] = lb
+        par.loc[pname, "parubnd"] = ub
+        par.loc[pname, "parval1"] = val
+    par.loc[dvs, "pargp"] = "decvars"
+    par.loc["u", "pargp"] = "unc"
+    pst.rectify_pgroups()
+    obs = pst.observation_data
+    obs.loc[:, "weight"] = 1.0
+    obs.loc["obj_q", "obgnme"] = "greater_than_obj"
+    obs.loc["obj_big", "obgnme"] = "less_than_obj"
+    obs.loc[["con_a", "con_b"], "obgnme"] = "greater_than"
+    obs.loc[["con_a", "con_b"], "obsval"] = 5.0
+
+    # the stack: 20 fixed values of u, centered on parval1 so the stack mean is the member's own run
+    risk, nstack = 0.95, 20
+    u_stack = np.random.default_rng(11).normal(0.0, 1.0, nstack)
+    u_stack -= u_stack.mean()
+    stack = pd.DataFrame({p: bounds[p][2] for p in dvs}, index=["stack_{0}".format(i) for i in range(nstack)])
+    stack.loc[:, "u"] = u_stack
+    stack.to_csv(os.path.join(t_d, "stack.csv"))
+
+    pst.model_command = "python forward_run.py"
+    pst.pestpp_options["opt_dec_var_groups"] = "decvars"
+    pst.pestpp_options["mou_objectives"] = "obj_q,obj_big"
+    pst.pestpp_options["opt_chance_points"] = "all"
+    pst.pestpp_options["opt_risk"] = risk
+    pst.pestpp_options["opt_stack_size"] = nstack
+    pst.pestpp_options["opt_par_stack"] = "stack.csv"
+    pst.pestpp_options["opt_recalc_chance_every"] = 1000
+    pst.pestpp_options["mou_population_size"] = 10
+    pst.pestpp_options["mou_generator"] = "de"
+    if dv_weight is not None:
+        pst.pestpp_options["opt_chance_share_dv_weight"] = dv_weight
+    if extra_options is not None:
+        pst.pestpp_options.update(extra_options)
+    pst.control_data.noptmax = 1
+    pst.write(os.path.join(t_d, name + ".pst"), version=2)
+
+    m_d = os.path.join(_root, name + "_master")
+    pyemu.os_utils.start_workers(t_d, _exe_path, name + ".pst", 10, worker_root=_root,
+                                 master_dir=m_d, verbose=True, port=_port)
+
+    def load(dv_file, op_file):
+        dv = pd.read_csv(os.path.join(m_d, dv_file), index_col=0)
+        op = pd.read_csv(os.path.join(m_d, op_file), index_col=0)
+        dv.index = dv.index.map(str).str.lower()
+        op.index = op.index.map(str).str.lower()
+        dv.columns = dv.columns.str.lower()
+        op.columns = op.columns.str.lower()
+        return dv, op
+
+    # generation 0 is the stacked population. the generation 1 chance values only go to the
+    # unnumbered file, which holds the last generation (noptmax is 1)
+    dv0, op0 = load(name + ".0.dv_pop.csv", name + ".0.chance.obs_pop.csv")
+    dv1, op1 = load(name + ".1.chance.dv_pop.csv", name + ".chance.obs_pop.csv")
+    assert dv1.index.tolist() == op1.index.tolist(), "generation 1 dv and chance obs populations don't line up"
+    summ = pd.read_csv(os.path.join(m_d, "{0}.1.population_stack_summary.csv".format(name)))
+    summ.columns = summ.columns.str.strip().str.lower()
+    summ["member"] = summ["member"].map(str).str.lower()
+    summ["map_to_member"] = summ["map_to_member"].map(str).str.lower()
+    picked = summ.groupby("member")["map_to_member"].first()
+    w = 0.5 if dv_weight is None else dv_weight
+    return dict(dvs=dvs, bounds=bounds, u_stack=u_stack, risk=risk, dv0=dv0, op0=op0, dv1=dv1, op1=op1,
+                picked=picked, dv_weight=w)
+
+
+def _chance_share_check(r, con_b_tol, do_asserts=True):
+    """the checks for _chance_share_run():
+      1. stacked members: chance values match their own stack quantile (the control)
+      2. missing members, con_a: the member's own run shifted by the stack spread should be exact
+      3. missing members: the stacked member mou reports as nearest is the nearest by the blended
+         distance (dec vars scaled by bound range, constraints by stack stdev, objectives by their
+         spread across members)
+      4. missing members, con_b: chance value within con_b_tol of the member's own stack quantile
+    """
+    dvs, bounds, u_stack, dv0, op0, dv1, op1 = r["dvs"], r["bounds"], r["u_stack"], r["dv0"], r["op0"], r["dv1"], r["op1"]
+    nstack = len(u_stack)
+    # the member's own stack quantile, with the same index rule as the code for a greater-than constraint
+    idx = int((1.0 - r["risk"]) * nstack)
+
+    def own_quantile(q, con):
+        if con == "con_a":
+            vals = 20.0 - 0.8 * q + u_stack
+        else:
+            vals = 20.0 - 0.8 * q + (0.5 + 0.2 * q) * u_stack
+        return np.sort(vals)[idx]
+
+    def own_run(dv):
+        # the model at u = parval1 = 0
+        q = dv["q"]
+        return pd.DataFrame({"con_a": 20.0 - 0.8 * q, "con_b": 20.0 - 0.8 * q, "obj_q": q,
+                             "obj_big": (dv["big"] - 450.0).abs()})
+
+    stacked = dv0.index.tolist()
+    missing = [m for m in dv1.index if m not in stacked]
+    print("{0} stacked members, {1} missing members at generation 1".format(len(stacked), len(missing)))
+    assert len(missing) > 0, "no generation 1 members missing from the stack; test isn't exercising the sharing"
+
+    # 1. control: the stacked members match their own stack quantile
+    errs = []
+    for m in stacked:
+        for con in ["con_a", "con_b"]:
+            errs.append(abs(op0.loc[m, con] - own_quantile(dv0.loc[m, "q"], con)))
+    print("stacked members, largest error vs own stack quantile: {0:.3e}".format(max(errs)))
+
+    # the blended distance, worked out the same way as the code
+    rng = np.array([bounds[d][1] - bounds[d][0] for d in dvs])
+    dv_part = lambda m: ((((dv0[dvs].values - dv1.loc[m, dvs].values) / rng) ** 2).sum(axis=1) / len(dvs))
+    out0, out1 = own_run(dv0), own_run(dv1.loc[missing])
+    u_sd = u_stack.std()  # the stack stdev divides by n
+    scale = {"con_a": u_sd, "con_b": (0.5 + 0.2 * dv0["q"]).mean() * u_sd}
+    for o in ["obj_q", "obj_big"]:
+        scale[o] = np.concatenate([out0[o].values, out1[o].values]).std(ddof=1)
+    outs = [o for o in ["con_a", "con_b", "obj_q", "obj_big"] if scale[o] > 0.0]
+
+    def out_part(m):
+        return sum(((out0[o].values - out1.loc[m, o]) / scale[o]) ** 2 for o in outs) / len(outs)
+
+    rows = []
+    for m in missing:
+        q = dv1.loc[m, "q"]
+        dp, op = dv_part(m), out_part(m)
+        dist = r["dv_weight"] * dp / dp.max() + (1.0 - r["dv_weight"]) * op / op.max()
+        nearest = stacked[int(np.argmin(dist))]
+        rows.append(dict(member=m, q=q, big=dv1.loc[m, "big"],
+                         con_a=op1.loc[m, "con_a"], con_a_own=own_quantile(q, "con_a"),
+                         con_b=op1.loc[m, "con_b"], con_b_own=own_quantile(q, "con_b"),
+                         picked=r["picked"].get(m, ""), nearest=nearest, nearest_q=dv0.loc[nearest, "q"]))
+    df = pd.DataFrame(rows).set_index("member")
+    df["con_a_err"] = df.con_a - df.con_a_own
+    df["con_b_err"] = df.con_b - df.con_b_own
+    with pd.option_context("display.width", 250, "display.max_columns", 20):
+        print(df.round(3))
+    if not do_asserts:
+        return df
+
+    assert max(errs) < 1.0e-6, "stacked members don't match their own stack quantile; the test setup is wrong"
+    # 2. con_a has the same spread everywhere, so the member's own run plus the stack spread is exact
+    bad = df.loc[df.con_a_err.abs() > 1.0e-6]
+    assert bad.shape[0] == 0, "{0} of {1} missing members have con_a chance values that aren't their own " \
+                              "stack quantile (largest error {2:.3f})".format(bad.shape[0], df.shape[0],
+                                                                             df.con_a_err.abs().max())
+    # 3. the nearest stacked member by the blended distance
+    bad = df.loc[df.picked != df.nearest]
+    assert bad.shape[0] == 0, "{0} of {1} missing members mapped to a stacked member that isn't the nearest " \
+                              "by the blended distance".format(bad.shape[0], df.shape[0])
+    # 4. con_b's spread grows with q, so sharing can't be exact, but it should be close
+    bad = df.loc[df.con_b_err.abs() > con_b_tol]
+    assert bad.shape[0] == 0, "{0} of {1} missing members have con_b chance values more than {2} from their " \
+                              "own stack quantile (largest error {3:.3f})".format(bad.shape[0], df.shape[0], con_b_tol,
+                                                                                 df.con_b_err.abs().max())
+    return df
+
+
+def chance_all_missing_member_test(_exe_path=None, _port=None, _root=None):
+    """with opt_chance_points all, members that aren't in the current stack share the stacks of
+    nearby stacked members. checks those shared chance values against each member's own stack
+    quantile, which can be worked out exactly here. see _chance_share_run() and _chance_share_check()
+    """
+    r = _chance_share_run("chance_missing", _exe_path=_exe_path, _port=_port, _root=_root)
+    _chance_share_check(r, con_b_tol=0.5)
+
+
+def chance_all_missing_member_many_dv_test(_exe_path=None, _port=None, _root=None):
+    """same as chance_all_missing_member_test but with 20 more dec vars that do nothing, so most of
+    the dec var space has no bearing on the constraints
+    """
+    r = _chance_share_run("chance_missing_many_dv", n_extra_dv=20, _exe_path=_exe_path, _port=_port, _root=_root)
+    _chance_share_check(r, con_b_tol=0.5)
+
 
 if __name__ == "__main__":
     #basic_pso_test()

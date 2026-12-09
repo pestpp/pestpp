@@ -231,6 +231,10 @@ public:
 	/// then ignored with panther_secret set or used as before without it
 	enum class RunReportAction { USE, REPORT_AND_USE, REPORT_AND_IGNORE };
 	static RunReportAction decide_run_report(int64_t reported_run_id, int sent_run_id, bool hmac_on);
+	//a finished or failed report handled on the idle thread (between batches) is ignored: acting
+	//on it reads and writes run storage, which shares one file stream with the caller reading
+	//results back on the main thread. the run it describes was already settled for its batch
+	static bool ignore_run_report_on_idle_thread(NetPackage::PackType type, bool on_idle_thread);
 
 	RunManagerPanther(const std::string &stor_filename, const std::string &port, std::ofstream &_f_rmr, int _max_n_failure,
 		double overdue_reched_fac, double overdue_giveup_fac, double overdue_giveup_minutes, bool _should_echo = true, const vector<string>& par_names=vector<string>(),
@@ -472,9 +476,11 @@ private:
     int get_current_sleep_timeout_milliseconds(const int org_timeout_milliseconds);
 
     std::ofstream &f_rmr;
-	bool listen(pest_utils::thread_flag* terminate = nullptr);
+	//on_idle_thread: true only when called from run_idle_async(), between batches, while the
+	//caller may be reading run storage on the main thread
+	bool listen(pest_utils::thread_flag* terminate = nullptr, bool on_idle_thread = false);
 	bool process_model_run(int sock_id, NetPackage &net_pack);
-	void process_message(int i);
+	void process_message(int i, bool on_idle_thread = false);
 	void schedule_runs();
 	void init_agents(pest_utils::thread_flag* terminate = nullptr);
 	list<AgentInfoRec>::iterator add_agent(int sock_id);

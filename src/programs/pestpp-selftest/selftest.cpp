@@ -3321,6 +3321,23 @@ static void test_panther_input_checks()
         CHK(RunManagerPanther::decide_run_report(int64_t(5) + (int64_t(1) << 32), 5, true) == A::REPORT_AND_IGNORE,
             "a 64 bit run id that wraps to the sent one is not a match");
     }
+
+    // between batches the idle thread doesn't act on finished/failed reports. acting on one reads
+    // and writes run storage, and the caller is reading results back from the same file stream
+    // on the main thread - a mou sweep threw "get_run_status_native() stream not good" when a
+    // run killed as overdue finished anyway and its report landed on the idle thread
+    {
+        using P = NetPackage::PackType;
+        CHK(RunManagerPanther::ignore_run_report_on_idle_thread(P::RUN_FINISHED, true), "idle thread: a finished report is ignored");
+        CHK(RunManagerPanther::ignore_run_report_on_idle_thread(P::RUN_FAILED, true), "idle thread: a failed report is ignored");
+        CHK(!RunManagerPanther::ignore_run_report_on_idle_thread(P::RUN_FINISHED, false),
+            "main thread (in a batch or draining at its end): a finished report is used");
+        CHK(!RunManagerPanther::ignore_run_report_on_idle_thread(P::RUN_FAILED, false), "main thread: a failed report is used");
+        CHK(!RunManagerPanther::ignore_run_report_on_idle_thread(P::RUN_KILLED, true),
+            "idle thread: a kill report is still handled (it only touches the in-memory schedule)");
+        CHK(!RunManagerPanther::ignore_run_report_on_idle_thread(P::PING, true), "idle thread: a ping is still handled");
+        CHK(!RunManagerPanther::ignore_run_report_on_idle_thread(P::READY, true), "idle thread: a ready message is still handled");
+    }
 }
 
 static void test_fixed_instruction_misreads()
