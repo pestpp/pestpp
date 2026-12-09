@@ -1170,8 +1170,8 @@ def glm_frozen_scaled_upgrade_test():
     """the .par written for an accepted scaled-upgrade trial must reproduce its phi.
 
     p1 starts just inside its upper bound and the upgrade pushes it out, so it is frozen;
-    a single damped lambda makes the scale(1.10) trial the best. Scaled trials run frozen
-    parameters at their base value, so that is the value the .par must report.
+    a single damped lambda makes the scale(1.10) trial the best. Scales > 1 run frozen
+    parameters at their frozen value, so that is the value the .par must report.
     """
     import sys
     # two levels down, like the other tests, so the module's relative exe_path resolves
