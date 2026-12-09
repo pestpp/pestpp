@@ -1754,15 +1754,24 @@ ModelRun SVDSolver::iteration_upgrd(RunManagerAbstract &run_manager, Termination
                 
                 Parameters scaled_active_ctl_pars = par_transform.numeric2active_ctl_cp(scaled_pars);
 
-                // Take frozen parameters OUT of the active control parameters
+                // Take frozen parameters OUT of the active control parameters. The frozen set is applied to
+                // the run's parameters when its results are read back, so it must hold what was actually run.
+                // At scales < 1 a frozen par that moved lands between its base and frozen values, inside its
+                // bounds, so it is unfrozen: it keeps its scaled value and is dropped from this run's frozen set
+                Parameters scaled_frozen_active_ctl_pars = lam_frozen_active_ctl_pars;
                 vector<string> erased_frozen_pars;
                 for (const auto& frozen_par_name : frozen_par_names)
                 {
-                    if (scaled_active_ctl_pars.find(frozen_par_name) != scaled_active_ctl_pars.end())
+                    if (scaled_active_ctl_pars.find(frozen_par_name) == scaled_active_ctl_pars.end())
+                        continue;
+                    if ((i_scale < 1.0) && (lam_frozen_active_ctl_pars.get_rec(frozen_par_name) !=
+                        base_run_active_ctl_par.get_rec(frozen_par_name)))
                     {
-                        scaled_active_ctl_pars.erase(frozen_par_name);
-                        erased_frozen_pars.push_back(frozen_par_name);
+                        scaled_frozen_active_ctl_pars.erase(frozen_par_name);
+                        continue;
                     }
+                    scaled_active_ctl_pars.erase(frozen_par_name);
+                    erased_frozen_pars.push_back(frozen_par_name);
                 }
 
                 // scales < 1 fall between the base pars and the already limited upgrade, so they can't
@@ -1776,17 +1785,10 @@ ModelRun SVDSolver::iteration_upgrd(RunManagerAbstract &run_manager, Termination
                         pest_scenario.get_pestpp_options().get_enforce_tied_bounds());
                 }
 
-                // Put the frozen parameters back IN with their exact base values using insert().
-                // Record those same values as this run's frozen set: the frozen set is applied to
-                // the run's parameters when its results are read back, so it must hold what was
-                // actually run, not the freeze values used by the normal-length upgrade.
-                Parameters scaled_frozen_active_ctl_pars = lam_frozen_active_ctl_pars;
+                // Put the frozen parameters back IN at their frozen values, which is what the frozen set records:
+                // scaling past them would push them out of bounds, and pars that didn't move stay where they were
                 for (const auto& frozen_par_name : erased_frozen_pars)
-                {
-                    double base_val = base_run_active_ctl_par.get_rec(frozen_par_name);
-                    scaled_active_ctl_pars.insert(frozen_par_name, base_val);
-                    scaled_frozen_active_ctl_pars.update_rec(frozen_par_name, base_val);
-                }
+                    scaled_active_ctl_pars.insert(frozen_par_name, lam_frozen_active_ctl_pars.get_rec(frozen_par_name));
                 // --------------------------------------------------
 
                 scaled_pars = par_transform.active_ctl2model_cp(scaled_active_ctl_pars);
