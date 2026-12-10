@@ -313,8 +313,9 @@ def da_mf6_freyberg_test_1():
 def da_prep_4_mf6_freyberg_seq_tbl():
     test_d = "mf6_freyberg"
     t_d = os.path.join(test_d,"template_seq")
-    if not os.path.exists(t_d):
-        da_prep_4_mf6_freyberg_seq()
+    # always rebuilt - reusing a template_seq some earlier test left behind made this test's
+    # input depend on which tests ran before it
+    da_prep_4_mf6_freyberg_seq()
     pst = pyemu.Pst(os.path.join(t_d,"freyberg6_run_da1.pst"))
     pdf = pd.DataFrame({"perlen":31},index=np.arange(25))
     pdf.T.to_csv(os.path.join(t_d,"par_cycle_tbl.csv"))
@@ -638,14 +639,122 @@ def da_mf6_freyberg_test_3():
     pst.control_data.noptmax = -1
     pst.pestpp_options["ies_num_reals"] = 15
     pst.write(os.path.join(t_d, "freyberg6_run_da2.pst"), version=2)
+    m_d = os.path.join(test_d, "master_da_3")
     pyemu.os_utils.start_workers(t_d, exe_path.replace("ies", "da"), "freyberg6_run_da2.pst",
                                 num_workers=15, worker_root=test_d, port=port,
-                                master_dir=os.path.join(test_d, "master_da_2"), verbose=True)
+                                master_dir=m_d, verbose=True)
+
+    # noptmax=-1: every cycle just runs the ensemble forward, no updates. with
+    # sync_state_names the head state pars carry the same names as the head obs, so each
+    # cycle has to start from the heads simulated at the end of the cycle before
+    base = os.path.join(m_d, "freyberg6_run_da2")
+    state_names = [p for p in pst.par_names if p.startswith("head_")]
+    assert len(state_names) > 0
+    obs_cycles = pst.observation_data.cycle.astype(int)
+    cycles = sorted(obs_cycles.loc[obs_cycles >= 0].unique().tolist())
+    assert len(cycles) > 1, cycles
+    pcs_files = [f for f in os.listdir(m_d) if f.startswith("freyberg6_run_da2.") and f.endswith(".pcs.csv")]
+    assert len(pcs_files) == 0, pcs_files
+    pr_pe = pd.read_csv(base + ".global.prior.pe.csv", index_col=0)
+    nonstate = [p for p in pr_pe.columns if p not in state_names]
+    prev_oe = None
+    for cycle in cycles:
+        pe_file = base + ".global.{0}.pe.csv".format(cycle)
+        oe_file = base + ".global.{0}.oe.csv".format(cycle)
+        assert os.path.exists(pe_file), pe_file
+        assert os.path.exists(oe_file), oe_file
+        pe = pd.read_csv(pe_file, index_col=0)
+        oe = pd.read_csv(oe_file, index_col=0)
+        # nothing is estimated, so nothing but the states ever changes
+        d = (pe.loc[:, nonstate] - pr_pe.loc[pe.index, nonstate]).abs().max().max()
+        assert d < 1.0e-6, "pars changed in cycle {0}: {1}".format(cycle, d)
+        pe0 = pd.read_csv(base + ".{0}.0.par.csv".format(cycle), index_col=0)
+        if prev_oe is not None:
+            d = (pe0.loc[:, state_names] - prev_oe.loc[pe0.index, state_names]).abs()
+            d = (d / prev_oe.loc[pe0.index, state_names].abs().clip(lower=1.0)).max().max()
+            assert d < 1.0e-6, "states not passed into cycle {0}: {1}".format(cycle, d)
+        prev_oe = oe
 
 
 def seq_10par_xsec_state_est_test():
-    #todo: add localization to this test!
     test_d = "10par_xsec"
+
+    def check_cycles(m_d, descent=False, frozen_in_cycle1=None):
+        # the weight table below only weights cycles 1 and 3. so:
+        #  - every cycle writes its global pe and oe, and the global ensembles hold the same
+        #    realizations, under the same names, as the cycle ensembles they came from
+        #  - cycles 1 and 3 get an update (a pcs file, the strt states move), the others dont,
+        #    and nothing but the states changes in a cycle with no data
+        #  - each cycle starts from the heads simulated at the end of the cycle before
+        #    (state_par_link from the head1 obs to the strt pars)
+        #  - descent=True (the glm solve, noptmax > 1, more than just states adjustable): the
+        #    lambda testing only keeps upgrades that lower phi, so phi has to come down in the
+        #    weighted cycles. not asked of mda, which takes every step it is given, or of the
+        #    state-only noptmax=1 runs, where da doesnt rerun the updated ensemble
+        #    ("non-iterative state-estimation") so phi stays put by design
+        #  - frozen_in_cycle1: pars the localizer cuts off from the two obs weighted in
+        #    cycle 1 (h01_04 and h01_06) - they must not move in that cycle
+        print("checking", m_d)
+        base = os.path.join(m_d, "pest_seq")
+        weighted = [1, 3]
+        phi = pd.read_csv(base + ".global.phi.actual.csv")
+        prev_pe = pd.read_csv(base + ".global.prior.pe.csv", index_col=0)
+        prev_oe = None
+        for cycle in range(5):
+            pe_file = base + ".global.{0}.pe.csv".format(cycle)
+            oe_file = base + ".global.{0}.oe.csv".format(cycle)
+            assert os.path.exists(pe_file), pe_file
+            assert os.path.exists(oe_file), oe_file
+            pe = pd.read_csv(pe_file, index_col=0)
+            oe = pd.read_csv(oe_file, index_col=0)
+            cphi = phi.loc[phi.cycle == cycle, :]
+            assert cphi.shape[0] > 0, "no phi rows for cycle {0}".format(cycle)
+            last_iter = int(cphi.iteration.max())
+            pcs_files = [f for f in os.listdir(m_d) if f.startswith("pest_seq.global.{0}.".format(cycle))
+                         and f.endswith(".pcs.csv")]
+            pe0 = pd.read_csv(base + ".{0}.0.par.csv".format(cycle), index_col=0)
+            pe_last = pd.read_csv(base + ".{0}.{1}.par.csv".format(cycle, last_iter), index_col=0)
+
+            # the global pe has to carry each realization of the cycle pe under its own name
+            d = (pe.loc[pe_last.index, pe_last.columns] - pe_last).abs()
+            d = (d / pe_last.abs().clip(lower=1.0)).max(axis=1)
+            assert d.max() < 1.0e-6, "global pe rows dont match the cycle {0} pe by realization name, " \
+                "worst: {1}".format(cycle, d.loc[d >= 1.0e-6].sort_values().tail().to_dict())
+
+            if cycle in weighted:
+                assert len(pcs_files) > 0, "no pcs file for weighted cycle {0}".format(cycle)
+                assert last_iter >= 1, "weighted cycle {0} was not updated".format(cycle)
+                # with only the states uncertain, every realization runs the same model, so
+                # after cycle 0 they all carry nearly the same simulated heads - the ensemble
+                # has almost no spread left and the state update is tiny. so the check is
+                # only that the states moved at all
+                d = (pe_last.loc[:, strt_pars] - pe0.loc[pe_last.index, strt_pars]).abs().max().max()
+                print(cycle, "strt change", d)
+                assert d > 0.0, "strt states not updated in cycle {0}".format(cycle)
+                if descent:
+                    phi0 = cphi.loc[cphi.iteration == 0, "mean"].values[0]
+                    phil = cphi.loc[cphi.iteration == last_iter, "mean"].values[0]
+                    print(cycle, "phi", phi0, phil)
+                    assert phil < phi0, "phi not reduced in cycle {0}: {1} -> {2}".format(cycle, phi0, phil)
+                if frozen_in_cycle1 is not None and cycle == 1:
+                    # within the cycle, so this does not depend on the global bookkeeping
+                    d = (pe_last.loc[:, frozen_in_cycle1] - pe0.loc[pe_last.index, frozen_in_cycle1]).abs().max()
+                    assert d.max() < 1.0e-6, "localized pars moved in cycle 1: {0}".format(
+                        d.loc[d >= 1.0e-6].to_dict())
+            else:
+                assert len(pcs_files) == 0, pcs_files
+                assert last_iter == 0, "zero-weight cycle {0} iterated".format(cycle)
+                nonstate = [p for p in pe.columns if p not in strt_pars]
+                d = (pe.loc[:, nonstate] - prev_pe.loc[pe.index, nonstate]).abs().max().max()
+                assert d < 1.0e-6, "pars changed in zero-weight cycle {0}: {1}".format(cycle, d)
+            if prev_oe is not None:
+                # this cycle started from the heads simulated at the end of the last one
+                for sp in strt_pars:
+                    oname = sp.replace("strt", "h01")
+                    d = (prev_oe.loc[pe0.index, oname] - pe0.loc[:, sp]).abs().max()
+                    assert d < 1.0e-6, "state not passed into cycle {0}: {1} {2}".format(cycle, sp, d)
+            prev_pe, prev_oe = pe, oe
+
     t_d = scratch_template(os.path.join(test_d, "template"))
     pst = pyemu.Pst(os.path.join(t_d,"pest.pst"))
     par = pst.parameter_data
@@ -710,6 +819,7 @@ def seq_10par_xsec_state_est_test():
     pyemu.os_utils.start_workers(t_d, exe_path.replace("ies", "da"), "pest_seq.pst",
                                  num_workers=pst.pestpp_options["ies_num_reals"], worker_root=test_d, port=port,
                                  master_dir=os.path.join(test_d, "master_se_mda"), verbose=True)
+    check_cycles(os.path.join(test_d, "master_se_mda"))
 
     pst.pestpp_options["ies_localizer"] = "loc.mat"
     pst.write(os.path.join(t_d, "pest_seq.pst"), version=2)
@@ -717,12 +827,14 @@ def seq_10par_xsec_state_est_test():
     pyemu.os_utils.start_workers(t_d, exe_path.replace("ies", "da"), "pest_seq.pst",
                                  num_workers=pst.pestpp_options["ies_num_reals"], worker_root=test_d, port=port,
                                  master_dir=os.path.join(test_d, "master_se_mda_local"), verbose=True)
+    check_cycles(os.path.join(test_d, "master_se_mda_local"))
 
     pst.pestpp_options["ies_autoadaloc"] = True
     pst.write(os.path.join(t_d, "pest_seq.pst"), version=2)
     pyemu.os_utils.start_workers(t_d, exe_path.replace("ies", "da"), "pest_seq.pst",
                                  num_workers=pst.pestpp_options["ies_num_reals"], worker_root=test_d, port=port,
                                  master_dir=os.path.join(test_d, "master_se_mda_local_aad"), verbose=True)
+    check_cycles(os.path.join(test_d, "master_se_mda_local_aad"))
 
     pst.pestpp_options["ies_loc_type"] = "cov"
     pst.write(os.path.join(t_d, "pest_seq.pst"), version=2)
@@ -738,21 +850,28 @@ def seq_10par_xsec_state_est_test():
     pyemu.os_utils.start_workers(t_d, exe_path.replace("ies", "da"), "pest_seq.pst",
                                  num_workers=pst.pestpp_options["ies_num_reals"], worker_root=test_d, port=port,
                                  master_dir=os.path.join(test_d, "master_se_glm_local"), verbose=True)
+    check_cycles(os.path.join(test_d, "master_se_glm_local"))
 
     pst.pestpp_options["ies_autoadaloc"] = True
     pst.write(os.path.join(t_d, "pest_seq.pst"), version=2)
     pyemu.os_utils.start_workers(t_d, exe_path.replace("ies", "da"), "pest_seq.pst",
                                  num_workers=pst.pestpp_options["ies_num_reals"], worker_root=test_d, port=port,
                                  master_dir=os.path.join(test_d, "master_se_glm_local_aad"), verbose=True)
+    check_cycles(os.path.join(test_d, "master_se_glm_local_aad"))
 
     pst.pestpp_options["ies_loc_type"] = "cov"
     pst.write(os.path.join(t_d, "pest_seq.pst"), version=2)
     pyemu.os_utils.start_workers(t_d, exe_path.replace("ies", "da"), "pest_seq.pst",
                                  num_workers=pst.pestpp_options["ies_num_reals"], worker_root=test_d, port=port,
                                  master_dir=os.path.join(test_d, "master_se_glm_cov_aad"), verbose=True)
+    check_cycles(os.path.join(test_d, "master_se_glm_cov_aad"))
 
     pst.parameter_data.loc[:, "partrans"] = "log"
     loc = get_loc(pst)
+    # static pars only talk to the obs in their own cell, so in cycle 1 (only h01_04 and h01_06
+    # weighted) everything static outside cells 04 and 06 is cut off
+    frozen = [p for p in pst.adj_par_names if p not in strt_pars and not p.endswith("_04")
+              and not p.endswith("_06")]
     pyemu.Matrix.from_dataframe(loc).to_ascii(os.path.join(t_d, "loc.mat"))
     pst.pestpp_options["ies_autoadaloc"] = False
     pst.pestpp_options["ies_loc_type"] = "local"
@@ -765,18 +884,21 @@ def seq_10par_xsec_state_est_test():
     pyemu.os_utils.start_workers(t_d, exe_path.replace("ies", "da"), "pest_seq.pst",
                                  num_workers=pst.pestpp_options["ies_num_reals"], worker_root=test_d, port=port,
                                  master_dir=os.path.join(test_d, "master_se_glm"), verbose=True)
+    check_cycles(os.path.join(test_d, "master_se_glm"))
 
     pst.pestpp_options["ies_localizer"] = "loc.mat"
     pst.write(os.path.join(t_d, "pest_seq.pst"), version=2)
     pyemu.os_utils.start_workers(t_d, exe_path.replace("ies", "da"), "pest_seq.pst",
                                  num_workers=pst.pestpp_options["ies_num_reals"], worker_root=test_d, port=port,
                                  master_dir=os.path.join(test_d, "master_da_mda_local"), verbose=True)
+    check_cycles(os.path.join(test_d, "master_da_mda_local"), frozen_in_cycle1=frozen)
 
     pst.pestpp_options["ies_autoadaloc"] = True
     pst.write(os.path.join(t_d, "pest_seq.pst"), version=2)
     pyemu.os_utils.start_workers(t_d, exe_path.replace("ies", "da"), "pest_seq.pst",
                                  num_workers=pst.pestpp_options["ies_num_reals"], worker_root=test_d, port=port,
                                  master_dir=os.path.join(test_d, "master_da_mda_local_aad"), verbose=True)
+    check_cycles(os.path.join(test_d, "master_da_mda_local_aad"), frozen_in_cycle1=frozen)
 
     pst.pestpp_options["ies_loc_type"] = "cov"
     pst.write(os.path.join(t_d, "pest_seq.pst"), version=2)
@@ -791,18 +913,21 @@ def seq_10par_xsec_state_est_test():
     pyemu.os_utils.start_workers(t_d, exe_path.replace("ies", "da"), "pest_seq.pst",
                                  num_workers=pst.pestpp_options["ies_num_reals"], worker_root=test_d, port=port,
                                  master_dir=os.path.join(test_d, "master_da_glm_local"), verbose=True)
+    check_cycles(os.path.join(test_d, "master_da_glm_local"), descent=True, frozen_in_cycle1=frozen)
 
     pst.pestpp_options["ies_autoadaloc"] = True
     pst.write(os.path.join(t_d, "pest_seq.pst"), version=2)
     pyemu.os_utils.start_workers(t_d, exe_path.replace("ies", "da"), "pest_seq.pst",
                                  num_workers=pst.pestpp_options["ies_num_reals"], worker_root=test_d, port=port,
                                  master_dir=os.path.join(test_d, "master_da_glm_local_aad"), verbose=True)
+    check_cycles(os.path.join(test_d, "master_da_glm_local_aad"), descent=True, frozen_in_cycle1=frozen)
 
     pst.pestpp_options["ies_loc_type"] = "cov"
     pst.write(os.path.join(t_d, "pest_seq.pst"), version=2)
     pyemu.os_utils.start_workers(t_d, exe_path.replace("ies", "da"), "pest_seq.pst",
                                  num_workers=pst.pestpp_options["ies_num_reals"], worker_root=test_d, port=port,
                                  master_dir=os.path.join(test_d, "master_da_glm_cov_aad"), verbose=True)
+    check_cycles(os.path.join(test_d, "master_da_glm_cov_aad"), descent=True, frozen_in_cycle1=frozen)
 
 
 def seq_10par_xsec_fixed_test():
@@ -912,7 +1037,8 @@ def seq_10par_xsec_fixed_test():
 
 def seq_10par_diff_obspar_cycle_test():
     test_d = "10par_xsec"
-    t_d = os.path.join(test_d, "template_diff_parobs")
+    # a private copy - pest_seq.pst gets written into it below, and template_diff_parobs is tracked
+    t_d = scratch_template(os.path.join(test_d, "template_diff_parobs"))
     tpl_files = [f for f in os.listdir(t_d) if f.lower().endswith(".tpl")]
     in_files = [f.replace(".tpl","") if "cycle" not in f else ".".join([x for x in f.split(".")[:-1] if "cycle" not in x]) for f in tpl_files]
 
@@ -2138,9 +2264,44 @@ def pump_test_2():
     pst.pestpp_options["da_lambda_mults"] = 1.0
     pst.pestpp_options["lambda_scale_fac"] = 1.0
     pst.control_data.noptmax = 1
+    # these edits never reached the run before - the pst was not written back
+    pst.write(os.path.join(t_d, "es_pmp.pst"), version=2)
     pyemu.os_utils.start_workers(t_d,exe_path,"es_pmp.pst",num_workers=10,worker_root=test_d,
         master_dir=m_d)
-    
+
+    # everything is cycle -1, so this is one batch assimilation of all 2400 heads into the 10000
+    # k pars, starting from the supplied initial_k_ens.csv
+    nreals = pst.pestpp_options["da_num_reals"]
+    phi = pd.read_csv(os.path.join(m_d, "es_pmp.global.phi.actual.csv"))
+    print(phi.iloc[:, :6])
+    assert phi.iteration.max() == 1, phi.iteration.max()
+    phi0 = phi.loc[phi.iteration == 0, "mean"].values[0]
+    phi1 = phi.loc[phi.iteration == 1, "mean"].values[0]
+    assert phi1 < phi0, "phi not reduced: {0} -> {1}".format(phi0, phi1)
+    pcs_files = [f for f in os.listdir(m_d) if f.startswith("es_pmp.global.") and f.endswith(".1.pcs.csv")]
+    assert len(pcs_files) == 1, pcs_files
+    init_pe = pd.read_csv(os.path.join(t_d, "initial_k_ens.csv"), index_col=0)
+    init_pe.columns = init_pe.columns.str.lower()
+    pe_files = [f for f in os.listdir(m_d) if f.startswith("es_pmp.global.") and f.endswith(".pe.csv")
+                and "prior" not in f]
+    assert len(pe_files) == 1, pe_files
+    pe = pd.read_csv(os.path.join(m_d, pe_files[0]), index_col=0)
+    assert pe.shape == (nreals, pst.npar_adj), pe.shape
+    # the prior is the supplied ensemble, and the update moved it
+    pr_pe = pd.read_csv(os.path.join(m_d, "es_pmp.global.prior.pe.csv"), index_col=0)
+    init_pe.index = init_pe.index.astype(str)
+    pr_pe.index = pr_pe.index.astype(str)
+    pe.index = pe.index.astype(str)
+    # (the last realization is swapped for the base realization - ies_include_base)
+    reals = [r for r in pr_pe.index if r != "base"]
+    assert len(reals) == nreals - 1, pr_pe.index
+    d = (pr_pe.loc[reals, pe.columns] - init_pe.loc[reals, pe.columns]).abs().max().max()
+    assert d < 1.0e-6, "prior is not initial_k_ens.csv: {0}".format(d)
+    d = (pr_pe.loc["base", pe.columns] - pst.parameter_data.loc[pe.columns, "parval1"]).abs().max()
+    assert d < 1.0e-6, "base realization is not parval1: {0}".format(d)
+    d = (pe - pr_pe.loc[pe.index, pe.columns]).abs().max().max()
+    assert d > 1.0e-6, "k pars not updated"
+
 
 
 def seq_10par_diff_state_cycle_test():
@@ -2174,6 +2335,9 @@ def seq_10par_diff_state_cycle_test():
     pst.observation_data.loc[:,"cycle"] = -1
     pst.observation_data.loc[:,"state_par_link"] = ""
 
+    # the cycle obs below are added fresh, so they would get pyemu's placeholder obsval - keep
+    # the real ones to put back (with the placeholder, phi in the weighted cycles was ~2e20)
+    org_obsval = pst.observation_data.obsval.to_dict()
     pst.drop_observations(org_hds_ins_file,pst_path=".")
     pst.model_input_data.loc[:, "cycle"] = -1
     pst.model_output_data.loc[:, "cycle"] = -1
@@ -2218,6 +2382,8 @@ def seq_10par_diff_state_cycle_test():
         df_ins = pst.add_observations(cycle_ins_file,out_file=os.path.join(t_d,"10par_xsec.hds"),pst_path=".")
         pst.observation_data.loc[df_ins.obsnme,"cycle"] = cycle
         pst.observation_data.loc[df_ins.obsnme,"weight"] = 0
+        pst.observation_data.loc[df_ins.obsnme,"obsval"] = [org_obsval[o.replace("cycle{0}_".format(cycle),"")]
+                                                            for o in df_ins.obsnme]
         pst.model_output_data.loc[os.path.join(".",os.path.split(cycle_ins_file)[-1]),"cycle"] = cycle
         #print(df_init.parnme.iloc[:df_ins.shape[0]].values)
         pst.observation_data.loc[df_ins.obsnme[:10].values,"state_par_link"] = df_init.parnme.iloc[:df_ins.shape[0]].sort_values().values
@@ -2267,10 +2433,69 @@ def seq_10par_diff_state_cycle_test():
                                  num_workers=pst.pestpp_options["da_num_reals"], worker_root=test_d, port=port,
                                  master_dir=m_d, verbose=True)
 
-    # first check the global pe's after cycles with and without assimilation
-    #pe2 = pd.read_csv(os.path.join(m_d,"pest_seq.global.2.pe.csv"),index_col=0)
-    #pe1 = pd.read_csv(os.path.join(m_d,"pest_seq.global.1.pe.csv"),index_col=0)
+    # each cycle has its own initial and final state pars (strtcycle<c>_*, strtcycle<c>_final_*),
+    # linked to each other and to that cycle's h01 obs. the names differ from cycle to cycle,
+    # so nothing chains across cycles: cycle c+1 starts from its own prior states. what da
+    # does do with these links, per cycle:
+    #  - at the start of the cycle the final states get the simulated heads (obs -> final par)
+    #  - at the end, with da_use_simulated_states, the initial states get the simulated heads
+    #    (obs -> initial par)
+    # and only cycles 1 and 2 have weighted obs, so only they get an update
+    obs = pst.observation_data
+    par = pst.parameter_data
+    weighted = [1, 2]
+    pr_pe = pd.read_csv(os.path.join(m_d, "pest_seq.global.prior.pe.csv"), index_col=0)
+    phi = pd.read_csv(os.path.join(m_d, "pest_seq.global.phi.actual.csv"))
+    prev_pe = pr_pe
+    for cycle in range(mx_cycle):
+        pe = pd.read_csv(os.path.join(m_d, "pest_seq.global.{0}.pe.csv".format(cycle)), index_col=0)
+        oe = pd.read_csv(os.path.join(m_d, "pest_seq.global.{0}.oe.csv".format(cycle)), index_col=0)
+        cobs = obs.loc[(obs.cycle == cycle) & (obs.state_par_link.notna()) & (obs.state_par_link != ""), :]
+        init_names = cobs.state_par_link.tolist()
+        final_names = par.loc[par.state_par_link.isin(init_names), :].set_index("state_par_link").\
+            loc[init_names, "parnme"].tolist()
+        assert len(init_names) == 10 and len(final_names) == 10, (init_names, final_names)
+        cphi = phi.loc[phi.cycle == cycle, :]
+        last_iter = int(cphi.iteration.max())
+        pe_last = pd.read_csv(os.path.join(m_d, "pest_seq.{0}.{1}.par.csv".format(cycle, last_iter)), index_col=0)
 
+        # the global pe has to carry each realization of the cycle pe under its own name. not
+        # the final states: <cycle>.0.par.csv is saved before they get the simulated heads
+        cols = [c for c in pe_last.columns if c not in final_names]
+        d = (pe.loc[pe_last.index, cols] - pe_last.loc[:, cols]).abs()
+        d = (d / pe_last.loc[:, cols].abs().clip(lower=1.0)).max(axis=1)
+        assert d.max() < 1.0e-6, "global pe rows dont match the cycle {0} pe by realization name: {1}".\
+            format(cycle, d.loc[d >= 1.0e-6].to_dict())
+
+        # this cycle's states were untouched (prior draws) until this cycle ran
+        d = (prev_pe.loc[:, init_names] - pr_pe.loc[prev_pe.index, init_names]).abs().max().max()
+        assert d < 1.0e-6, "cycle {0} initial states changed before cycle {0}: {1}".format(cycle, d)
+
+        static = [p for p in pe.columns if par.loc[p, "cycle"] == -1]
+        pcs_file = os.path.join(m_d, "pest_seq.global.{0}.1.pcs.csv".format(cycle))
+        if cycle in weighted:
+            assert os.path.exists(pcs_file), pcs_file
+            assert last_iter == 1, "weighted cycle {0} not updated".format(cycle)
+            d = (pe.loc[:, static] - prev_pe.loc[pe.index, static]).abs().max().max()
+            print(cycle, "static par change", d)
+            assert d > 1.0e-6, "static pars not updated in weighted cycle {0}".format(cycle)
+        else:
+            assert not os.path.exists(pcs_file), pcs_file
+            assert last_iter == 0, "zero-weight cycle {0} iterated".format(cycle)
+            d = (pe.loc[:, static] - prev_pe.loc[pe.index, static]).abs().max().max()
+            assert d < 1.0e-6, "static pars changed in zero-weight cycle {0}: {1}".format(cycle, d)
+            # no update, so the final states are still the simulated heads put there at the start
+            d = (pe.loc[:, final_names].values - oe.loc[pe.index, cobs.obsnme].values)
+            d = np.abs(d).max()
+            assert d < 1.0e-6, "final states != simulated heads in cycle {0}: {1}".format(cycle, d)
+
+        if cycle < mx_cycle - 1:
+            # da_use_simulated_states: the end of this cycle puts the simulated heads into this
+            # cycle's initial states, which nothing later touches - so the next global pe shows them
+            next_pe = pd.read_csv(os.path.join(m_d, "pest_seq.global.{0}.pe.csv".format(cycle + 1)), index_col=0)
+            d = np.abs(next_pe.loc[:, init_names].values - oe.loc[next_pe.index, cobs.obsnme].values).max()
+            assert d < 1.0e-6, "simulated heads not put into cycle {0} initial states: {1}".format(cycle, d)
+        prev_pe = pe
 
 
 def seq_10par_xsec_ineq_test():

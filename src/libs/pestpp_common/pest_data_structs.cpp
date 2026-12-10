@@ -768,6 +768,10 @@ PestppOptions::ARG_STATUS PestppOptions::assign_value_by_key_legacy(string key, 
 	{
 		convert_ip(value, opt_risk);
 	}
+	else if (key == "OPT_CHANCE_SHARE_DV_WEIGHT")
+	{
+		convert_ip(value, opt_chance_share_dv_weight);
+	}
 
 	else if (key == "OPT_ITER_DERINC_FAC")
 	{
@@ -1506,6 +1510,13 @@ bool PestppOptions::assign_value_by_key_continued(const string& key, const strin
 		return true;
 	}
 
+	if (key == "PANTHER_SECRET")
+	{
+		// org_value, not value: the secret must keep its case
+		panther_secret = org_value;
+		return true;
+	}
+
 	if (key == "PANTHER_AGENT_NO_PING_TIMEOUT_SECS")
 	{
 		convert_ip(value, panther_agent_no_ping_timeout_secs);
@@ -2148,6 +2159,8 @@ void PestppOptions::summary_legacy(ostream& os) const
 	os << "panther_agent_restart_on_error: " << panther_agent_restart_on_error << endl;
 	os << "panther_worker_partial_obs_command: " << panther_worker_partial_obs_command << endl;
 	os << "panther_worker_status_file: " << panther_worker_status_file << endl;
+	// never echo the secret itself
+	os << "panther_secret: " << (panther_secret.empty() ? "" : "<set>") << endl;
 	os << "reg_use_achievable_target: " << reg_use_achievable_target << endl;
 	os << "panther_agent_no_ping_timeout_secs: " << panther_agent_no_ping_timeout_secs << endl;
 	os << "panther_debug_loop: " << panther_debug_loop << endl;
@@ -2234,6 +2247,7 @@ os << endl << "...pestpp-swp options:" << endl;
 		os << v << ",";
 	os << endl;
 	os << "opt_risk: " << opt_risk << endl;
+	os << "opt_chance_share_dv_weight: " << opt_chance_share_dv_weight << endl;
 	os << "opt_use_robust: " << opt_use_robust << endl;
 	os << "opt_iter_derinc_fac: " << opt_iter_derinc_fac << endl;
 	os << "opt_direction: " << opt_direction << endl;
@@ -2520,6 +2534,7 @@ void PestppOptions::set_defaults_legacy()
 	set_opt_ext_var_groups(vector<string>());
 	set_opt_constraint_groups(vector<string>());
 	set_opt_risk(0.5);
+	set_opt_chance_share_dv_weight(0.5);
 	set_opt_use_robust(false);
 	set_opt_direction(1.0);
 	set_opt_iter_tol(0.001);
@@ -2737,6 +2752,7 @@ void PestppOptions::set_defaults_legacy()
 	set_panther_agent_restart_on_error(false);
 	set_panther_worker_partial_obs_command("");
 	set_panther_worker_status_file("");
+	set_panther_secret("");
 	set_reg_use_achievable_target(true);
 	set_panther_agent_no_ping_timeout_secs(-1);
 	set_panther_agent_max_failed_run_delta(0);

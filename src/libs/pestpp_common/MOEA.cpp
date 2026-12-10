@@ -3021,9 +3021,9 @@ vector<int> MOEA::run_population(ParameterEnsemble& _dp, ObservationEnsemble& _o
 ObservationEnsemble MOEA::get_chance_shifted_op(ParameterEnsemble& _dp, ObservationEnsemble& _op, string& opt_member)
 {
 	if (get_risk_obj())
-		return constraints.get_chance_shifted_constraints(_dp, _op, iter, RISK_NAME, opt_member);
+		return constraints.get_chance_shifted_constraints(_dp, _op, iter, RISK_NAME, opt_member, obs_obj_names);
 	else
-		return constraints.get_chance_shifted_constraints(_dp, _op, iter, string(), opt_member);
+		return constraints.get_chance_shifted_constraints(_dp, _op, iter, string(), opt_member, obs_obj_names);
 }
 
 /**

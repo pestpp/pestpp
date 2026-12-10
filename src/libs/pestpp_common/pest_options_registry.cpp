@@ -289,6 +289,10 @@ const std::vector<OptionSpec>& PestppOptions::get_option_registry()
         [](PestppOptions& o,const string& value,const string&)->PestppOptions::ARG_STATUS{ double x; convert_ip(value,x); o.set_opt_risk(x); return PestppOptions::ARG_STATUS::ARG_ACCEPTED; },
         [](PestppOptions& o){ o.set_opt_risk(0.5); },
         [](const PestppOptions& o)->string{ std::ostringstream ss; ss<<o.get_opt_risk(); return ss.str(); } },
+    OptionSpec{ "OPT_CHANCE_SHARE_DV_WEIGHT", {}, OptType::DOUBLE, "opt", false,
+        [](PestppOptions& o,const string& value,const string&)->PestppOptions::ARG_STATUS{ double x; convert_ip(value,x); o.set_opt_chance_share_dv_weight(x); return PestppOptions::ARG_STATUS::ARG_ACCEPTED; },
+        [](PestppOptions& o){ o.set_opt_chance_share_dv_weight(0.5); },
+        [](const PestppOptions& o)->string{ std::ostringstream ss; ss<<o.get_opt_chance_share_dv_weight(); return ss.str(); } },
     OptionSpec{ "OPT_ITER_DERINC_FAC", {}, OptType::DOUBLE, "opt", false,
         [](PestppOptions& o,const string& value,const string&)->PestppOptions::ARG_STATUS{ double x; convert_ip(value,x); o.set_opt_iter_derinc_fac(x); return PestppOptions::ARG_STATUS::ARG_ACCEPTED; },
         [](PestppOptions& o){ o.set_opt_iter_derinc_fac(1.0); },
@@ -730,6 +734,13 @@ const std::vector<OptionSpec>& PestppOptions::get_option_registry()
         [](PestppOptions& o,const string& value,const string& org_value)->PestppOptions::ARG_STATUS{ o.set_panther_worker_status_file(org_value); return PestppOptions::ARG_STATUS::ARG_ACCEPTED; },
         [](PestppOptions& o){ o.set_panther_worker_status_file(""); },
         [](const PestppOptions& o)->string{ return o.get_panther_worker_status_file(); } },
+    // shared secret for hmac-signed panther messages (see panther_auth.h). master and agents
+    // must have the same value; empty = off. to_str never returns the secret itself, so it
+    // cant leak through the rec file option report or get_option().
+    OptionSpec{ "PANTHER_SECRET", {}, OptType::STRING, "panther", true,
+        [](PestppOptions& o,const string& value,const string& org_value)->PestppOptions::ARG_STATUS{ o.set_panther_secret(org_value); return PestppOptions::ARG_STATUS::ARG_ACCEPTED; },
+        [](PestppOptions& o){ o.set_panther_secret(""); },
+        [](const PestppOptions& o)->string{ return o.get_panther_secret().empty() ? string() : string("<set>"); } },
     OptionSpec{ "PANTHER_AGENT_NO_PING_TIMEOUT_SECS", {}, OptType::INT, "panther", false,
         [](PestppOptions& o,const string& value,const string&)->PestppOptions::ARG_STATUS{ int x; convert_ip(value,x); o.set_panther_agent_no_ping_timeout_secs(x); return PestppOptions::ARG_STATUS::ARG_ACCEPTED; },
         [](PestppOptions& o){ o.set_panther_agent_no_ping_timeout_secs(-1); },

@@ -1,5 +1,5 @@
 
- <img src="./media/image1.png" style="width:6.26806in;height:1.68194in" alt="A close up of a purple sign Description automatically generated" />
+ <img src="./logo/pestpp_logo_banner.png" style="width:6.26806in;height:2.2126in" alt="PEST++ logo" />
 
 # <a id='s1' />PEST++ Users Manual
 
@@ -172,6 +172,7 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
     - [5.3 Model Runs in Parallel](#s9-3)
         - [5.3.1 Concepts](#s9-3-1)
         - [5.3.2 Manager to Agent Communication](#s9-3-2)
+            - [5.3.2.1 Network Security](#s9-3-2-1)
         - [5.3.3 Running PESTPP-XXX as Manager and Agent](#s9-3-3)
         - [5.3.4 Run Management Record File](#s9-3-4)
         - [5.3.5 Run Management Control Variables](#s9-3-5)
@@ -198,6 +199,7 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
             - [5.3.5.21 panther_worker_partial_obs_command()](#s9-3-5-21)
             - [5.3.5.22 panther_worker_status_file()](#s9-3-5-22)
             - [5.3.5.23 panther_agent_max_failed_run_delta()](#s9-3-5-23)
+            - [5.3.5.24 panther_secret()](#s9-3-5-24)
     - [5.4 Run Book-Keeping Files](#s9-4)
         - [5.4.1 Failed Run Storage File](#s9-4-1)
         - [5.4.2 All Runs Storage File](#s9-4-2)
@@ -2482,6 +2484,16 @@ The PESTPP-XXX manager and the PESTPP-XXX agent communicate with each other usin
 
 When the PESTPP-XXX manager commences execution, it opens a so-called “port”. Agents must be informed of the IP address or hostname of the machine on which the manager is operating, and of the number of this port (see below). In contrast, the PESTPP-XXX manager does not need to know the locations of its agents. It knows that a agent exists through the TCP/IP connection which the agent initiates when it commences execution. Acceptance of this connection is sufficient for the communications pathway to exist. Then, whenever the manager requires that a agent carry out a model run, it sends parameter values to that agent through this connection. When the model run that is supervised by the agent is complete, the manager receives the values of model-calculated observations read from model output files by the agent through the same connection. It is oblivious to the location of the agent, and hence of the computer and folder in which these model runs are being carried out.
 
+#### <a id='s9-3-2-1' />5.3.2.1 Network Security
+
+The manager opens a TCP/IP port and accepts a connection from any program that can reach it. Messages between the manager and its agents are not encrypted. Anyone who can reach the manager's port can therefore join a run as an agent and return made-up model results. Anyone who can watch the network traffic can read parameter values, model outputs and transferred files.
+
+How much this matters depends on the network. On a trusted local network, or the internal network of a computing cluster, the risk is low. The risk is greater on public or shared networks, and on cloud machines whose ports are open to the internet.
+
+The *panther_secret()* option (see section 5.3.5.24) stops agents that do not hold a shared secret from joining a run, and detects messages that have been changed or replayed. It does not encrypt messages.
+
+Where network security is a concern, run the manager and agents over a virtual private network (VPN), or a mesh VPN such as Tailscale. This encrypts all traffic between machines and limits who can reach the manager's port. On cloud machines, also set firewall rules so that only the agents' addresses can reach the manager's port. *panther_secret()* can be used in addition to either.
+
 ### <a id='s9-3-3' />5.3.3 Running PESTPP-XXX as Manager and Agent
 
 When model runs are parallelized, execution of the PESTPP-XXX manager must be initiated using the following command:
@@ -2675,6 +2687,22 @@ A summary of quarantined hosts is written to the run management record file at t
 The check applies only when agents are connected from more than one host, since a single host has nothing to be compared against. This is re-evaluated continually, so the check begins to apply as soon as a second host connects. PEST++ will not quarantine the last host still in service, as this would leave no agents to complete the batch.
 
 The default value is 0, which disables the check. A value of 3 is a reasonable starting point when it is wanted.
+
+#### <a id='s9-3-5-24' />5.3.5.24 panther_secret()
+
+By default anything that can reach the manager's port can talk to it. Every message starts with the same fixed five bytes, which are there to screen out stray traffic, not to keep anyone out. Someone on the same network could send the manager made-up model results, or send agents requests to kill runs.
+
+Supplying *panther_secret(<string>)* turns on signing of every message between the manager and its agents. The manager and all agents must be given the same string. Because agents read the same control file as the manager, putting the option in that control file is usually all that is needed. When it is set:
+
+- when an agent connects, the manager and agent each prove to the other that they hold the secret, without sending the secret itself. An agent that cannot prove it is turned away before the manager acts on anything it sends, and the run management record file says why.
+- every message after that carries a short code worked out from the secret and the message's contents. A message that has been changed, made up, replayed or reordered fails the check and the connection is closed. Any run that agent had is returned to the waiting queue.
+- each connection gets its own keys, made fresh when it connects, so nothing recorded on one connection is any use on another, or after an agent reconnects.
+
+The secret must be at least 20 characters long, and the manager and agents stop with an error if it is shorter. Use a long random string, not a word or a number. The secret is only as safe as the control file that holds it, and anyone who has that file can sign messages. The secret is never written to the record file or the run management record file.
+
+Signing stops messages from being forged or changed. It does not hide them: parameter values, model outputs and transferred files can still be read by anyone who can watch the network traffic.
+
+When *panther_secret* is not supplied, which is the default, the manager and agents use the original, unsigned messages, and builds of PEST++ with and without this option work together as before. When it is supplied, every agent must also have it and must be a build that supports it. An agent from an older build, or one given no secret or a different secret, is turned away by the manager with a message in the run management record file. An agent that has the secret but connects to a manager without it stops with a message saying so.
 
 ## <a id='s9-4' />5.4 Run Book-Keeping Files
 
@@ -3564,6 +3592,7 @@ Note also that the number of control variables may change with time. Refer to th
 | *opt_stack_size(0)*             | integer  | Number of realizations to use in the stack. If positive, stack-based chance constraints are used. If *opt_par_stack* is not supplied, *opt_stack_size* realizations are drawn from the Prior. If *opt_par_stack* is supplied and the stack in that file is larger than *opt_stack_size*, the stack is truncated to *opt_stack_size*.                                                                                                                          |
 | *opt_par_stack()*               | string   | File containing a parameter stack. The file extension is used to determining CSV for binary (JCB) format. The stack in this file must constrain all adjustable parameters.                                                                                                                                                                                                                                                                                    |
 | *opt_obs_stack()*               | string   | File containing an observation stack. The file extension is used to determining CSV for binary (JCB) format. Supplying this file will forego evaluating the stack for the first iteration and possibly subsequent iterations depending on the value if *opt_recalc_chance_every*                                                                                                                                                                              |
+| *opt_chance_share_dv_weight(0.5)* | real   | PESTPP-MOU only, with *opt_chance_points(all)*. A number between 0.0 and 1.0 that sets how members that were not in the last stack evaluation pick the stacked members whose stacks they share. Nearness is a blend of nearness in decision variable space (each decision variable scaled by its bound range) and nearness in simulated constraint/objective space (each scaled by its stack standard deviation). This value is the weight on the decision variable part; 1.0 uses decision variables only, 0.0 uses simulated constraints/objectives only. |
 | *opt_include_bnd_pi(true)*      | boolean  | Augment the prior information constraints with a pair of constraints per decision variable holding it within its bounds. This is what keeps the linear program from being unbounded, so it should only be set false when the bounds are enforced some other way. Default is true. |
 | *opt_iter_derinc_fac(1.0)*      | real     | Factor by which the DERINC of every decision variable is multiplied after the first SLP iteration, so that response-matrix increments can be tightened as the solution is approached. Must be greater than 0.0 and no greater than 1.0. Default is 1.0, which leaves DERINC alone. |
 | *rand_seed(358183147)*         | unsigned integer  | Seed for the random number generator. Used for drawing the parameter stack when stack-based chance constraints are active. Also accepted as *random_seed*. |
@@ -3983,7 +4012,7 @@ Note that the default value for *ies_use_empirical_prior()* is *false*. Hence PE
 
 Like PESTPP-GLM and PEST, PESTPP-IES uses a Jacobian matrix as a basis for parameter adjustment. The mathematics of parameter adjustment which all of these programs implement is very similar, differing only in some of the details of how to handle problem ill-posedness. The major difference between PESTPP-IES on the one hand and PESTPP/PEST on the other hand is in how the Jacobian matrix is calculated. PESTPP-IES does not use finite parameter differences. Instead, it runs the model using the suite of random parameter fields that comprise an ensemble. It then inspects model outputs that correspond to members of the calibration dataset and calculates cross-covariances between these and individual parameters. From these covariances, with some matrix manipulation, it calculates an approximation to the Jacobian matrix. Where the number of realizations that comprise an ensemble is less than the number of adjustable parameters featured in the PEST control file, this Jacobian matrix is column-rank-deficient. Nevertheless, provided its rank is higher than the dimensionality of the calibration solution space, it can support attainment of parameter values which provide a good fit between model outputs and members of the calibration dataset.
 
-In calculating model-output-to-parameter cross-covariances, certain numerical advantages can be gained if differences between individual parameter realizations and the mean parameter field are scaled. This is done by dividing the difference between each parameter and its mean by the prior standard deviation of that parameter. PESTPP-IES performs this scaling if the *ies_use_prior_scaling()* control variable is set to *true*. Experience has demonstrated that prior scaling can be beneficial for problems that involve a very high number of parameters (over three hundred thousand), but that it is not so effective for problems that involve fewer parameters. The default value for *ies_use_prior_scaling()* is *false*.
+In calculating model-output-to-parameter cross-covariances, certain numerical advantages can be gained if differences between individual parameter realizations and the mean parameter field are scaled. This is done by dividing the difference between each parameter and its mean by the prior standard deviation of that parameter. PESTPP-IES performs this scaling if the *ies_use_prior_scaling()* control variable is set to *true*, which is the default. Set it to *false* to use the unscaled differences.
 
 ### <a id='s13-2-5' />9.2.5 The Marquardt Lambda
 
@@ -4275,7 +4304,7 @@ Note also that the number of control variables may change with time. Refer to th
 <td>If the objective function calculated for a given realization is greater than the current mean objective function of the ensemble plus the objective function standard deviation of the ensemble times <em>ies_bad_phi_sigma()</em>, that realization is treated as failed. If negative, its absolute value is treated as the upper quantile for identifying “bad” realizations.</td>
 </tr>
 <tr class="even">
-<td><em>ies_use_prior_scaling(false)</em></td>
+<td><em>ies_use_prior_scaling(true)</em></td>
 <td>Boolean</td>
 <td>Use a scaling factor based on the prior parameter distribution when evaluating parameter-to-model-output covariance used in calculation of the randomized Jacobian matrix.</td>
 </tr>
@@ -5325,7 +5354,7 @@ In contrast to PESTPP-OPT, which operates on a single solution, PESTPP-MOU uses 
 
 Stack-based chances can be evaluated in two ways with PESTPP-MOU: at each population individual (*opt_chance_points(all)*) or at a single representative point in decision variable space and then broadcast to each population individual (*opt_chance_points(single)*). Additionally, chances can be reused across generations or evaluated anew: *opt_recalc_chance_every* re-evaluates them every N generations (the default of 1 re-evaluates them every generation), and *opt_chance_schedule* names a file that sets, generation by generation, when they are re-evaluated. Chances are always evaluated for the initial population. Each of these options has implications for rigorousness and computational burden. For example, evaluating the population stack at a single representative point during evaluation of the initial population and then reusing this chance for all remaining generations is the computationally cheapest option: you only have to evaluate the parameter stack once for the entire analysis. On the other extreme, you can evaluate the stack at each population individual for each generation. This results in running the full parameter stacks hundreds if not thousands of times. The choice of how and when to evaluate chances in very problem specific and depends on many factors like nonlinearity of the problem, model run time, and available computational resources. Preliminary testing has indicated that evaluating the stack at each population individual of the initial population and then reusing the stack or subsequent generations might be an appropriate compromise in some settings (how’s that for vague…). Note that because of the potential for coupling between the chance estimates and the optimization problem, when chances are re-evaluated, pestpp-mou will re-evaluate all past solutions for dominance using the current chance estimates and will also reset the archive of nondominated solutions. This is necessary to avoid spurious early chance estimates yielding implausible domination relations or spurious infeasibilities for later generations.
 
-When chances are reused for generations, the PDFs/CDFs of the constraints/objectives are translated from the points in decision variable space where they were evaluated to the new population individuals using simple inverse-distance weighting. This assumes that points near each other in decision-variable space yield more similar chance results than points that are distance. The translation of PDFs/CDFs is done by differencing the simulated constraint/objective values between two points, assuming these values represent the mean of the PDFs.
+When chances are reused for generations (with *opt_chance_points(all)*), a population individual that was not in the last stack evaluation shares the stacks of the five nearest individuals that were, using inverse-distance weighting. Nearness is a blend of nearness in decision variable space, with each decision variable scaled by its bound range, and nearness in simulated constraint/objective space, with each scaled by its stack standard deviation; *opt_chance_share_dv_weight* sets the weight on the decision variable part. From each sharing stack, the shift from the stack mean to the risk-based value is applied to the individual's own simulated constraint value, so the individual keeps its own simulated value and borrows only the spread. This assumes the individual's simulated value is close to the mean of its own (unevaluated) stack.
 
 
 Chance constraints are not the only way to carry uncertainty through a PESTPP-MOU analysis. Supplying *opt_use_robust* as *true* selects robust optimization instead: each population member is paired with its own realization of the uncertain (that is, adjustable but non-decision-variable) parameters, and the population is optimized as it stands. No risk shifting is done at all - the uncertainty is carried by the pairing rather than applied as an offset to each constraint - so no chance runs are made. Because the two approaches are different answers to the same question, they are mutually exclusive: *opt_use_robust* cannot be combined with a non-neutral *opt_risk*, and PESTPP-MOU stops with a message if both are supplied.

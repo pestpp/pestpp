@@ -530,7 +530,7 @@ void EnsembleSolver::update_multimodal_components(const double mm_alpha) {
     ofstream csv;
     if (pest_scenario.get_pestpp_options().get_ies_verbose_level() > 1) {
         ss.str("");
-        ss << file_manager.get_base_filename() << "." << iter << "." << ".mm.info.csv";
+        ss << file_manager.get_base_filename() << "." << iter << ".mm.info.csv";
         csv.open(ss.str());
         csv << "pe_real_name,oe_real_name";
         for (int j = 0; j < subset_size; j++) {
@@ -1086,7 +1086,11 @@ void EnsembleSolver::nonlocalized_solve(double cur_lam,bool use_glm_form, Parame
         oe_real_names.push_back(names[i]);
     vector<string> pe_real_names = pe_upgrade.get_real_names();
     string obs_center_on;
-    if ((center_on.size() > 0) && (center_on != MEDIAN_CENTER_ON_NAME)) {
+    //the median has to center the obs anomalies too - left mean-centered, they cancel the
+    //median shift in the par anomalies and the upgrade comes out the same as the mean-centered one
+    if (center_on == MEDIAN_CENTER_ON_NAME)
+        obs_center_on = MEDIAN_CENTER_ON_NAME;
+    else if (center_on.size() > 0) {
         for (int i = 0; i < pe_real_names.size(); i++) {
             if (pe_real_names[i] == center_on) {
                 obs_center_on = oe_real_names[i];

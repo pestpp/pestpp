@@ -25,6 +25,7 @@
 #include "network_wrapper.h"
 #include <string>
 #include <sstream>
+#include <stdexcept>
 #include <memory>
 #include <cassert>
 #include "Serialization.h"
@@ -353,7 +354,9 @@ unsigned long Serialization::unserialize(const std::vector<int8_t> &data, Parame
 unsigned long Serialization::unserialize(const vector<int8_t> &ser_data, vector<string> &string_vec, unsigned long start_loc, unsigned long max_read_bytes)
 {
 	unsigned total_bytes_read = 0;
-	assert(start_loc < ser_data.size());
+	// was an assert, gone in release builds. nothing there means no names
+	if (start_loc >= ser_data.size())
+		return 0;
 	total_bytes_read = min<unsigned long>((unsigned long)(ser_data.size()-start_loc), max_read_bytes);
 	string tmp_str = NetPackage::extract_string(ser_data, start_loc, total_bytes_read);
 	//string tmp_str(ser_data.begin()+start_loc, ser_data.begin()+start_loc+total_bytes_read);
@@ -377,8 +380,17 @@ unsigned long Serialization::unserialize(const vector<int8_t> &ser_data, vector<
 unsigned long Serialization::unserialize(const vector<int8_t> &ser_data, Transformable &items, const vector<string> &names_vec, unsigned long start_loc)
 {
 	unsigned long total_bytes_read = 0;
-	size_t vec_size = (ser_data.size() - start_loc) / sizeof(double);
-	assert(vec_size >= names_vec.size());
+	// a real check, not an assert: asserts are gone in release builds, and this data comes
+	// off the network. a payload too short for the names would read past the end of it
+	if ((start_loc > ser_data.size()) ||
+		((ser_data.size() - start_loc) / sizeof(double) < names_vec.size()))
+	{
+		stringstream ss;
+		ss << "Serialization::unserialize: data too short - " << names_vec.size() << " values needed ("
+			<< names_vec.size() * sizeof(double) << " bytes) starting at byte " << start_loc
+			<< ", but the data is only " << ser_data.size() << " bytes";
+		throw runtime_error(ss.str());
+	}
 
 	items.clear();
 	double *value = 0;
@@ -413,6 +425,13 @@ unsigned long Serialization::unserialize(const vector<int8_t> &ser_data, Paramet
 
 	bytes_read = unserialize(ser_data, pars, par_names, 0);
 	bytes_read += unserialize(ser_data, obs, obs_names, bytes_read);
-	w_memcpy_s(&run_time, sizeof(double), ser_data.data() + bytes_read, sizeof(double));
+	// the run time is optional: pyemu's PyPestWorker (before its fix) sends the par and obs
+	// values followed by one zero byte and no run time. treat a missing run time as 0 rather
+	// than refusing the result - refusing it dropped the agent, its run went back in the
+	// queue, it reconnected and sent the same thing again, forever. never read past the end
+	if (ser_data.size() < bytes_read + sizeof(double))
+		run_time = 0.0;
+	else
+		w_memcpy_s(&run_time, sizeof(double), ser_data.data() + bytes_read, sizeof(double));
 	return bytes_read;
 }

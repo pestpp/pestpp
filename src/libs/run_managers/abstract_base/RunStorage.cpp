@@ -1215,7 +1215,9 @@ void RunStorage::check_rec_size(const vector<char> &serial_data) const
 void RunStorage::check_rec_id(int run_id)
 {
 	int n_runs = get_nruns();
-	if ( run_id + 1 > n_runs)
+	// negative ids used to get through here and on to a seek before the first run. a run id
+	// can come straight off the network, so both ends are checked
+	if ((run_id < 0) || (run_id + 1 > n_runs))
 	{
 		ostringstream msg;
 		msg << "Error in RunStorage routine: run id = " << run_id << " is not valid.  Valid values are 0 to " << n_runs - 1 << endl;

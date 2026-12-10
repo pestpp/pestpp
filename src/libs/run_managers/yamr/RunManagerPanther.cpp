@@ -1065,7 +1065,7 @@ void RunManagerPanther::end_batch(RUN_UNTIL_COND terminate_reason)
                 pair<map<string, ofstream *>::iterator, bool> ret = open_file_trans_streams.insert(
                         pair<string, ofstream *>(fname, new ofstream));
                 ofstream &out = *ret.first->second;
-                int file_size = out.tellp();
+                int64_t file_size = out.tellp();
                 out.flush();
                 out.close();
                 open_file_trans_streams.erase(ret.first);
@@ -1096,7 +1096,7 @@ void RunManagerPanther::end_batch(RUN_UNTIL_COND terminate_reason)
                 pair<map<string, ofstream *>::iterator, bool> ret = open_file_trans_streams.insert(
                         pair<string, ofstream *>(fname, new ofstream));
                 ofstream &out = *ret.first->second;
-                int file_size = out.tellp();
+                int64_t file_size = out.tellp();
                 out.flush();
                 out.close();
                 open_file_trans_streams.erase(ret.first);
@@ -1271,7 +1271,7 @@ void RunManagerPanther::run_idle_async()
 			}
 
 			// Receive any waiting data from agents
-			listen(&terminate_idle_thread);
+			listen(&terminate_idle_thread, true);
 
 			if(terminate_idle_thread.get())
 			{
@@ -1492,7 +1492,7 @@ bool RunManagerPanther::ping(int i_sock)
 		const char* data = "\0";
 
 		NetPackage net_pack(NetPackage::PackType::PING, 0, 0, "");
-		pair<int,string> err = net_pack.send(i_sock, data, 0);
+		pair<int,string> err = net_pack.send(i_sock, data, 0, session_for(i_sock));
 		
 		if (err.first <= 0)
 		{
@@ -1525,7 +1525,7 @@ bool RunManagerPanther::ping(int i_sock)
  *
  * @return Description.
  */
-bool RunManagerPanther::listen(pest_utils::thread_flag* terminate/* = nullptr*/)
+bool RunManagerPanther::listen(pest_utils::thread_flag* terminate/* = nullptr*/, bool on_idle_thread/* = false*/)
 {
 	bool got_message = false;
 	struct sockaddr_storage remote_addr;
@@ -1558,21 +1558,148 @@ bool RunManagerPanther::listen(pest_utils::thread_flag* terminate/* = nullptr*/)
 				addr_len = sizeof remote_addr;
 				newfd = w_accept(listener,(struct sockaddr *)&remote_addr, &addr_len);
 				if (newfd == -1) {}
+				else if (hmac_on)
+				{
+					// with panther_secret set, an agent only gets a record once it has proved it
+					// holds the secret. the opening message goes out now and the reply is read
+					// below as it arrives - waiting for it here would stop the whole master
+					start_handshake(newfd);
+				}
 				else
 				{
 					add_agent(newfd);
 				}
+			}
+			else if (pending_handshakes.find(i) != pending_handshakes.end())
+			{
+				continue_handshake(i);
 			}
 			else  // handle data from a client
 			{
 				//set the ping flag since the slave sent something back
 				list<AgentInfoRec>::iterator iter = socket_to_iter_map.at(i);
 				iter->set_ping(false);
-				process_message(i);
+				// a bad message from one agent costs that agent, not the run. the checks in
+				// NetPackage and Serialization throw rather than read past the end, and this
+				// is where that lands: drop the agent (its run goes back in the queue) and
+				// carry on with the rest
+				try
+				{
+					process_message(i, on_idle_thread);
+				}
+				catch (const exception& e)
+				{
+					handle_message_error(i, e.what());
+				}
+				catch (...)
+				{
+					handle_message_error(i, "unknown error");
+				}
 			} // END handle data from client
 		} // END got new incoming connection
 	} // END looping through file descriptors
+	expire_handshakes();
 	return got_message;
+}
+
+void RunManagerPanther::start_handshake(int sock)
+{
+	string peer = w_getnameinfo_string(sock);
+	if (pending_handshakes.size() >= max_pending_handshakes)
+	{
+		stringstream ss;
+		ss << "agent rejected from " << peer << ": already " << pending_handshakes.size()
+			<< " connections part way through the hmac handshake";
+		report(ss.str(), true);
+		w_close(sock);
+		return;
+	}
+	PendingHandshake ph;
+	ph.start = chrono::steady_clock::now();
+	ph.peer = peer;
+	vector<uint8_t> hello = panther_auth::master_hello(ph.hs);
+	int64_t len = int64_t(hello.size());
+	int n = w_sendall(sock, reinterpret_cast<int8_t*>(hello.data()), &len);
+	if ((n <= 0) || (len != int64_t(hello.size())))
+	{
+		report("agent rejected from " + peer + ": could not send the hmac handshake to the agent", true);
+		w_close(sock);
+		return;
+	}
+	pending_handshakes[sock] = ph;
+	FD_SET(sock, &master);
+	if (sock > fdmax)
+		fdmax = sock;
+}
+
+void RunManagerPanther::continue_handshake(int sock)
+{
+	PendingHandshake& ph = pending_handshakes.at(sock);
+	// select says there is something to read, so this does not wait. never more than the
+	// reply still needs, so nothing after it is taken by mistake
+	uint8_t buf[128];
+	size_t want = min(sizeof(buf), panther_auth::master_reply_needed(ph.hs));
+	int k = w_recv(sock, reinterpret_cast<int8_t*>(buf), int64_t(want), 0);
+	if (k <= 0)
+	{
+		reject_handshake(sock, panther_auth::master_incomplete_reply_msg(ph.hs, k == 0 ? "closed" : "error"));
+		return;
+	}
+	panther_auth::Session sess;
+	vector<uint8_t> out;
+	string why;
+	int res = panther_auth::master_take_reply(ph.hs, buf, size_t(k), hmac_base_key, sess, out, why);
+	if (res == 0)
+		return;
+	bool sent = true;
+	if (!out.empty())
+	{
+		int64_t len = int64_t(out.size());
+		int n = w_sendall(sock, reinterpret_cast<int8_t*>(out.data()), &len);
+		sent = (n > 0) && (len == int64_t(out.size()));
+	}
+	if (res < 0)
+	{
+		reject_handshake(sock, why);
+		return;
+	}
+	if (!sent)
+	{
+		reject_handshake(sock, "could not send the hmac handshake confirmation to the agent");
+		return;
+	}
+	string peer = ph.peer;
+	pending_handshakes.erase(sock);
+	list<AgentInfoRec>::iterator it = add_agent(sock);
+	it->get_session() = sess;
+	report("hmac handshake ok with agent: " + peer, false);
+}
+
+void RunManagerPanther::expire_handshakes()
+{
+	if (pending_handshakes.empty())
+		return;
+	auto now = chrono::steady_clock::now();
+	vector<int> expired;
+	for (auto& p : pending_handshakes)
+	{
+		long long ms = chrono::duration_cast<chrono::milliseconds>(now - p.second.start).count();
+		if (ms > handshake_timeout_ms)
+			expired.push_back(p.first);
+	}
+	for (int sock : expired)
+		reject_handshake(sock, panther_auth::master_incomplete_reply_msg(pending_handshakes.at(sock).hs, "timeout"));
+}
+
+void RunManagerPanther::reject_handshake(int sock, const string& why)
+{
+	auto it = pending_handshakes.find(sock);
+	string peer = (it != pending_handshakes.end()) ? it->second.peer : w_getnameinfo_string(sock);
+	report("agent rejected from " + peer + ": " + why, true);
+	if (it != pending_handshakes.end())
+		pending_handshakes.erase(it);
+	FD_CLR(sock, &master);
+	w_close(sock);
 }
 
 /**
@@ -1586,6 +1713,16 @@ void RunManagerPanther::close_agents()
 		if (slave_info_iter != slave_info_set.end())
 			close_slave(slave_info_iter);
 	}*/
+	// connections still part way through the handshake are not agents yet - just close them
+	vector<int> pending;
+	for (auto& p : pending_handshakes)
+		pending.push_back(p.first);
+	for (int sock : pending)
+	{
+		FD_CLR(sock, &master);
+		w_close(sock);
+	}
+	pending_handshakes.clear();
 	int tries = 0;
 	int max_tries = 1e6;
 	while (socket_to_iter_map.size() > 0)
@@ -1650,11 +1787,11 @@ void RunManagerPanther::close_agent(list<AgentInfoRec>::iterator agent_info_iter
 		pair<map<string ,ofstream*>::iterator, bool> ret = open_file_trans_streams.insert(pair<string,ofstream*>(fname,new ofstream));
 		auto it = open_file_trans_streams.find(fname);
 		/*ofstream& out = *ret.first->second;
-        int file_size = out.tellp();
+        int64_t file_size = out.tellp();
         out.flush();
         out.close();*/
 		//open_file_trans_streams.erase(ret.first);
-		int file_size = it->second->tellp();
+		int64_t file_size = it->second->tellp();
 		it->second->flush();
 		it->second->close();
 		delete it->second;
@@ -2139,7 +2276,7 @@ int RunManagerPanther::schedule_run(int run_id, std::list<list<AgentInfoRec>::it
 
 		//  info_txt = "sending run to " + host_name + ":" + (*it_agent)->get_work_dir() + " at " + pest_utils::get_time_string();
 		NetPackage net_pack(NetPackage::PackType::START_RUN, cur_group_id, run_id, info_txt);
-		pair<int,string> err = net_pack.send(socket_fd, &data[0], data.size());
+		pair<int,string> err = net_pack.send(socket_fd, &data[0], data.size(), session_for(socket_fd));
 		if (err.first > 0)
 		{
 			(*it_agent)->set_state(AgentInfoRec::State::ACTIVE, run_id, cur_group_id);
@@ -2206,7 +2343,7 @@ void RunManagerPanther::report(std::string message,bool to_cout)
  *
  * @param i_sock Description.
  */
-void RunManagerPanther::process_message(int i_sock)
+void RunManagerPanther::process_message(int i_sock, bool on_idle_thread/* = false*/)
 {
 	NetPackage net_pack;
 	pair<int,string>  err;
@@ -2215,7 +2352,7 @@ void RunManagerPanther::process_message(int i_sock)
 	string host_name = agent_info_iter->get_hostname();
 	string port_name = agent_info_iter->get_port();
 	string socket_name = agent_info_iter->get_socket_name();
-	err = net_pack.recv(i_sock);
+	err = net_pack.recv(i_sock, session_for(i_sock), max_recv_bytes());
 	if( err.first <=0) // error or lost connection
 	{
 		if (err.first  == -2) {
@@ -2319,6 +2456,21 @@ void RunManagerPanther::process_message(int i_sock)
 			agent_info_iter->set_supports_partial(true);
 	}
 
+	else if (ignore_run_report_on_idle_thread(net_pack.get_type(), on_idle_thread))
+	{
+		// a run that was killed (overdue) or given up can still finish, and its report can land
+		// here between batches. storing it would read and write run storage from this thread
+		// while the caller reads results back from the same file stream on the main thread -
+		// that race is what threw "get_run_status_native() stream not good"
+		stringstream ss;
+		ss << " run_id:" << net_pack.get_run_id() << " " << net_pack.type_name() << " from:" << host_name << "$"
+			<< agent_info_iter->get_work_dir() << " arrived between batches - ignoring";
+		report(ss.str(), false);
+		// still free the agent's slot (in memory only, same as a kill report) so it isn't seen
+		// as busy when the next batch starts
+		auto it = get_active_run_iter(i_sock);
+		unschedule_run(it);
+	}
 	else if ( (net_pack.get_type() == NetPackage::PackType::RUN_FINISHED
 		|| net_pack.get_type() == NetPackage::PackType::RUN_FAILED
 		|| net_pack.get_type() == NetPackage::PackType::RUN_KILLED)
@@ -2333,6 +2485,13 @@ void RunManagerPanther::process_message(int i_sock)
 		ss << " from:" << agent_info_iter->get_hostname() << "$" << agent_info_iter->get_work_dir() << "...ignoring";
 		report(ss.str(), false);
 		//throw PestError(ss.str());
+	}
+	else if ((net_pack.get_type() == NetPackage::PackType::RUN_FINISHED
+		|| net_pack.get_type() == NetPackage::PackType::RUN_FAILED
+		|| net_pack.get_type() == NetPackage::PackType::PARTIAL_OBS)
+		&& !accept_run_report(agent_info_iter, net_pack))
+	{
+		// about a run this agent was never sent - already reported, nothing else to do
 	}
 	else if (net_pack.get_type() == NetPackage::PackType::RUN_FINISHED)
 	{
@@ -2625,7 +2784,7 @@ void RunManagerPanther::process_message(int i_sock)
                 bytes_transferred += ibuf.size();
                 ss.str("");
                 
-				int file_size = out.tellp();
+				int64_t file_size = out.tellp();
                 string agent_dir = host_name + "$" + agent_info_iter->get_work_dir();
                 if (agent_dir.find(" ") != string::npos)
                 {
@@ -2664,7 +2823,7 @@ void RunManagerPanther::process_message(int i_sock)
                 //pair<map<string ,ofstream*>::iterator, bool> ret = open_file_trans_streams.insert(pair<string,ofstream*>(fnames.second,new ofstream));
                 //ofstream& out = *ret.first->second;
                 ofstream& out = *open_file_trans_streams.at(fnames.second);
-                int file_size = out.tellp();
+                int64_t file_size = out.tellp();
                 out.flush();
                 out.close();
                 delete open_file_trans_streams.at(fnames.second);
@@ -2846,7 +3005,7 @@ int RunManagerPanther::request_partial_results(const vector<int>& run_ids)
 		}
 		NetPackage net_pack(NetPackage::PackType::REQ_PARTIAL, cur_group_id, run_id, "");
 		char data = '\0';
-		pair<int, string> err = net_pack.send(agent.get_socket_fd(), &data, sizeof(data));
+		pair<int, string> err = net_pack.send(agent.get_socket_fd(), &data, sizeof(data), session_for(agent.get_socket_fd()));
 		if (err.first == 1)
 			n_sent++;
 		else
@@ -2864,6 +3023,80 @@ int RunManagerPanther::request_partial_results(const vector<int>& run_ids)
 		report(ss.str(), false);
 	}
 	return n_sent;
+}
+
+int64_t RunManagerPanther::max_recv_bytes()
+{
+	// a RUN_FINISHED or PARTIAL_OBS carries 8 bytes per par and per obs plus 8 for the run
+	// time, and is the biggest thing an agent sends. files come in FILE_TRANS_BUF_SIZE pieces.
+	// header: size + type + group + run id + description
+	int64_t header_sz = sizeof(int64_t) + sizeof(uint32_t) + sizeof(int64_t) + sizeof(int64_t) + NetPackage::DESC_LEN;
+	int64_t n_vals = int64_t(get_par_name_vec().size()) + int64_t(get_obs_name_vec().size());
+	int64_t need = int64_t(sizeof(double)) * (n_vals + 1);
+	int64_t cap = need + need / 2;
+	int64_t floor_sz = 4 * int64_t(NetPackage::FILE_TRANS_BUF_SIZE);
+	if (cap < floor_sz)
+		cap = floor_sz;
+	return cap + header_sz;
+}
+
+bool RunManagerPanther::accept_run_report(list<AgentInfoRec>::iterator agent_info_iter, NetPackage& net_pack)
+{
+	// an agent only ever reports on the run it was sent: the run id is set on its record when
+	// the run goes out and stays there through kill and finish, until the next run is sent.
+	// its file transfers and READY come after the result on the same connection, so they
+	// can't overtake it
+	int64_t run_id = net_pack.get_run_id();
+	int sent_id = agent_info_iter->get_run_id();
+	RunReportAction action = decide_run_report(run_id, sent_id, hmac_on);
+	if (action == RunReportAction::USE)
+		return true;
+	stringstream ss;
+	ss << " run_id:" << run_id << " " << net_pack.type_name() << " from agent:" << agent_info_iter->get_hostname()
+		<< "$" << agent_info_iter->get_work_dir() << " but that agent was sent run_id:";
+	if (sent_id == AgentInfoRec::UNKNOWN_ID)
+		ss << "none";
+	else
+		ss << sent_id;
+	if (action == RunReportAction::REPORT_AND_IGNORE)
+		ss << " - ignoring it";
+	else
+		ss << " - using it anyway since panther_secret is not set";
+	report(ss.str(), false);
+	return action == RunReportAction::REPORT_AND_USE;
+}
+
+bool RunManagerPanther::ignore_run_report_on_idle_thread(NetPackage::PackType type, bool on_idle_thread)
+{
+	// only the reports that read or write run storage when acted on. a kill report only touches
+	// the in-memory schedule, and late partial results have their own between-batch rule
+	if (!on_idle_thread)
+		return false;
+	return (type == NetPackage::PackType::RUN_FINISHED) || (type == NetPackage::PackType::RUN_FAILED);
+}
+
+RunManagerPanther::RunReportAction RunManagerPanther::decide_run_report(int64_t reported_run_id, int sent_run_id, bool hmac_on)
+{
+	// UNKNOWN_ID on the record means nothing was sent, which never matches a real run id
+	if ((sent_run_id != AgentInfoRec::UNKNOWN_ID) && (reported_run_id == int64_t(sent_run_id)))
+		return RunReportAction::USE;
+	// without a secret anyone can connect anyway, so ignoring adds little there - say so
+	// and carry on as before
+	return hmac_on ? RunReportAction::REPORT_AND_IGNORE : RunReportAction::REPORT_AND_USE;
+}
+
+void RunManagerPanther::handle_message_error(int i_sock, const string& what)
+{
+	stringstream ss;
+	ss << "error handling a message from agent";
+	auto it = socket_to_iter_map.find(i_sock);
+	if (it != socket_to_iter_map.end())
+		ss << ":" << it->second->get_hostname() << "$" << it->second->get_work_dir();
+	ss << " - " << what << " - dropping this agent, any run it had goes back in the queue";
+	report(ss.str(), true);
+	// process_message may have closed it already before the error
+	if (it != socket_to_iter_map.end())
+		close_agent(i_sock);
 }
 
 bool RunManagerPanther::process_model_run(int sock_id, NetPackage &net_pack)
@@ -2925,7 +3158,7 @@ void RunManagerPanther::kill_run(list<AgentInfoRec>::iterator agent_info_iter, c
 		report(ss.str(), false);
 		NetPackage net_pack(NetPackage::PackType::REQ_KILL, 0, 0, "");
 		char data = '\0';
-		pair<int,string> err = net_pack.send(socket_id, &data, sizeof(data));
+		pair<int,string> err = net_pack.send(socket_id, &data, sizeof(data), session_for(socket_id));
 		if (err.first == 1)
 		{
 			agent_info_iter->set_state(AgentInfoRec::State::KILLED);
@@ -3014,7 +3247,7 @@ void RunManagerPanther::kill_all_active_runs()
 		{
 			NetPackage net_pack(NetPackage::PackType::REQ_RUNDIR, 0, 0, "");
 			char data = '\0';
-			pair<int,string> err = net_pack.send(i_sock, &data, sizeof(data));
+			pair<int,string> err = net_pack.send(i_sock, &data, sizeof(data), session_for(i_sock));
 			if (err.first > 0)
 			{
 				i_agent.set_state(AgentInfoRec::State::CWD_REQ);
@@ -3032,7 +3265,7 @@ void RunManagerPanther::kill_all_active_runs()
 			else
 				tmp_vec = file_stor.get_par_name_vec();
 			data = Serialization::serialize(tmp_vec);
-			pair<int,string> err_par = net_pack.send(i_sock, &data[0], data.size());
+			pair<int,string> err_par = net_pack.send(i_sock, &data[0], data.size(), session_for(i_sock));
 			
 			//send observation names
 			net_pack = NetPackage(NetPackage::PackType::OBS_NAMES, 0, 0, "");
@@ -3042,7 +3275,7 @@ void RunManagerPanther::kill_all_active_runs()
 			else
 				tmp_vec = file_stor.get_obs_name_vec();
 			data = Serialization::serialize(tmp_vec);
-			pair<int,string> err_obs = net_pack.send(i_sock, &data[0], data.size());
+			pair<int,string> err_obs = net_pack.send(i_sock, &data[0], data.size(), session_for(i_sock));
 
 			if (err_par.first > 0 && err_obs.first > 0)
 			{
@@ -3061,7 +3294,7 @@ void RunManagerPanther::kill_all_active_runs()
 		{
 			NetPackage net_pack(NetPackage::PackType::REQ_LINPACK, 0, 0, "");
 			char data = '\0';
-			pair<int,string> err = net_pack.send(i_sock, &data, sizeof(data));
+			pair<int,string> err = net_pack.send(i_sock, &data, sizeof(data), session_for(i_sock));
 			if (err.first  > 0)
 			{
 				i_agent.set_state(AgentInfoRec::State::LINPACK_REQ);
@@ -3191,6 +3424,28 @@ RunManagerPanther::OverdueDecision RunManagerPanther::decide_overdue(double dura
  *
  * @return Description.
  */
+void RunManagerPanther::set_panther_secret(const string& secret)
+{
+	if (secret.empty())
+	{
+		hmac_on = false;
+		return;
+	}
+	hmac_base_key = panther_auth::derive_base_key(secret);
+	hmac_on = true;
+	report("panther_secret set: every message to and from agents is hmac signed; agents without the same secret are rejected", true);
+}
+
+panther_auth::Session* RunManagerPanther::session_for(int sock)
+{
+	if (!hmac_on)
+		return nullptr;
+	auto it = socket_to_iter_map.find(sock);
+	if (it == socket_to_iter_map.end())
+		return &no_session;
+	return &(it->second->get_session());
+}
+
  list<AgentInfoRec>::iterator RunManagerPanther::add_agent(int sock_id)
  {
 	 stringstream ss;
@@ -3411,7 +3666,7 @@ RunManagerPanther::~RunManagerPanther(void)
 		{
 			NetPackage netpack(NetPackage::PackType::TERMINATE, 0, 0,"");
 			char data = '\0';
-			netpack.send(i, &data, 0);
+			netpack.send(i, &data, 0, session_for(i));
 			err = w_close(i);
 			FD_CLR(i, &master);
 		}
@@ -3853,7 +4108,7 @@ int RunManagerPanther::release_workers(const vector<int>& worker_idxs)
 		{
 			NetPackage netpack(NetPackage::PackType::TERMINATE, 0, 0, "");
 			char data = '\0';
-			netpack.send(i_sock, &data, 0);
+			netpack.send(i_sock, &data, 0, session_for(i_sock));
 		}
 		catch (...)
 		{

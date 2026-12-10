@@ -374,6 +374,8 @@ public:
 	void set_opt_constraint_groups(vector<string> _grps) { opt_constraint_groups = _grps; }
 	double get_opt_risk()const { return opt_risk; }
 	void set_opt_risk(double _risk) { opt_risk = _risk; }
+	double get_opt_chance_share_dv_weight()const { return opt_chance_share_dv_weight; }
+	void set_opt_chance_share_dv_weight(double _w) { opt_chance_share_dv_weight = _w; }
 	//robust optimization: pair each decision-variable realization with its own uncertain
 	//parameter realization and optimize over that ensemble. pestpp-sqp only, and mutually
 	//exclusive with opt_risk - a robust run does no risk shifting at all.
@@ -845,6 +847,9 @@ public:
     /// there does today.
     void set_panther_worker_status_file(const string& _fname) { panther_worker_status_file = _fname; }
     string get_panther_worker_status_file() const { return panther_worker_status_file; }
+    // shared secret for hmac-signed panther messages. empty = off (the old, unsigned protocol)
+    void set_panther_secret(const string& _secret) { panther_secret = _secret; }
+    string get_panther_secret() const { return panther_secret; }
     void set_panther_agent_no_ping_timeout_secs(int _timeout_secs) { panther_agent_no_ping_timeout_secs = _timeout_secs; }
     int get_panther_agent_no_ping_timeout_secs() const { return panther_agent_no_ping_timeout_secs; }
     void set_panther_agent_max_failed_run_delta(int _d) { panther_agent_max_failed_run_delta = _d; }
@@ -960,6 +965,7 @@ private:
 	vector<string> opt_external_var_groups;
 	vector<string> opt_constraint_groups;
 	double opt_risk;
+	double opt_chance_share_dv_weight;
 	bool opt_use_robust;
 	double opt_direction;
 	double opt_iter_tol;
@@ -1180,6 +1186,7 @@ private:
 	bool reg_use_achievable_target;
 	string panther_worker_partial_obs_command;
 	string panther_worker_status_file;
+	string panther_secret;
 	int panther_agent_no_ping_timeout_secs;
 	int panther_agent_max_failed_run_delta;
 	bool panther_debug_loop;
