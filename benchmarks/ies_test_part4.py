@@ -5039,6 +5039,42 @@ def tenpar_enif_inflate_test():
             assert dfs[1].inflate_ratio.max() > 1.001, path + ": H explains every observation to roundoff, nothing to report"
 
 
+def tenpar_neg_reg_factor_full_solution_test():
+    """a negative ies_reg_factor means the full solution, so ies resets ies_use_approx to false.
+    the check that does the reset used to be the wrong way round and never fired. with the same
+    seed, a run left at ies_use_approx true must now match a run with it set false
+    """
+    model_d = "ies_10par_xsec"
+    template_d = scratch_template(os.path.join(model_d, "test_template"))
+    pars = {}
+    for tag, use_approx in [("approx_default", True), ("approx_false", False)]:
+        test_d = os.path.join(model_d, "master_negreg_" + tag)
+        if os.path.exists(test_d):
+            shutil.rmtree(test_d)
+        shutil.copytree(template_d, test_d)
+        pst = pyemu.Pst(os.path.join(test_d, "pest.pst"))
+        pst.control_data.noptmax = 2
+        pst.pestpp_options["ies_reg_factor"] = -1.0
+        pst.pestpp_options["ies_use_approx"] = use_approx
+        pst.pestpp_options["ies_num_reals"] = 10
+        pst.pestpp_options["random_seed"] = 13
+        pst.write(os.path.join(test_d, "pest.pst"), version=2)
+        pyemu.os_utils.run("{0} pest.pst".format(exe_path), cwd=test_d)
+        with open(os.path.join(test_d, "pest.rec"), "r") as f:
+            rec = f.read()
+        if use_approx:
+            assert "resetting 'ies_use_approx' to false" in rec, "no reset message for a negative reg factor"
+        phi = pd.read_csv(os.path.join(test_d, "pest.phi.actual.csv"))
+        last = int(phi.iteration.max())
+        pe = pd.read_csv(os.path.join(test_d, "pest.{0}.par.csv".format(last)), index_col=0)
+        pe.columns = pe.columns.str.lower()
+        pars[tag] = (last, pe)
+    assert pars["approx_default"][0] == pars["approx_false"][0], "different number of iterations"
+    a, b = pars["approx_default"][1], pars["approx_false"][1]
+    assert a.shape == b.shape, (a.shape, b.shape)
+    assert np.allclose(a.values, b.loc[a.index, a.columns].values), "negative reg factor did not use the full solution"
+
+
 if __name__ == "__main__":
 
     #synth2d_enif_test()

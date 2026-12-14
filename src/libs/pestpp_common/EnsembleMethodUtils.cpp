@@ -6452,7 +6452,8 @@ int EnsembleMethod::initialize_prepare(int cycle, bool run, bool use_existing)
     if (pest_scenario.get_pestpp_options().get_ies_reg_factor() < 0)
     {
         message(1, "using reg_factor in upgrade calculations with full solution: ", get_reg_factor());
-        if (!pest_scenario.get_pestpp_options().get_ies_use_approx())
+        //only reset it when it is on - the test used to be the other way round, so it never fired
+        if (pest_scenario.get_pestpp_options().get_ies_use_approx())
         {
             message(1, "WARNING: negative reg_factor passed, implying a full solution, resetting 'ies_use_approx' to false ");
             pest_scenario.get_pestpp_options_ptr()->set_ies_use_approx(false);
