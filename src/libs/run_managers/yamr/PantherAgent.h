@@ -60,6 +60,12 @@ private:
 	int max_time_without_master_ping_seconds;
 	bool restart_on_error;
 	int current_da_cycle;
+	// hmac signing (panther_secret) - off unless the control file sets it. a new session is
+	// made by the handshake on every connection, reconnects included
+	bool hmac_on = false;
+	panther_auth::Key hmac_base_key{};
+	panther_auth::Session hmac_session;
+	panther_auth::Session* session_ptr() { return hmac_on ? &hmac_session : nullptr; }
 
 #ifdef _DEBUG
 	static const int max_recv_fails = 100;

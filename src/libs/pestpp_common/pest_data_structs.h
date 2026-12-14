@@ -216,7 +216,7 @@ public:
 	enum SVD_PACK { EIGEN, PROPACK, REDSVD, BDCSVD };
 	enum MAT_INV { Q12J, JTQJ };
 	enum class ToolType { GLM, IES, DA, MOU, SQP, OPT, SWEEP, GSA };
-	enum GLMNormalForm { IDENT,DIAG, PRIOR, HP };
+	enum GLMNormalForm { IDENT,DIAG, PRIOR, HP, JACOBI };
 	enum ARG_STATUS {ARG_ACCEPTED, ARG_DUPLICATE, ARG_NOTFOUND, ARG_INVALID};
 	PestppOptions() { use_da_args=false; }
 
@@ -374,6 +374,8 @@ public:
 	void set_opt_constraint_groups(vector<string> _grps) { opt_constraint_groups = _grps; }
 	double get_opt_risk()const { return opt_risk; }
 	void set_opt_risk(double _risk) { opt_risk = _risk; }
+	double get_opt_chance_share_dv_weight()const { return opt_chance_share_dv_weight; }
+	void set_opt_chance_share_dv_weight(double _w) { opt_chance_share_dv_weight = _w; }
 	//robust optimization: pair each decision-variable realization with its own uncertain
 	//parameter realization and optimize over that ensemble. pestpp-sqp only, and mutually
 	//exclusive with opt_risk - a robust run does no risk shifting at all.
@@ -506,8 +508,6 @@ public:
 	void set_mou_de_f(double _val) { mou_de_f = _val; }
 	int get_mou_save_population_every() const { return mou_save_population_every; }
 	void set_mou_save_population_every(int every) { mou_save_population_every = every; }
-	double get_mou_pso_omega() const { return mou_pso_omega; }
-	void set_mou_pso_omega(double val) { mou_pso_omega = val; }
 	vector<double> get_mou_pso_social_const() const { return mou_pso_social_const; }
 	void set_mou_pso_social_const(vector<double> _vals) { mou_pso_social_const = _vals; }
 	vector<double> get_mou_pso_cognitive_const() const { return mou_pso_cognitive_const; }
@@ -526,22 +526,12 @@ public:
 	void set_mou_pso_dv_bound_handling(string name) { mou_pso_dv_bound_handling = name; }
 	int get_mou_max_nn_search() const { return mou_max_nn_search;}
 	void set_mou_max_nn_search(int val) { mou_max_nn_search = val; }
-	string get_mou_outer_repo_obs_file() const { return mou_outer_repo_obs_file; }
-	void set_mou_outer_repo_obs_file(string name) { mou_outer_repo_obs_file = name; }
-	double get_mou_hypervolume_extreme() const { return mou_hypervolume_extreme; }
-	void set_mou_hypervolume_extreme(double val) { mou_hypervolume_extreme = val; }
-	int get_mou_infill_size() const { return mou_infill_size; }
-	void set_mou_infill_size(int size) { mou_infill_size = size; }
 	double get_mou_ppd_beta() const { return mou_ppd_beta; }
 	void set_mou_ppd_beta(double val) { mou_ppd_beta = val; }
 	double get_mou_fit_epsilon() const { return mou_fit_epsilon; }
 	void set_mou_fit_epsilon(double val) { mou_fit_epsilon = val; }
 	double get_mou_fit_gamma() const { return mou_fit_gamma; }
 	void set_mou_fit_gamma(double val) { mou_fit_gamma = val; }
-	int get_mou_resample_every()const { return mou_resample_every; }
-	void set_mou_resample_every(int _every) { mou_resample_every = _every; }
-	string get_mou_resample_command()const { return mou_resample_command; }
-	void set_mou_resample_command(string _rescmd) { mou_resample_command = _rescmd; }
 	string get_mou_population_schedule() const {return mou_population_schedule;}
     void set_mou_population_schedule(string fname) {mou_population_schedule = fname;}
 	int get_mou_simplex_reflections() const { return mou_simplex_reflections; }
@@ -845,6 +835,9 @@ public:
     /// there does today.
     void set_panther_worker_status_file(const string& _fname) { panther_worker_status_file = _fname; }
     string get_panther_worker_status_file() const { return panther_worker_status_file; }
+    // shared secret for hmac-signed panther messages. empty = off (the old, unsigned protocol)
+    void set_panther_secret(const string& _secret) { panther_secret = _secret; }
+    string get_panther_secret() const { return panther_secret; }
     void set_panther_agent_no_ping_timeout_secs(int _timeout_secs) { panther_agent_no_ping_timeout_secs = _timeout_secs; }
     int get_panther_agent_no_ping_timeout_secs() const { return panther_agent_no_ping_timeout_secs; }
     void set_panther_agent_max_failed_run_delta(int _d) { panther_agent_max_failed_run_delta = _d; }
@@ -960,6 +953,7 @@ private:
 	vector<string> opt_external_var_groups;
 	vector<string> opt_constraint_groups;
 	double opt_risk;
+	double opt_chance_share_dv_weight;
 	bool opt_use_robust;
 	double opt_direction;
 	double opt_iter_tol;
@@ -1028,7 +1022,6 @@ private:
 	string mou_mating_selector;
 	double mou_de_f;
 	int mou_save_population_every;
-	double mou_pso_omega;
 	vector<double> mou_pso_social_const;
 	vector<double> mou_pso_cognitive_const;
 	double mou_pso_alpha;
@@ -1040,12 +1033,7 @@ private:
 	double mou_ppd_beta;
 	double mou_fit_gamma;
 	double mou_fit_epsilon;
-	string mou_outer_repo_obs_file;
 	int mou_max_nn_search;
-	int mou_infill_size;
-	double mou_hypervolume_extreme;
-	int mou_resample_every;
-	string mou_resample_command;
 	string mou_population_schedule;
 	int mou_simplex_reflections;
 	vector<double> mou_simplex_factors;
@@ -1180,6 +1168,7 @@ private:
 	bool reg_use_achievable_target;
 	string panther_worker_partial_obs_command;
 	string panther_worker_status_file;
+	string panther_secret;
 	int panther_agent_no_ping_timeout_secs;
 	int panther_agent_max_failed_run_delta;
 	bool panther_debug_loop;

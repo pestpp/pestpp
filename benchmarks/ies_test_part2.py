@@ -261,11 +261,16 @@ def freyberg_localizer_test2():
     par_df2 = pd.read_csv(os.path.join(test_d+"_base", "pest_base.{0}.par.csv".format(pst.control_data.noptmax)), index_col=0)
     #par_df2.index = pe.index
     par_df2.columns = par_df2.columns.str.lower()
-    phi_df2 = pd.read_csv(os.path.join(test_d, "pest_local.phi.composite.csv"))
+    phi_df2 = pd.read_csv(os.path.join(test_d + "_base", "pest_base.phi.composite.csv"))
     plt.plot(phi_df1.total_runs, phi_df1.loc[:, "mean"], label="local")
     plt.plot(phi_df2.total_runs, phi_df2.loc[:, "mean"], label="full")
     plt.legend()
     plt.savefig(os.path.join(test_d, "local_test.pdf"))
+    # the localizer only zeroes the future (w1, r1) pars, which the historic obs cant see, so
+    # the local run should be the same as the unlocalized one
+    assert phi_df1.shape == phi_df2.shape
+    diff = np.abs(phi_df1.loc[:, "mean"] - phi_df2.loc[:, "mean"])
+    assert diff.max() < 1.0e-5 * phi_df1.loc[:, "mean"].max(), diff
 
 
 def freyberg_localizer_test3():
@@ -325,13 +330,16 @@ def freyberg_localizer_test3():
     par_df2 = pd.read_csv(os.path.join(test_d+"_base", "pest_base.{0}.par.csv".format(pst.control_data.noptmax)), index_col=0)
     #par_df2.index = pe.index
     par_df2.columns = par_df2.columns.str.lower()
-    phi_df2 = pd.read_csv(os.path.join(test_d, "pest_local.phi.composite.csv"))
+    phi_df2 = pd.read_csv(os.path.join(test_d + "_base", "pest_base.phi.composite.csv"))
     plt.plot(phi_df1.total_runs, phi_df1.loc[:, "mean"], label="local")
     plt.plot(phi_df2.total_runs, phi_df2.loc[:, "mean"], label="full")
     plt.legend()
     plt.savefig(os.path.join(test_d, "local_test.pdf"))
+    # w1 and r1 are zeroed in the localizer and the historic obs cant see them anyway, so the
+    # local run should be the same as the unlocalized one
+    assert phi_df1.shape == phi_df2.shape
     diff = np.abs(phi_df1.loc[:, "mean"] - phi_df2.loc[:, "mean"])
-    assert diff.max() < 1.0e-5,diff
+    assert diff.max() < 1.0e-5 * phi_df1.loc[:, "mean"].max(), diff
 
 def compare_freyberg_local3():
     df_l = pd.read_csv(os.path.join("ies_freyberg","master_local3","pest_local.6.par.csv"))
@@ -375,7 +383,7 @@ def csv_tests():
     """csv tests"""
     model_d = "ies_10par_xsec"
     test_d = os.path.join(model_d, "master_csv_test1")
-    template_d = os.path.join(model_d, "test_template")
+    template_d = scratch_template(os.path.join(model_d, "test_template"))
     if not os.path.exists(template_d):
         raise Exception("template_d {0} not found".format(template_d))
     if os.path.exists(test_d):

@@ -57,7 +57,7 @@ from .pestpp_lib import (  # noqa: E402
     PAR_EN, OBS_EN, NOISE_EN, WEIGHTS_EN,
     STACK_PAR_EN, STACK_OBS_EN, NESTED_PAR_EN, MEMBER_STACK_EN,
     TOOL_IES, TOOL_DA, TOOL_MOU, TOOL_SQP, TOOL_GLM, TOOL_OPT, TOOL_MODEL,
-    ARCHIVE_PAR_EN, ARCHIVE_OBS_EN,
+    ARCHIVE_PAR_EN, ARCHIVE_OBS_EN, CANDIDATE_OBS_EN,
     RM_SERIAL, RM_PANTHER, RM_EXTERNAL,
     PHI_MEAS, PHI_COMPOSITE, PHI_REGUL, PHI_ACTUAL, PHI_NOISE,
     WORKER_COMPLETED, WORKER_FAILED, WORKER_TIMED_OUT,
@@ -1307,7 +1307,7 @@ class Candidate:
 
     @property
     def _obs_en_id(self) -> int:
-        from pestpp_lib import CANDIDATE_OBS_EN
+        from .pestpp_lib import CANDIDATE_OBS_EN
         return CANDIDATE_OBS_EN + self.index
 
     def par_df(self, lower: bool = False) -> pd.DataFrame:
@@ -1329,10 +1329,13 @@ class Candidate:
     def obs_df(self, lower: bool = False) -> pd.DataFrame:
         """This candidate's just-run results, as a copy.
 
-        Only populated between :meth:`_Tool.process_runs` and :meth:`_Tool.finish_solve` - the
-        window in which the results are known but the candidate has not been consumed yet. Most
-        tools have no such thing; asking raises the same "no such candidate" error as an
-        out-of-range :attr:`_en_id` would.
+        mou only, and only between :meth:`_Tool.process_runs` and :meth:`_Tool.finish_solve` -
+        the window in which the results are known but mou has not selected from them yet.
+        Before the runs are processed this raises a "has no results yet" error; tools without
+        candidate results (ies) raise a "not supported" error.
+
+        The runs are already done in that window, so editing this candidate's parameters then
+        is not re-run: an edited member keeps the results of its old values.
         """
         arr, token = self._lib.get_ensemble_view(self._obs_en_id)
         try:
@@ -1981,12 +1984,12 @@ class Mou(_ChanceMixin, _Tool):
         """The options that define a probabilistic-dominance run, with their live values.
 
         Gathered in one place because they are meaningless apart: a beta without NSGA_PPD does
-        nothing, and an infill size without an outer repository has nowhere to send its points.
+        nothing.
         """
         self._require_live("ppd_config")
         keys = ["mou_env_selector", "mou_ppd_beta", "mou_fit_gamma", "mou_fit_epsilon",
-                "mou_infill_size", "mou_max_archive_size", "mou_generator",
-                "mou_outer_repo_obs_file", "mou_dv_population_file",
+                "mou_max_archive_size", "mou_generator",
+                "mou_dv_population_file",
                 "mou_obs_population_restart_file"]
         out = {}
         for k in keys:

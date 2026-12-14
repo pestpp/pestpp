@@ -423,6 +423,12 @@ def tenpar_normalform_test():
                                  master_dir=test_d, verbose=True, worker_root=model_d,
                                  port=port)
 
+    pst.pestpp_options["glm_normal_form"] = "jacobi"
+    pst.write(os.path.join(template_d, "pest_jacobi.pst"))
+    pyemu.os_utils.start_workers(template_d, exe_path, "pest_jacobi.pst", num_workers=10,
+                                 master_dir=test_d, verbose=True, worker_root=model_d,
+                                 port=port)
+
 
 def freyberg_stress_test():
     model_d = "glm_freyberg"
@@ -1106,6 +1112,122 @@ def glm_irls_test():
         "start_iter 2: iteration 2 parameters differ from the L2 run"
     assert np.abs(ipar_s.loc[3].values - ipar_b.loc[3].values).max() > 1.0e-8, \
         "start_iter 2: iteration 3 parameters match the L2 run, the reweighting never fired"
+
+
+def glm_rec_lambda_format_test():
+    """the lambda-testing table of the run record writes each lambda with its digits.
+
+    A two-parameter case with lambdas 0.001 and 10. Written fixed with two decimals, 0.001 was
+    0.00, like every lambda below 0.005; in general format it is 0.001 and 10 is 10. The rest
+    of the line is as it was (the upgrade length with two decimals).
+    """
+    import re
+    import sys
+    # two levels down, like the other tests, so the module's relative exe_path resolves
+    test_d = os.path.join("glm_rec_lambda_format_test", "run")
+    if os.path.exists("glm_rec_lambda_format_test"):
+        shutil.rmtree("glm_rec_lambda_format_test")
+    os.makedirs(test_d)
+    xs, ys = [1.0, 2.0, 3.0, 4.0], [1.0, -1.0, 2.0, 0.5]
+    with open(os.path.join(test_d, "model.py"), "w") as f:
+        f.write("v = dict((l.split()[0], float(l.split()[1])) for l in open('in.dat'))\n")
+        f.write("xs, ys = {0}, {1}\n".format(xs, ys))
+        f.write("with open('out.dat', 'w') as f:\n")
+        f.write("    for i, (x, y) in enumerate(zip(xs, ys)):\n")
+        f.write("        f.write('o{0} {1:.15e}\\n'.format(i + 1, v['p1'] * x + v['p2'] * y))\n")
+    with open(os.path.join(test_d, "in.tpl"), "w") as f:
+        f.write("ptf ~\np1 ~p1                       ~\np2 ~p2                       ~\n")
+    with open(os.path.join(test_d, "out.ins"), "w") as f:
+        f.write("pif ~\n" + "".join("l1 w !o{0}!\n".format(i + 1) for i in range(len(xs))))
+    obs = "".join("o{0} {1:.6f} 1.0 obgnme\n".format(i + 1, 2.0 * x + 3.0 * y)
+                  for i, (x, y) in enumerate(zip(xs, ys)))
+    with open(os.path.join(test_d, "pest.pst"), "w") as f:
+        f.write("pcf\n* control data\nrestart estimation\n2 4 1 0 1\n1 1 single point 1 0 0\n")
+        f.write("10.0 -2.0 0.3 0.03 10\n10.0 10.0 0.001\n0.1\n")
+        f.write("1 0.01 3 3 0.01 3\n0 0 0\n")
+        f.write("* parameter groups\npg relative 0.01 0.0 switch 2.0 parabolic\n")
+        f.write("* parameter data\n")
+        f.write("p1 none relative 1.0 -10.0 10.0 pg 1.0 0.0 1\n")
+        f.write("p2 none relative 1.0 -10.0 10.0 pg 1.0 0.0 1\n")
+        f.write("* observation groups\nobgnme\n* observation data\n" + obs)
+        f.write("* model command line\n{0} model.py\n".format(os.path.basename(sys.executable)))
+        f.write("* model input/output\nin.tpl in.dat\nout.ins out.dat\n")
+        f.write("++lambdas(0.001,10.0)\n++lambda_scale_fac(0.75,1.0,1.1)\n++uncertainty(false)\n")
+
+    pyemu.os_utils.run("{0} pest.pst".format(exe_path), cwd=test_d)
+    with open(os.path.join(test_d, "pest.rec")) as f:
+        lines = [line.strip() for line in f if line.strip().startswith("Lambda =")]
+    print("\n".join(lines))
+    assert len(lines) > 0, "no lambda-testing lines in the run record"
+    assert any(line.startswith("Lambda =    0.001;") for line in lines), "lambda 0.001 is not written as 0.001"
+    assert any(line.startswith("Lambda =       10;") for line in lines), "lambda 10 is not written as 10"
+    assert not any(line.startswith("Lambda =     0.00;") for line in lines), "lambda 0.001 is still written as 0.00"
+    assert all(re.search(r"; length = \d\.\d\de[+-]\d\d;", line) for line in lines), \
+        "the upgrade length is not written with two decimals as before"
+
+
+def glm_frozen_scaled_upgrade_test():
+    """the .par written for an accepted scaled-upgrade trial must reproduce its phi.
+
+    p1 starts just inside its upper bound and the upgrade pushes it out, so it is frozen;
+    a single damped lambda makes the scale(1.10) trial the best. Scales > 1 run frozen
+    parameters at their frozen value, so that is the value the .par must report.
+    """
+    import sys
+    # two levels down, like the other tests, so the module's relative exe_path resolves
+    test_d = os.path.join("glm_frozen_scaled_test", "run")
+    if os.path.exists("glm_frozen_scaled_test"):
+        shutil.rmtree("glm_frozen_scaled_test")
+    os.makedirs(test_d)
+    xs, ys = [1.0, 2.0, 3.0, 4.0], [1.0, -1.0, 2.0, 0.5]
+    with open(os.path.join(test_d, "model.py"), "w") as f:
+        f.write("v = dict((l.split()[0], float(l.split()[1])) for l in open('in.dat'))\n")
+        f.write("xs, ys = {0}, {1}\n".format(xs, ys))
+        f.write("with open('out.dat', 'w') as f:\n")
+        f.write("    for i, (x, y) in enumerate(zip(xs, ys)):\n")
+        f.write("        f.write('o{0} {1:.15e}\\n'.format(i + 1, v['p1'] * x + v['p2'] * y))\n")
+    with open(os.path.join(test_d, "in.tpl"), "w") as f:
+        f.write("ptf ~\np1 ~p1                       ~\np2 ~p2                       ~\n")
+    with open(os.path.join(test_d, "out.ins"), "w") as f:
+        f.write("pif ~\n" + "".join("l1 w !o{0}!\n".format(i + 1) for i in range(len(xs))))
+
+    def write_pst(name, p1, p2, noptmax):
+        obs = "".join("o{0} {1:.6f} 1.0 obgnme\n".format(i + 1, 2.0 * x + 3.0 * y)
+                      for i, (x, y) in enumerate(zip(xs, ys)))
+        with open(os.path.join(test_d, name), "w") as f:
+            f.write("pcf\n* control data\nrestart estimation\n2 4 1 0 1\n1 1 single point 1 0 0\n")
+            f.write("10.0 -2.0 0.3 0.03 10\n10.0 10.0 0.001\n0.1\n")
+            f.write("{0} 0.01 3 3 0.01 3\n0 0 0\n".format(noptmax))
+            f.write("* parameter groups\npg relative 0.01 0.0 switch 2.0 parabolic\n")
+            f.write("* parameter data\n")
+            f.write("p1 none relative {0:.15e} 0.0 1.0 pg 1.0 0.0 1\n".format(p1))
+            f.write("p2 none relative {0:.15e} -10.0 10.0 pg 1.0 0.0 1\n".format(p2))
+            f.write("* observation groups\nobgnme\n* observation data\n" + obs)
+            f.write("* model command line\n{0} model.py\n".format(os.path.basename(sys.executable)))
+            f.write("* model input/output\nin.tpl in.dat\nout.ins out.dat\n")
+            f.write("++lambdas(10.0)\n++lambda_scale_fac(0.75,1.0,1.1)\n++uncertainty(false)\n")
+
+    def iobj_phi(name, iteration):
+        df = pd.read_csv(os.path.join(test_d, name + ".iobj"), index_col=0)
+        return df.loc[iteration, "total_phi"]
+
+    def run_glm(pst_name):
+        pyemu.os_utils.run("{0} {1}".format(exe_path, pst_name), cwd=test_d)
+
+    write_pst("pest.pst", 0.99, 1.0, 1)
+    run_glm("pest.pst")
+    with open(os.path.join(test_d, "pest.rec")) as f:
+        rec = f.read()
+    assert "Parameters frozen during best upgrade" in rec, "p1 was not frozen; test case is not exercising frozen parameters"
+    par = pd.read_csv(os.path.join(test_d, "pest.1.par"), sep=r"\s+", skiprows=1, header=None, index_col=0)
+    reported = iobj_phi("pest", 1)
+
+    write_pst("check.pst", par.loc["p1", 1], par.loc["p2", 1], 0)
+    run_glm("check.pst")
+    rerun = iobj_phi("check", 0)
+    print("reported phi", reported, "phi of the written .par", rerun)
+    assert abs(rerun - reported) <= 1.0e-4 * reported, \
+        "written .par gives phi {0}, reported {1}".format(rerun, reported)
 
 
 if __name__ == "__main__":

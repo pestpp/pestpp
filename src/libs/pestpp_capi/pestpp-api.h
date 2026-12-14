@@ -75,7 +75,7 @@ extern "C" {
  * while major is still 0, a breaking change might show up as a minor bump too - that is what
  * 0.x means. pin to a commit if that matters to you. */
 #define PESTPP_API_VERSION_MAJOR 0
-#define PESTPP_API_VERSION_MINOR 6
+#define PESTPP_API_VERSION_MINOR 7
 #define PESTPP_API_VERSION_PATCH 0
 
 /* Opaque session handle. Owns the scenario, file manager, run manager and tool object. */
@@ -205,9 +205,11 @@ typedef enum {
    candidate i's parameters. Only mou populates this today: its one candidate (i=0) is the
    generation's decision-variable population, and PESTPP_CANDIDATE_OBS_EN+0 is the observation
    ensemble that population just produced - available from pestpp_process_solve_runs() through
-   pestpp_solve_finish(), which is the window in which a caller can still edit
-   PESTPP_CANDIDATE_EN+0 before it is evaluated. Tools with no such thing (ies, da) treat every
-   index as absent, the same as an out-of-range PESTPP_CANDIDATE_EN. */
+   pestpp_solve_finish(). Before the runs are processed it is absent (PESTPP_BAD_STATE).
+   The runs are already done in that window: the results can be read (or edited) before mou
+   selects from them in pestpp_solve_finish(), but editing PESTPP_CANDIDATE_EN+0 then does NOT
+   re-run anything, so an edited member would keep the results of its old values. Tools with
+   no such thing (ies, da) answer PESTPP_NOT_SUPPORTED. */
 #define PESTPP_CANDIDATE_OBS_EN 1500
 
 /* Buffer sizes the library owns. Read these from the library rather than hard-coding them,
@@ -440,7 +442,8 @@ PESTPP_API pestpp_status pestpp_solve_iteration(pestpp_handle h);
  *     pestpp_queue_runs_subset(h, NULL, 0, &nq);   // NULL = the algorithm's own subset
  *     begin_batch -> run_slice -> end_batch
  *     pestpp_process_runs(h, &nfail);
- *     ... read PESTPP_CANDIDATE_OBS_EN + i, edit PESTPP_CANDIDATE_EN + i in response ...
+ *     ... read (or edit) PESTPP_CANDIDATE_OBS_EN + i - mou only; the runs are done, so
+ *         editing PESTPP_CANDIDATE_EN + i here is not re-run ...
  *     pestpp_solve_finish(h, 1, &pending);
  *     while (pending) { queue -> run -> process; pestpp_solve_finish(h, 1, &pending); }
  *
@@ -1325,6 +1328,11 @@ PESTPP_API pestpp_status pestpp_set_par_snapshot(pestpp_handle h, const double* 
  * and d > 0 is held fixed at that value. The nugget g works the same way. laGPy's defaults -
  * d=None, g=1e-4 - are therefore d=0, g=1e-4 here. The kernel is isotropic: one lengthscale
  * across every input dimension.
+ *
+ * What d means depends on the kernel (r is the distance between two points): the squared
+ * exponential kernel is exp(-r^2 / d), so d is a SQUARED lengthscale; the exponential and
+ * matern kernels use r / d, so d is a plain lengthscale. When d is estimated, its start and
+ * bounds come from the design's pairwise distances in those same units.
  *
  * Failures are reported the usual way. pestpp_gp_create() and pestpp_gp_local_predict() have
  * no GP handle to hang a message on, so they use pestpp_last_global_error(); the calls that

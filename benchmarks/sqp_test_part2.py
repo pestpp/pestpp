@@ -94,9 +94,17 @@ def _reset_master_dir(model_d, name):
     return m_d
 
 
-def _run_sqp_parallel(t_d, model_d, pst_name, m_d, port, num_workers=8):
-    pyemu.os_utils.start_workers(t_d, exe_path, pst_name,num_workers=num_workers, master_dir=m_d,
-                                 worker_root=model_d, port=port)
+def _run_sqp_master(t_d, pst_name, m_d):
+    """copy the work dir to the master dir and run pestpp-sqp there SERIALLY.
+
+    the rosenbrock model takes ~20 ms a run, so on panther nearly all the time went to
+    run-manager round trips (the convergence test was 8 min in ci). serial runs the same
+    sqp code on the same seed; only sqp_preemption_screening_test still needs panther,
+    because it needs runs in flight."""
+    if os.path.exists(m_d):
+        shutil.rmtree(m_d)
+    shutil.copytree(t_d, m_d)
+    pyemu.os_utils.run("{0} {1}".format(exe_path, pst_name), cwd=m_d)
 
 def _parse_filter_rec(rec_path):
     header_re = re.compile(r"SQP filter members \((?P<count>\d+)\) for iteration (?P<iter>-?\d+):")
@@ -136,7 +144,7 @@ def sqp_filter_test():
     base = os.path.splitext(pst_name)[0]
 
     m_d = _reset_master_dir("rosenbrock", "master_filter")
-    _run_sqp_parallel(w_d, "rosenbrock", pst_name, m_d, port + 1)
+    _run_sqp_master(w_d, pst_name, m_d)
 
     rec_path, _ = _read_rec(m_d, pst_name)
     members, passed_events, none_events = _parse_filter_rec(rec_path)
@@ -167,7 +175,7 @@ def sqp_filter_tol_test():
         pst.write(os.path.join(w_d, pst_name))
 
         m_d = _reset_master_dir("rosenbrock", "master_filter_tol_" + label)
-        _run_sqp_parallel(w_d, "rosenbrock", pst_name, m_d, port + 2)
+        _run_sqp_master(w_d, pst_name, m_d)
 
         rec_path, _ = _read_rec(m_d, pst_name)
         _, passed_events, _ = _parse_filter_rec(rec_path)
@@ -189,7 +197,7 @@ def sqp_line_search_alpha_test():
     pst.write(os.path.join(w_d, pst_name))
 
     m_d = _reset_master_dir("rosenbrock", "master_ls_alpha")
-    _run_sqp_parallel(w_d, "rosenbrock", pst_name, m_d, port + 4)
+    _run_sqp_master(w_d, pst_name, m_d)
 
     cand = _candidate_csv(m_d, base, 1)
     assert os.path.exists(cand), "iter-1 dv_candidates.csv missing: {0}".format(cand)
@@ -221,7 +229,7 @@ def sqp_line_search_subset_test():
         pst.write(os.path.join(w_d, pst_name))
 
         m_d = _reset_master_dir("rosenbrock", "master_ls_subset_{0}".format(subset_size))
-        _run_sqp_parallel(w_d, "rosenbrock", pst_name, m_d, port + 5)
+        _run_sqp_master(w_d, pst_name, m_d)
 
         df = pd.read_csv(_candidate_csv(m_d, base, 1), index_col=0)
         rows[subset_size] = df.shape[0]
@@ -248,7 +256,7 @@ def sqp_line_search_subset_test():
 #         pst.write(os.path.join(w_d, pst_name))
 
 #         m_d = _reset_master_dir("rosenbrock", "master_ls_refine_{0}".format(refined))
-#         _run_sqp_parallel(w_d, "rosenbrock", pst_name, m_d, port + 6)
+#         _run_sqp_master(w_d, pst_name, m_d)
 
 #         df = pd.read_csv(_candidate_csv(m_d, base, 1), index_col=0)
 #         counts[refined] = df.shape[0]
@@ -267,7 +275,7 @@ def sqp_cma_save_cov_test():
     pst.write(os.path.join(w_d, pst_name))
 
     m_d = _reset_master_dir("rosenbrock", "master_cma_save_cov")
-    _run_sqp_parallel(w_d, "rosenbrock", pst_name, m_d, port + 7)
+    _run_sqp_master(w_d, pst_name, m_d)
 
     expected = [_cma_cov_path(m_d, base, i) for i in range(1, case_noptmax + 1)]
     missing = [p for p in expected if not os.path.exists(p)]
@@ -290,7 +298,7 @@ def sqp_cma_evolves_test():
     pst.write(os.path.join(w_d, pst_name))
 
     m_d = _reset_master_dir("rosenbrock", "master_cma_evolves")
-    _run_sqp_parallel(w_d, "rosenbrock", pst_name, m_d, port + 9)
+    _run_sqp_master(w_d, pst_name, m_d)
 
     cov_1 = pyemu.Cov.from_ascii(_cma_cov_path(m_d, base, 1)).x
     cov_n = pyemu.Cov.from_ascii(_cma_cov_path(m_d, base, case_noptmax)).x
@@ -318,7 +326,7 @@ def sqp_cma_custom_rates_test():
     pst.write(os.path.join(w_d, pst_name))
 
     m_d = _reset_master_dir("rosenbrock", "master_cma_custom_rates")
-    _run_sqp_parallel(w_d, "rosenbrock", pst_name, m_d, port + 10)
+    _run_sqp_master(w_d, pst_name, m_d)
 
     for i in range(0, case_noptmax + 1):
         for ext in (".par.csv", ".obs.csv"):
@@ -340,7 +348,7 @@ def sqp_cma_reinflation_test():
     pst.write(os.path.join(w_d, pst_name))
 
     m_d = _reset_master_dir("rosenbrock", "master_cma_reinflate")
-    _run_sqp_parallel(w_d, "rosenbrock", pst_name, m_d, port + 11)
+    _run_sqp_master(w_d, pst_name, m_d)
 
     # check iter-specific output files exist
     cov_paths = []
@@ -405,7 +413,7 @@ def sqp_rosenbrock_convergence_test():
     pst.write(os.path.join(w_d, pst_name))
 
     m_d = _reset_master_dir("rosenbrock", "master_infeas_val")
-    _run_sqp_parallel(w_d, "rosenbrock", pst_name, m_d, port + 12)
+    _run_sqp_master(w_d, pst_name, m_d)
 
     phi_csv = os.path.join(m_d, base + ".phi_viol.summary.csv")
     assert os.path.exists(phi_csv), "phi_viol.summary.csv missing: {0}".format(phi_csv)
@@ -429,7 +437,7 @@ def sqp_rosenbrock_convergence_test():
     pst_nl.write(os.path.join(w_d_nl, pst_name_nl))
 
     m_d_nl = _reset_master_dir("rosenbrock", "master_nonlinear_constraint")
-    _run_sqp_parallel(w_d_nl, "rosenbrock", pst_name_nl, m_d_nl, port + 13)
+    _run_sqp_master(w_d_nl, pst_name_nl, m_d_nl)
 
     phi_csv_nl = os.path.join(m_d_nl, base_nl + ".phi_viol.summary.csv")
     assert os.path.exists(phi_csv_nl), "phi_viol.summary.csv missing: {0}".format(phi_csv_nl)
@@ -504,7 +512,7 @@ def sqp_rosenbrock_convergence_test():
 
     base_3c = os.path.splitext(pst_name_3c)[0]
     m_d_3c = _reset_master_dir("rosenbrock", "master_three_linear_constraint_infeas")
-    _run_sqp_parallel(w_d_3c, "rosenbrock", pst_name_3c, m_d_3c, port + 14)
+    _run_sqp_master(w_d_3c, pst_name_3c, m_d_3c)
 
     phi_csv_3c = os.path.join(m_d_3c, base_3c + ".phi_viol.summary.csv")
     assert os.path.exists(phi_csv_3c), "phi_viol.summary.csv missing: {0}".format(phi_csv_3c)

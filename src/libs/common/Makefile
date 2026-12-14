@@ -6,6 +6,7 @@ LIB := $(LIB_PRE)common$(LIB_EXT)
 OBJECTS := \
     fortran_wrappers \
     network_package \
+    panther_auth \
     network_wrapper \
     pest_error \
     system_variables \

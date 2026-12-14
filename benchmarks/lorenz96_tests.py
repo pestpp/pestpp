@@ -667,21 +667,33 @@ def lorenz96_basic_test():
     par = pst.parameter_data
     istates_pars = par.loc[par.parnme.str.startswith("x"), "parnme"]
     par.loc[istates_pars, "partrans"] = "fixed"
+    # the cycle tables hold 200 cycles; running them all took ~30 min and checked nothing the first
+    # few dont. stop after cycle 9 with da_stop_cycle - which also gives that option a test
+    stop_cycle = 9
+    pst.pestpp_options["da_stop_cycle"] = stop_cycle
 
     pst.write(os.path.join(t_d, "enkf.pst"), version=2)
     pyemu.os_utils.start_workers(t_d, exe_path, "enkf.pst", num_workers=10, master_dir=m_d,
                                  worker_root=".",port=port)
-    # find how many cycles we are using
+    # find how many cycles the tables set up
     num_cycles = None
+    stop_met = False
     with open(os.path.join(m_d,"enkf.rec")) as f:
         for line in f:
             if line.startswith("...assimilating over"):
                 raw = line.strip().split()
                 num_cycles = int(raw[2])
+            if "'da_stop_cycle' criteria met" in line:
+                stop_met = True
     assert num_cycles is not None
-    # find the global pe files
+    assert num_cycles > stop_cycle + 1, "cycle tables only have {0} cycles".format(num_cycles)
+    assert stop_met, "rec has no 'da_stop_cycle' criteria met line"
+    # one global pe per cycle run (0 thru stop_cycle) plus the prior - and nothing past stop_cycle
     gpe_files = [f for f in os.listdir(m_d) if "global" in f and "pe" in f]
-    assert len(gpe_files) == num_cycles + 1,"{0} vs {1}".format(num_cycles,len(gpe_files))
+    assert len(gpe_files) == stop_cycle + 2, "{0} vs {1}".format(stop_cycle + 2, len(gpe_files))
+    for icycle in range(stop_cycle + 1):
+        assert os.path.exists(os.path.join(m_d, "enkf.global.{0}.pe.csv".format(icycle))), icycle
+    assert not os.path.exists(os.path.join(m_d, "enkf.global.{0}.pe.csv".format(stop_cycle + 1)))
 
 def lorenz96_ies_dim_test(dim_use=36, num_reals=50, noptmax=3):
     """dynamically-sized lorenz96 pestpp-ies smoother test - set dim_use to play with the number

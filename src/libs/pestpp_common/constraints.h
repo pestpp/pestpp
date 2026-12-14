@@ -197,7 +197,8 @@ public:
 	Observations get_chance_shifted_constraints(Observations& _constraints_sim, double _risk, bool use_stack_anomalies=true);
 	Observations get_chance_shifted_constraints(Observations& current_obs, ObservationEnsemble& ensemble_oe, double _risk);
 
-	ObservationEnsemble get_chance_shifted_constraints(ParameterEnsemble& pe, ObservationEnsemble& oe, int gen, string risk_obj = string(), string opt_member=string());
+	ObservationEnsemble get_chance_shifted_constraints(ParameterEnsemble& pe, ObservationEnsemble& oe, int gen, string risk_obj = string(), string opt_member=string(),
+		const vector<string>& obs_obj_names = vector<string>());
 
 	double get_sum_of_violations(Parameters& pars, Observations& obs);
 	vector<double> get_sum_of_violations(ParameterEnsemble& pe, ObservationEnsemble& oe);
@@ -243,6 +244,15 @@ private:
 	
 	map<string, ObservationEnsemble> stack_oe_map;
 	map<string, Parameters> stack_pe_map;
+	//each stacked member's own (unshifted) run, recorded when the member is chance-shifted.  used
+	//to place stacked members in constraint/objective space when sharing stacks with members
+	//that aren't in the stack
+	map<string, Observations> stack_member_sim_map;
+	//members whose stacks have runs flagged by check_stack_outliers(), with the names of the flagged
+	//stack runs.  used to warn when those stacks are shared with members that aren't in the stack
+	map<string, set<string>> stack_outlier_members;
+	//the sharing warning is printed once after each stack check, not every generation
+	bool stack_outlier_share_reported = false;
 
 	Observations get_stack_shifted_chance_constraints(Observations& current_obs, ObservationEnsemble& _stack_oe, double _risk, bool full_obs, bool use_stack_anomalies);
 
@@ -298,6 +308,7 @@ private:
 		RunManagerAbstract* run_mgr_ptr, bool drop_fails=true, bool debug_fail=false);
 
 	void nested_stack_stdev_summary(map<string, ObservationEnsemble>& _stack_oe_map);
+	void check_stack_outliers(map<string, ObservationEnsemble>& _stack_oe_map, int iter);
 
 	void save_oe_stack(int iter, string real_name, ObservationEnsemble& _stack_oe);
 	void save_pe_stack(int iter, string real_name, ParameterEnsemble& _stack_pe);

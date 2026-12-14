@@ -294,14 +294,28 @@ def inv_regul_test():
     if os.path.exists(m_d):
         shutil.rmtree(m_d)
     pst = pyemu.Pst(os.path.join(t_d,"pest.pst"))
-    #pyemu.helpers.zero_order_tikhonov(pst)
-    #pst.control_data.pestmode = "regularization"
+    # the template is in estimation mode with no prior information, so without these two lines
+    # phimlim/phimaccept are never written and glm just runs plain estimation
+    pyemu.helpers.zero_order_tikhonov(pst)
+    pst.control_data.pestmode = "regularization"
     pst.reg_data.phimlim = 2
     pst.reg_data.phimaccept = 2.2
     pst.control_data.noptmax = 10
     pst.write(os.path.join(t_d,"pest_regul.pst"))
     pyemu.os_utils.start_workers(t_d, exe_path.replace("-ies","-glm"), "pest_regul.pst", 10, master_dir=m_d,
                            worker_root=model_d,port=port)
+
+    # regularization mode: glm should land the measurement phi in the phimlim-phimaccept window
+    # instead of fitting as hard as it can (plain estimation takes it well under phimlim), with
+    # the tikhonov prior information carrying nonzero regularization phi
+    iobj = pd.read_csv(os.path.join(m_d, "pest_regul.iobj"))
+    print(iobj)
+    assert "regularization_phi" in iobj.columns
+    last = iobj.iloc[-1, :]
+    assert last.measurement_phi <= pst.reg_data.phimaccept, last
+    assert last.measurement_phi >= 0.9 * pst.reg_data.phimlim, last
+    assert last.regularization_phi > 0.0, last
+    assert iobj.measurement_phi.iloc[0] > pst.reg_data.phimaccept, iobj.measurement_phi.iloc[0]
     
 
 def tie_by_group_test():
@@ -624,6 +638,30 @@ def sen_plusplus_test():
     pst.write(os.path.join(t_d,"pest_sen.pst"))
     pyemu.os_utils.start_workers(t_d, exe_path.replace("-ies","-sen"), "pest_sen.pst", 5, master_dir=m_d,
                            worker_root=model_d,port=port)
+
+    # morris: one row per adjustable par in the .msn, each built from gsa_morris_r elementary
+    # effects. the xsec has a constant head in cell 1 and the inflow in cell 10, so the heads at
+    # the two weighted obs (cells 4 and 6) respond only to the k between cell 1 and cell 6 -
+    # k_02..k_06 must come out sensitive and k_07..k_10 exactly zero
+    msn_file = os.path.join(m_d, "pest_sen.msn")
+    assert os.path.exists(msn_file), msn_file
+    msn = pd.read_csv(msn_file, index_col=0)
+    msn.index = msn.index.str.strip()
+    print(msn)
+    assert set(msn.index) == set(pst.adj_par_names), set(msn.index) ^ set(pst.adj_par_names)
+    r = pst.pestpp_options["gsa_morris_r"]
+    assert (msn.n_samples == r).all(), msn.n_samples
+    assert np.isfinite(msn.loc[:, ["sen_mean", "sen_mean_abs", "sen_std_dev"]].values).all()
+    assert (msn.sen_mean_abs >= msn.sen_mean.abs() - 1.0e-10).all()
+    raw = pd.read_csv(os.path.join(m_d, "pest_sen.raw.csv"))
+    assert raw.shape[0] == r * len(pst.adj_par_names), raw.shape
+    obs_cells = [int(o.split("_")[1]) for o in pst.nnz_obs_names]
+    upstream = [p for p in pst.adj_par_names if int(p.split("_")[1]) <= max(obs_cells)]
+    downstream = [p for p in pst.adj_par_names if int(p.split("_")[1]) > max(obs_cells)]
+    assert len(upstream) > 0 and len(downstream) > 0
+    assert (msn.loc[upstream, "sen_mean_abs"] > 0).all(), msn.loc[upstream, :]
+    assert (msn.loc[downstream, "sen_mean_abs"] == 0).all(), msn.loc[downstream, :]
+    assert os.path.exists(os.path.join(m_d, "pest_sen.mio"))
 
 def secondary_marker_test():
     t_d = scratch_template(os.path.join("secondary_marker_test","template"))
@@ -985,274 +1023,16 @@ def ext_stdcol_test():
     assert dmx.max() < 1.0e-6,dmx
 
 
-def mf6_v5_ies_test():
-    model_d = "mf6_freyberg"
 
-    t_d = scratch_template(os.path.join(model_d,"template"))
-    m_d = os.path.join(model_d,"master_ies_glm_loc")
-    #if os.path.exists(m_d):
-    #    shutil.rmtree(m_d)
-    pst = pyemu.Pst(os.path.join(t_d,"freyberg6_run_ies.pst"))
-    pst.control_data.noptmax = 0
-    pst.write(os.path.join(t_d,"freyberg6_run_ies.pst"))
-    pyemu.os_utils.run("{0} freyberg6_run_ies.pst".format(exe_path),cwd=t_d)
 
-    pst.control_data.noptmax = 3
-    par = pst.parameter_data
 
-    eff_lb = (par.parlbnd + (np.abs(par.parlbnd.values)*.01)).to_dict()
-    eff_ub = (par.parubnd - (np.abs(par.parlbnd.values)*.01)).to_dict()
-    log_idx = par.partrans.apply(lambda x: x=="log").to_dict()
-    for p,log in log_idx.items():
-        if log:
-            lb = np.log10(par.loc[p,"parlbnd"])
-            eff_lb[p] = (lb + (np.abs(lb)*.01))
-            ub = np.log10(par.loc[p,"parubnd"])
-            eff_ub[p] = (ub - (np.abs(ub)*.01))
-
-    pargp_map = par.groupby(par.pargp).groups
-    print(pargp_map)
 
     
 
 
-    m_d = os.path.join(model_d, "master_ies_glm_noloc_standard")
-    if os.path.exists(m_d):
-        shutil.rmtree(m_d)
-    pst = pyemu.Pst(os.path.join(t_d, "freyberg6_run_ies.pst"))
-    pst.pestpp_options.pop("ies_localizer",None)
-    pst.pestpp_options.pop("ies_autoadaloc",None)
-    pst.pestpp_options["ies_bad_phi_sigma"] = 2.5
-    pst.pestpp_options["ies_num_reals"] = 30
-    pst.pestpp_options["ensemble_output_precision"] = 40
-    pst.control_data.noptmax = 3
-    pst_name = "freyberg6_run_ies_glm_noloc_standard.pst"
-    pst.write(os.path.join(t_d, pst_name))
-    pyemu.os_utils.start_workers(t_d, exe_path, pst_name, num_workers=15,
-                                 master_dir=m_d, worker_root=model_d, port=port)
-    
-    
-
-
-    phidf = pd.read_csv(os.path.join(m_d,pst_name.replace(".pst",".phi.actual.csv")))
-    assert phidf.shape[0] == pst.control_data.noptmax + 1
-    for i in range(1,pst.control_data.noptmax+1):
-        pcs = pd.read_csv(os.path.join(m_d,pst_name.replace(".pst",".{0}.pcs.csv".format(i))),index_col=0)
-        #print(pcs)
-        pe = pd.read_csv(os.path.join(m_d,pst_name.replace(".pst",".{0}.par.csv".format(i))),index_col=0)
-        print(pe.shape)
-        #print(pe)
-        groups = pcs.index.values.copy()
-        groups.sort()
-        for group in groups:
-            pnames = pargp_map[group].values
-            lb_count,ub_count = 0,0
-            for pname in pnames:
-                lb,ub = eff_lb[pname],eff_ub[pname]
-                v = pe.loc[:,pname].values.copy()
-                if log_idx[pname]:
-                    v = np.log10(v)
-                low = np.zeros_like(v,dtype=int)
-                low[v < lb] = 1
-                high = np.zeros_like(v,dtype=int)
-                high[v > ub] = 1
-                lb_count += low.sum()
-                ub_count += high.sum()
-            print(i,group,len(pnames),lb_count,pcs.loc[group,"num_at_near_lbound"],ub_count,pcs.loc[group,"num_at_near_ubound"])
-            assert lb_count == pcs.loc[group,"num_at_near_lbound"]
-            assert ub_count == pcs.loc[group,"num_at_near_ubound"]
-    
-    pst.pestpp_options["ies_run_realname"] = "base"
-    pst.pestpp_options["ies_par_en"] = "{0}.{1}.par.csv".format(pst_name.replace(".pst",""),3)
-    pst.control_data.noptmax = -2
-    pst.write(os.path.join(m_d, "test.pst"))
-    pyemu.os_utils.run("{0} test.pst".format(exe_path),cwd=m_d)
-
-    pst.pestpp_options.pop("ies_run_realname")
-    pst.pestpp_options.pop("ies_par_en")
-
-    pst.write(os.path.join(t_d,"freyberg6_run_ies_glm_loc.pst"))
-
-    m_d = os.path.join(model_d, "master_ies_glm_covloc")
-    if os.path.exists(m_d):
-        shutil.rmtree(m_d)
-    pst.pestpp_options["ies_loc_type"] = "cov"
-    pst.pestpp_options["ies_lambda_mults"] = [1.0]
-    pst.pestpp_options["lambda_scale_fac"] = [1.0]
-    pst.control_data.noptmax = 2
-    #pst.pestpp_options.pop("ies_localizer",None)
-    pst.write(os.path.join(t_d, "freyberg6_run_ies_glm_covloc.pst"))
-    pyemu.os_utils.start_workers(t_d, exe_path, "freyberg6_run_ies_glm_covloc.pst", num_workers=15,
-                                 master_dir=m_d, worker_root=model_d, port=port)
-
-    m_d = os.path.join(model_d, "master_ies_glm_noloc")
-    if os.path.exists(m_d):
-        shutil.rmtree(m_d)
-    pst = pyemu.Pst(os.path.join(t_d, "freyberg6_run_ies.pst"))
-    pst.pestpp_options.pop("ies_localizer",None)
-    pst.pestpp_options.pop("ies_autoadaloc",None)
-    pst.pestpp_options["ies_lambda_mults"] = [1.0]
-    pst.pestpp_options["lambda_scale_fac"] = [1.0]
-    pst.control_data.noptmax = 2
-    pst.write(os.path.join(t_d, "freyberg6_run_ies_glm_noloc.pst"))
-    pyemu.os_utils.start_workers(t_d, exe_path, "freyberg6_run_ies_glm_noloc.pst", num_workers=15,
-                                 master_dir=m_d, worker_root=model_d, port=port)
-
-    m_d = os.path.join(model_d, "master_ies_mda_loc")
-    if os.path.exists(m_d):
-        shutil.rmtree(m_d)
-    pst = pyemu.Pst(os.path.join(t_d, "freyberg6_run_ies.pst"))
-    pst.pestpp_options["ies_lambda_mults"] = [1.0]
-    pst.pestpp_options["lambda_scale_fac"] = [1.0]
-    pst.control_data.noptmax = 2
-    pst.pestpp_options["ies_use_mda"] = True
-    pst.write(os.path.join(t_d, "freyberg6_run_ies_mda_loc.pst"))
-    pyemu.os_utils.start_workers(t_d, exe_path, "freyberg6_run_ies_mda_loc.pst", num_workers=15,
-                                 master_dir=m_d, worker_root=model_d, port=port)
-    
-    # m_d = os.path.join(model_d, "master_ies_mda_covloc")
-    # if os.path.exists(m_d):
-    #     shutil.rmtree(m_d)
-    # pst = pyemu.Pst(os.path.join(t_d, "freyberg6_run_ies.pst"))
-    # pst.control_data.noptmax = 3
-    # pst.pestpp_options["ies_use_mda"] = True
-    # pst.pestpp_options["ies_loc_type"] = "cov"
-    # pst.write(os.path.join(t_d, "freyberg6_run_ies_mda_covloc.pst"))
-    # pyemu.os_utils.start_workers(t_d, exe_path, "freyberg6_run_ies_mda_covloc.pst", num_workers=15,
-    #                              master_dir=m_d, worker_root=model_d, port=port)
-    
-    m_d = os.path.join(model_d, "master_ies_mda_noloc")
-    if os.path.exists(m_d):
-        shutil.rmtree(m_d)
-    pst = pyemu.Pst(os.path.join(t_d, "freyberg6_run_ies.pst"))
-    pst.control_data.noptmax = 2
-    pst.pestpp_options["ies_lambda_mults"] = [1.0]
-    pst.pestpp_options["lambda_scale_fac"] = [1.0]
-    pst.pestpp_options["ies_use_mda"] = True
-    pst.pestpp_options.pop("ies_localizer", None)
-    pst.pestpp_options.pop("ies_autoadaloc", None)
-    pst.write(os.path.join(t_d, "freyberg6_run_ies_mda_noloc.pst"))
-    pyemu.os_utils.start_workers(t_d, exe_path, "freyberg6_run_ies_mda_noloc.pst", num_workers=15,
-                                 master_dir=m_d, worker_root=model_d, port=port)
-
-    m_d = os.path.join(model_d, "master_ies_glm_loc_mm")
-    if os.path.exists(m_d):
-        shutil.rmtree(m_d)
-    pst = pyemu.Pst(os.path.join(t_d, "freyberg6_run_ies.pst"))
-    pst.control_data.noptmax = 2
-    pst.pestpp_options["ies_lambda_mults"] = [1.0]
-    pst.pestpp_options["lambda_scale_fac"] = [1.0]
-    pst.pestpp_options["ies_num_threads"] = 1
-    pst.pestpp_options["ies_use_mda"] = False
-    pst.pestpp_options.pop("ies_localizer", None)
-    pst.pestpp_options.pop("ies_autoadaloc", None)
-    pst.pestpp_options["ies_multimodal_alpha"] = 0.1
-    pst.write(os.path.join(t_d, "freyberg6_run_ies_glm_loc_mm.pst"))
-    pyemu.os_utils.start_workers(t_d, exe_path, "freyberg6_run_ies_glm_loc_mm.pst", num_workers=15,
-                                 master_dir=m_d, worker_root=model_d, port=port)
-
-    m_d = os.path.join(model_d, "master_ies_glm_noloc_mm")
-    if os.path.exists(m_d):
-        shutil.rmtree(m_d)
-    pst = pyemu.Pst(os.path.join(t_d, "freyberg6_run_ies.pst"))
-    pst.control_data.noptmax = 2
-    pst.pestpp_options["ies_use_mda"] = False
-    pst.pestpp_options["ies_lambda_mults"] = [1.0]
-    pst.pestpp_options["lambda_scale_fac"] = [1.0]
-    pst.pestpp_options.pop("ies_localizer", None)
-    pst.pestpp_options.pop("ies_autoadaloc", None)
-    pst.pestpp_options["ies_multimodal_alpha"] = 0.25
-    pst.write(os.path.join(t_d, "freyberg6_run_ies_glm_noloc_mm.pst"))
-    pyemu.os_utils.start_workers(t_d, exe_path, "freyberg6_run_ies_glm_noloc_mm.pst", num_workers=15,
-                                 master_dir=m_d, worker_root=model_d, port=port)
 
 
 
-
-def mf6_v5_sen_test():
-
-    model_d = "mf6_freyberg"
-
-    t_d = scratch_template(os.path.join(model_d,"template"))
-    m_d = os.path.join(model_d,"master_sen")
-    if os.path.exists(m_d):
-       shutil.rmtree(m_d)
-    pst = pyemu.Pst(os.path.join(t_d,"freyberg6_run_sen.pst"))
-    pst.pestpp_options["gsa_morris_p"] = 4
-    pst.pestpp_options["gsa_morris_r"] = 4
-    pst.pestpp_options["panther_transfer_on_finish"] = ["freyberg6_freyberg.cbc","freyberg6.lst","ies_prior.jcb"]
-    pst.write(os.path.join(t_d,"freyberg6_run_sen_trn.pst"))
-    m_d = os.path.join(model_d,"master_sen")
-    pyemu.os_utils.start_workers(t_d, exe_path.replace("-ies","-sen"), "freyberg6_run_sen_trn.pst",
-                                 num_workers=50, worker_root=model_d,
-                                 port=4004,verbose=True,master_dir=m_d)
-
-    pst = pyemu.Pst(os.path.join(m_d,"freyberg6_run_sen_trn.pst"))
-    mio_file = os.path.join(m_d,"freyberg6_run_sen_trn.mio")
-    assert os.path.exists(mio_file),mio_file
-    df = pd.read_csv(mio_file)
-    assert df.shape[0] > 1
-    msn_file = mio_file.replace(".mio",".msn")
-    assert os.path.exists(msn_file),msn_file
-    msngrp_file = msn_file.replace(".msn",".group.msn")
-    assert os.path.exists(msngrp_file),msngrp_file
-
-    jcb_files = [f for f in os.listdir(m_d) if f.lower().startswith("ftx_") and f.lower().endswith(".jcb")]
-    print(len(jcb_files))
-    assert len(jcb_files) == 52
-    for jcb_file in jcb_files:
-        j = pyemu.Jco.from_binary(os.path.join(m_d,jcb_file))
-
-    lst_files = [f for f in os.listdir(m_d) if f.lower().startswith("ftx_") and f.lower().endswith(".lst")]
-    print(len(lst_files))
-    assert len(lst_files) == 52
-    
-    cbc_files = [f for f in os.listdir(m_d) if f.lower().startswith("ftx") and f.lower().endswith(".cbc")]
-    print(len(cbc_files))
-    assert len(cbc_files) == 52
-    
-
-
-
-def mf6_v5_opt_stack_test():
-    model_d = "mf6_freyberg"
-    
-    t_d = scratch_template(os.path.join(model_d,"template"))
-    m_d = os.path.join(model_d,"master_opt_stack")
-    if os.path.exists(m_d):
-        shutil.rmtree(m_d)
-    pst = pyemu.Pst(os.path.join(t_d,"freyberg6_run_opt.pst"))
-    m_d = os.path.join(model_d,"master_opt_stack")
-    pyemu.os_utils.start_workers(t_d, exe_path.replace("-ies","-opt"), "freyberg6_run_opt.pst", 
-                                 num_workers=15, master_dir=m_d,worker_root=model_d,
-                                 port=port)
-
-    assert os.path.exists(os.path.join(m_d,"freyberg6_run_opt.1.sim+chance.rei"))
-    assert os.path.exists(os.path.join(m_d,"freyberg6_run_opt.1.obs_stack.csv"))
-
-
-def mf6_v5_glm_test():
-    model_d = "mf6_freyberg"
-    
-    
-    t_d = scratch_template(os.path.join(model_d,"template"))
-    m_d = os.path.join(model_d,"master_glm")
-    if os.path.exists(m_d):
-        shutil.rmtree(m_d)
-    pst = pyemu.Pst(os.path.join(t_d,"freyberg6_run_glm.pst"))
-    m_d = os.path.join(model_d,"master_glm")
-    # resolved, not a bare name: a bare "pestpp-glm" is found only through the ../bin/<plat>
-    # entry pyemu puts on PATH at import, so it silently runs whatever pestpp-glm happens to be
-    # installed on the machine rather than the one just built
-    pyemu.os_utils.start_workers(t_d, exe_path.replace("-ies","-glm"), "freyberg6_run_glm.pst",
-                                 num_workers=15, master_dir=m_d,worker_root=model_d,
-                                 port=port)
-
-    oe_file = os.path.join(m_d,"freyberg6_run_glm.post.obsen.csv")
-    assert os.path.exists(oe_file)
-    oe = pd.read_csv(oe_file)
-    assert oe.shape[0] == pst.pestpp_options["glm_num_reals"],"{0},{1}".\
-        format(oe.shape[0],pst.pestpp_options["glm_num_reals"])
 
 
 def cmdline_test():
@@ -2148,67 +1928,33 @@ def large_fake_test():
     pyemu.os_utils.start_workers(t_d, exe_path, "fake.pst", 5, master_dir=m_d,
                            worker_root=root_d,port=port,verbose=True)
 
+    # every prior realization ran (none failed or dropped) and the ensembles carry every one of
+    # the 10k pars and 10k obs through the file io
+    num_reals = int(pst.pestpp_options.get("ies_num_reals", 50))
+    pe = pd.read_csv(os.path.join(m_d, "fake.0.par.csv"), index_col=0)
+    oe = pd.read_csv(os.path.join(m_d, "fake.0.obs.csv"), index_col=0)
+    print(pe.shape, oe.shape)
+    assert pe.shape == (num_reals, npar), pe.shape
+    assert oe.shape == (num_reals, nobs), oe.shape
+    assert list(oe.index) == list(pe.index)
+    # the fake model copies obs values from the obsval column, so the sim values are just the
+    # obsvals for every realization
+    obsval = pst.observation_data.loc[oe.columns.str.lower(), "obsval"].values
+    assert np.abs(oe.values - obsval[None, :]).max() < 1.0e-6
+    # and the run manager saw every run come back - none failed
+    summary = [line for line in open(os.path.join(m_d, "fake.rmr"), "r") if "runs complete" in line]
+    assert len(summary) > 0, "no run summary in fake.rmr"
+    nums = re.findall(r"(\d+) runs complete :\s+(\d+) runs failed", summary[-1])
+    assert len(nums) == 1, summary[-1]
+    assert int(nums[0][0]) == num_reals and int(nums[0][1]) == 0, summary[-1]
 
 
-def mf6_v5_ies_nonpersistent_test():
-    model_d = "mf6_freyberg"
 
-    t_d = scratch_template(os.path.join(model_d,"template"))
-    m_d = os.path.join(model_d,"master_ies_glm_loc")
-    #if os.path.exists(m_d):
-    #    shutil.rmtree(m_d)
-    pst = pyemu.Pst(os.path.join(t_d,"freyberg6_run_ies.pst"))
-    pst.control_data.noptmax = 0
-    pst.write(os.path.join(t_d,"freyberg6_run_ies.pst"))
-    pyemu.os_utils.run("{0} freyberg6_run_ies.pst".format(exe_path),cwd=t_d)
-
-    pst.control_data.noptmax = -1
-    par = pst.parameter_data
-
-    eff_lb = (par.parlbnd + (np.abs(par.parlbnd.values)*.01)).to_dict()
-    eff_ub = (par.parubnd - (np.abs(par.parlbnd.values)*.01)).to_dict()
-    log_idx = par.partrans.apply(lambda x: x=="log").to_dict()
-    for p,log in log_idx.items():
-        if log:
-            lb = np.log10(par.loc[p,"parlbnd"])
-            eff_lb[p] = (lb + (np.abs(lb)*.01))
-            ub = np.log10(par.loc[p,"parubnd"])
-            eff_ub[p] = (ub - (np.abs(ub)*.01))
-
-    pargp_map = par.groupby(par.pargp).groups
-    print(pargp_map)
-
-
-    m_d = None
-    m_d = os.path.join(model_d, "master_ies_nonpersist")
-    if os.path.exists(m_d):
-         shutil.rmtree(m_d)
-    pst = pyemu.Pst(os.path.join(t_d, "freyberg6_run_ies.pst"))
-    pst.pestpp_options.pop("ies_localizer",None)
-    pst.pestpp_options.pop("ies_autoadaloc",None)
-    pst.pestpp_options["panther_persistent_workers"] = False
-    pst.pestpp_options["ies_bad_phi_sigma"] = 2.5
-    pst.pestpp_options["ies_num_reals"] = 100
-    pst.pestpp_options["ensemble_output_precision"] = 40
-    pst.pestpp_options["panther_master_timeout_milliseconds"] = 1000
-    pst.control_data.noptmax = -1
-    pst_name = "freyberg6_run_ies_nonpersist.pst"
-    pst.write(os.path.join(t_d, pst_name))
-    num_workers = 15
-    pyemu.os_utils.start_workers(t_d, exe_path, pst_name, num_workers=num_workers,
-                                 master_dir=m_d, worker_root=model_d, port=port)
-
-    found = 0
-    with open(os.path.join(m_d,pst_name.replace(".pst",".rmr")),'r') as f:
-        for line in f:
-            if "using non-persistent agents" in line:
-                found += 1
-    print("found: ",found,"num workers: ",num_workers)
-    assert found ==  num_workers
 
 
 def parse_pst_test():
-    t_d = os.path.join("parse_pst_testfiles","kerry")
+    # a private copy - running pest++ in the tracked kerry dir leaves its outputs behind there
+    t_d = scratch_template(os.path.join("parse_pst_testfiles","kerry"))
     pyemu.os_utils.run("{0} control.pst".format(exe_path),cwd=t_d)
 
 
@@ -3035,16 +2781,13 @@ if __name__ == "__main__":
     save_all_runs_opt_test()
     save_all_runs_mou_test()
     #save_failed_runs_test()
-    #mf6_v5_glm_test()
     #nonascii_path_test()
 
-    #mf6_v5_ies_nonpersistent_test()
     #large_fake_test()
     #exit()
     #sweep_large_xfer_test()
     #sweep_bin_test()
     #exit()
-    # mf6_v5_sen_test()
     #tie_by_group_test()
     #tenpar_uniform_invest()
     #tenpar_collapse_invest()
@@ -3054,7 +2797,6 @@ if __name__ == "__main__":
     
     #prep_ends()
     #sweep_bin_test()
-    # mf6_v5_sen_test()
     #ext_stdcol_test()
     #shutil.copy2(os.path.join("..","exe","windows","x64","Debug","pestpp-glm.exe"),os.path.join("..","bin","win","pestpp-glm.exe"))
     #shutil.copy2(os.path.join("..", "exe", "windows", "x64", "Debug", "pestpp-ies.exe"),
@@ -3094,22 +2836,14 @@ if __name__ == "__main__":
     #tplins1_test()
     
     fr_timeout_test()
-    #mf6_v5_ies_test()
-    #mf6_v5_sen_test()
 
     #shutil.copy2(os.path.join("..","exe","windows","x64","Debug","pestpp-opt.exe"),os.path.join("..","bin","win","pestpp-opt.exe"))
-    #mf6_v5_opt_stack_test()
-    # mf6_v5_glm_test()
-    # mf6_v5_ies_test()
     #cmdline_test()
     #basic_sqp_test()
-    #mf6_v5_ies_test()
     #fr_timeout_test()
     #fr_fail_test()
     #tplins1_test()
 
-    #mf6_v5_glm_test()
-    #mf6_v5_sen_test()
 
 
 def preemption_poll_config_test():

@@ -44,8 +44,6 @@ public:
 	map<string, map<string, double>> get_members(ObservationEnsemble& op, ParameterEnsemble& dp) { return get_member_struct(op, dp); };
 	void set_ppd_beta() { ppd_beta = pest_scenario.get_pestpp_options().get_mou_ppd_beta(); }
 	void set_prob_pareto(bool ppd) { prob_pareto = ppd; }
-	void set_hypervolume_partitions(map<string, map<string, double>> _hv_parts);
-	void get_ehvi(ObservationEnsemble& op, ParameterEnsemble& dp);
 
 	//this must be called at least once before the diversity metrixs can be called...
 	void set_pointers(vector<string>& _obj_names, vector<string>& _obs_obj_names, vector<string>& _obs_obj_sd_names, vector<string>& _pi_obj_names,
@@ -80,10 +78,8 @@ public:
 	//sort specific members
 	map<string, double> get_cuboid_crowding_distance(vector<string>& members);
 	map<string, double> get_cluster_crowding_fitness(vector<string>& members);
-	map<string, double> get_ehvi(vector<string>& members);
 	map<string, double> get_mopso_fitness(vector<string> members, ObservationEnsemble& op, ParameterEnsemble& dp);
 
-	double get_ei(map<string, double> phi, string obj, double curr_opt);
 
 	set<string> get_duplicates() { return duplicates;  }
 
@@ -146,21 +142,18 @@ private:
 	
 
 	//PPD-related stuff
+	//sd of an objective for a member, zero for objectives without one (prior info, _risk_)
+	double get_obj_sd(const map<string, double>& member, const string& obj_name) const;
 	double dominance_probability(const map<string, double>& first, const map<string, double>& second);
 	double dominance_prob_adhoc(map<string, double>& first, map<string, double>& second);
 	bool prob_pareto, ppd_sort;
 	double ppd_beta;
 	vector<double> ppd_range;
 
-	//EHVI-related stuff
+	//normal pdf/cdf for the PPD dominance probability
 	double std_norm_df(double x, double mu, double sd, bool cumdf);
-	double psi_function(double aa, double bb, double mu, double sd);
-	map<string, double> ehvi_member_map;
-	map<string, map<string, double>> incumbent_front_extreme, fit_lookup;
-	map<int, vector<double>> hypervolume_partitions;
-	double EHVI;
+	map<string, map<string, double>> fit_lookup;
 	int iter;
-	double get_ehvi(string& member, map<string, map<string, double>>& _member_struct);
 };
 
 
@@ -272,7 +265,6 @@ private:
 	vector<string> act_obs_names, act_par_names;
 	int iter, warn_min_members, error_min_members;
 	int member_count;
-	int infill_size;   // archive_size is now read live from the options
 	string population_dv_file, population_obs_restart_file;
 	string dv_pop_file_tag = "dv_pop";
 	string pi_pop_file_tag = "pi_pop";
@@ -437,7 +429,6 @@ private:
 	int get_max_len_obj_name();
 	bool should_use_multigen();
 
-	void queue_resample_runs(ParameterEnsemble& _dp); //outer iters
 
 };
 
