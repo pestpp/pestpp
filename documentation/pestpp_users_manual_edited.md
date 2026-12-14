@@ -1,9 +1,9 @@
 
- <img src="./media/image1.png" style="width:6.26806in;height:1.68194in" alt="A close up of a purple sign Description automatically generated" />
+ <img src="./logo/pestpp_logo_banner.png" style="width:6.26806in;height:2.2126in" alt="PEST++ logo" />
 
 # <a id='s1' />PEST++ Users Manual
 
-Version 6.0.0a5
+Version 6.0.0a6
 
 <img src="./media/image2.png" style="width:6.26806in;height:3.05972in" />
 
@@ -172,6 +172,7 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
     - [5.3 Model Runs in Parallel](#s9-3)
         - [5.3.1 Concepts](#s9-3-1)
         - [5.3.2 Manager to Agent Communication](#s9-3-2)
+            - [5.3.2.1 Network Security](#s9-3-2-1)
         - [5.3.3 Running PESTPP-XXX as Manager and Agent](#s9-3-3)
         - [5.3.4 Run Management Record File](#s9-3-4)
         - [5.3.5 Run Management Control Variables](#s9-3-5)
@@ -198,6 +199,7 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
             - [5.3.5.21 panther_worker_partial_obs_command()](#s9-3-5-21)
             - [5.3.5.22 panther_worker_status_file()](#s9-3-5-22)
             - [5.3.5.23 panther_agent_max_failed_run_delta()](#s9-3-5-23)
+            - [5.3.5.24 panther_secret()](#s9-3-5-24)
     - [5.4 Run Book-Keeping Files](#s9-4)
         - [5.4.1 Failed Run Storage File](#s9-4-1)
         - [5.4.2 All Runs Storage File](#s9-4-2)
@@ -2543,7 +2545,7 @@ The PESTPP-XXX manager and the PESTPP-XXX agent communicate with each other usin
 
 When the PESTPP-XXX manager commences execution, it opens a so-called “port”. Agents must be informed of the IP address or hostname of the machine on which the manager is operating, and of the number of this port (see below). In contrast, the PESTPP-XXX manager does not need to know the locations of its agents. It knows that an agent exists through the TCP/IP connection which the agent initiates when it commences execution. Acceptance of this connection is sufficient for the communications pathway to exist. Then, whenever the manager requires that an agent carry out a model run, it sends parameter values to that agent through this connection. When the model run that is supervised by the agent is complete, the manager receives the values of model-calculated observations read from model output files by the agent through the same connection. It is oblivious to the location of the agent, and hence of the computer and folder in which these model runs are being carried out.
 
-#### <a id=‘s9-3-2-1’ />5.3.2.1 Network Security
+#### <a id='s9-3-2-1' />5.3.2.1 Network Security
 
 The manager opens a TCP/IP port and accepts a connection from any program that can reach it. Messages between the manager and its agents are not encrypted. Anyone who can reach the manager’s port can therefore join a run as an agent and return made-up model results. Anyone who can watch the network traffic can read parameter values, model outputs and transferred files.
 
@@ -2751,7 +2753,7 @@ The check applies only when agents are connected from more than one host, since 
 
 The default value is 0, which disables the check. A value of 3 is a reasonable starting point when it is wanted.
 
-#### <a id=‘s9-3-5-24’ />5.3.5.24 panther_secret
+#### <a id='s9-3-5-24' />5.3.5.24 panther_secret
 
 By default anything that can reach the manager’s port can talk to it. Every message starts with the same fixed five bytes, which are there to screen out stray traffic, not to keep anyone out. Someone on the same network could send the manager made-up model results, or send agents requests to kill runs.
 
@@ -3245,7 +3247,7 @@ PEST++ variables which control the operation of the Method of Morris are listed 
 | Variable                 | Type         | Role                                                                                                                                                                                                                                                                                                                                |
 |------------------------------|------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | *gsa_method(morris)*         | text             | The method used. Options are “morris” and “sobol”.                                                                                                                                                                                                                                                                                                       |
-| *rand_seed(358183147)*       | unsigned integer | Seed for the random number generator.                                                                                                                                                                                                                                                                                                   |
+| *random_seed(358183147)*       | unsigned integer | Seed for the random number generator. Also accepted as *rand_seed*. |
 | *gsa_morris_r(4)*            | integer          | Sample size. The number of times that an elementary effect is computed for each parameter. That is, the number of sequences of *m* model runs undertaken by PESTPP-SEN, where *m* is the number of adjustable parameters featured in the PEST control file.                                                                             |
 | *gsa_morris_p(4)*            | integer          | The number of levels employed to grid the interval \[0,1\] associated with each transformed parameter. The number of intervals into which \[0, 1\] is therefore subdivided is *p*-1.                                                                                                                                                    |
 | *gsa_morris_delta*         | real             | Δ of equation 7.2. The default is *p*/\[2(*p*-1)\]. The value supplied must be a multiple of 1/\[2(*p*-1)\]. This is not checked, so users must take care when supplying this variable.                                                                                                       |
@@ -3311,7 +3313,7 @@ PEST++ variables which control the operation of the Method of Sobol are listed i
 | Variable     | Type         | Role                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 |------------------------|------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | *gsa_method(morris)*    | text             | Select “sobol” to implement Method of Sobol.                                                                                                                                                                                                                                                                                                                                                                                                                                       |
-| *rand_seed(358183147)* | unsigned integer | Seed for the random number generator.                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| *random_seed(358183147)* | unsigned integer | Seed for the random number generator. Also accepted as *rand_seed*. |
 | *gsa_sobol_samples(4)* | integer          | The number of samples to use in computing variances. Two series of parameter samples are used, and the model is also run once per adjustable parameter for each sample, so the number of model runs is this number multiplied by (*m* + 2), where *m* is the number of adjustable parameters. See Saltelli et al (2008) for details.                                                                                                                                                                                                                                                                  |
 | *gsa_sobol_par_dist(unif)* | text             | Whether parameter samples are drawn from a uniform or normal distribution. Values are “unif” or “norm” respectively. In the latter case, samples are centred on parameter values provided in the PEST control file, while the standard deviation is a quarter of the difference between a parameter’s upper and lower bounds. Log-uniform and log-normal distributions are used for parameters that are log-transformed in the PEST control file. |
 | *tie_by_group(false)*  | Boolean          | Tie all adjustable parameters together within each parameter group. Initial parameter ratios are maintained as parameters are adjusted. Parameters that are already tied, or that have parameters tied to them, are not affected. |
@@ -3525,7 +3527,7 @@ Constraints can be applied on model outputs (read from model output files using 
 
 Naming observation groups in this way is sufficient to denote them as containing constraints. Groups can also be nominated explicitly using the *opt_constraint_groups* control variable. The value of this control variable is a comma-delimited set of observation groups. The name of each such group must begin with “l\_” or “g\_” (or “less\_” or “greater\_”) in accordance with the protocol described above so that PESTPP-OPT knows what type of constraints they are. If an *opt_constraint_groups* keyword is supplied, and if a group name that begins with “l\_” or “g\_” (or “less\_” or “greater\_”) is omitted from the list of groups supplied through this variable, then members of that group do not comprise optimisation constraints. They are therefore observations which comprise part of the calibration dataset (unless the pertinent observations are assigned weights of zero in the PEST control file).
 
-Weights assigned in the PEST control file to model outputs to which constraints are applied have no bearing on their operation, unless they are set to zero. If the weight associated with a constraint is set to zero, then the constraint is disabled. However, if the weight is positive, its value does not affect the strength with which the constraint is applied, with one exception: if the *opt_std_weights* option is used, then the weight values for the non-zero weight constraints are treated as standard deviations (uncertainty) for use in the chance constraint process. This option can help speed up the repeated application of PESTPP-OPT by allowing users to pre-calculate constraint uncertainty through application of PREDUNC, pyEMU or through empirical constraint uncertainty estimation via ensembles. In this way, PESTPP-OPT does not need to solve any linear analysis equations and instead simply uses these standard deviations directly.
+Weights assigned in the PEST control file to model outputs and prior information equations to which constraints are applied have no bearing on their operation, unless they are set to zero. If the weight associated with a constraint is set to zero, then the constraint is disabled: it is skipped, and a warning that lists it is written to the run record file. This applies equally to constraints on model outputs and on prior information equations, and to PESTPP-OPT, PESTPP-SQP and PESTPP-MOU. However, if the weight is positive, its value does not affect the strength with which the constraint is applied, with one exception: if the *opt_std_weights* option is used, then the weight values for the non-zero weight constraints are treated as standard deviations (uncertainty) for use in the chance constraint process. This option can help speed up the repeated application of PESTPP-OPT by allowing users to pre-calculate constraint uncertainty through application of PREDUNC, pyEMU or through empirical constraint uncertainty estimation via ensembles. In this way, PESTPP-OPT does not need to solve any linear analysis equations and instead simply uses these standard deviations directly.
 
 In the simplex algorithm, all constraints are “hard”. It is the nature of most constrained optimisation problems that the solution to that problem lies at a “corner” of decision variable space that is defined by the intersection of constraint surfaces. In that corner, at least one constraint specification is exactly met.
 
@@ -3654,9 +3656,10 @@ Special consideration should be given to the DERINC parameter group value. The d
 | *opt_skip_final(false)*         | Boolean  | Flag to skip the final model run.                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | *tie_by_group(false)*           | Boolean  | Flag to tie all adjustable parameters together within each parameter group. Initial parameter ratios are maintained as parameters are adjusted. Parameters that are designated as already tied, or that have parameters tied to them, are not affected.                                                                                                                                                                                                       |
 | *enforce_tied_bounds(false)*    | Boolean  | Flag to enforce parameter bounds on any tied parameters                                                                                                                                                                                                                                                                                                                                                                                                       |
-| *opt_stack_size(0)*             | integer  | Number of realisations to use in the stack. If positive, stack-based chance constraints are used. If *opt_par_stack* is not supplied, *opt_stack_size* realisations are drawn from the Prior. If *opt_par_stack* is supplied and the stack in that file is larger than *opt_stack_size*, the stack is truncated to *opt_stack_size*.                                                                                                                          |
+| *opt_stack_size(0)*             | integer  | Number of realisations to use in the stack. If positive, stack-based chance constraints are used. If *opt_par_stack* is not supplied, *opt_stack_size* realisations are drawn from the Prior. If *opt_par_stack* is supplied and the stack in that file is larger than *opt_stack_size*, the stack is truncated to *opt_stack_size*. Every stack that is run, or read from *opt_obs_stack*, is checked for runs that sit far from the rest of the stack: for each constraint, a run more than 10 robust standard deviations (1.4826 times the median absolute deviation) from the stack median is flagged. Flagged runs are reported in a warning and listed in *case.<iter>.stack_outliers.csv*, but are still used. This applies to PESTPP-OPT, PESTPP-SQP and PESTPP-MOU.                                                                                                                          |
 | *opt_par_stack*               | text     | File containing a parameter stack. The file extension determines whether the format is CSV or binary (JCB). The stack in this file must contain all adjustable parameters.                                                                                                                                                                                                                                                                                    |
 | *opt_obs_stack*               | text     | File containing an observation stack. The file extension determines whether the format is CSV or binary (JCB). Supplying this file avoids evaluating the stack in the first iteration, and possibly in subsequent iterations depending on the value of *opt_recalc_chance_every*.                                                                                                                                                                              |
+| *opt_chance_share_dv_weight(0.5)* | real | PESTPP-MOU only, with *opt_chance_points(all)*. A number between 0.0 and 1.0 that sets how members that were not in the last stack evaluation pick the stacked members whose stacks they share. Nearness is a blend of nearness in decision variable space (each decision variable scaled by its bound range) and nearness in simulated constraint/objective space (each scaled by its stack standard deviation). This value is the weight on the decision variable part; 1.0 uses decision variables only, 0.0 uses simulated constraints/objectives only. |
 | *opt_include_bnd_pi(true)*      | Boolean  | Augment the prior information constraints with a pair of constraints per decision variable holding it within its bounds. This is what keeps the linear program from being unbounded, so it should only be set to *false* when the bounds are enforced some other way. |
 | *opt_iter_derinc_fac(1.0)*      | real     | Factor by which the DERINC of every decision variable is multiplied after the first SLP iteration, so that response-matrix increments can be tightened as the solution is approached. Must be greater than 0.0 and no greater than 1.0. A value of 1.0 leaves DERINC unchanged. |
 | *random_seed(358183147)*         | unsigned integer  | Seed for the random number generator. Used for drawing the parameter stack when stack-based chance constraints are active. Also accepted as *rand_seed*. |
@@ -4492,9 +4495,9 @@ The set of control variables may change with time. Refer to the PEST++ web site 
 <td>The name of a file containing the observation noise covariance matrix. This can be a parameter uncertainty file (extension <em>.unc</em>), a covariance matrix file (extension <em>.cov</em>) or a binary JCO or JCB file (extension <em>.jco</em> or <em>.jcb</em>). Please see the section on this matrix above to understand the implications of using this matrix</td>
 </tr>
 <tr class="even">
-<td><em>rand_seed(358183147)</em></td>
+<td><em>random_seed(358183147)</em></td>
 <td>unsigned integer</td>
-<td>Seed for the random number generator.</td>
+<td>Seed for the random number generator. Also accepted as <em>rand_seed</em>.</td>
 </tr>
 <tr class="odd">
 <td><em>ies_use_mda(false)</em></td>
@@ -5442,7 +5445,9 @@ Each option trades rigour against computational burden. The cheapest is to evalu
 
 Because chance estimates are coupled to the optimisation problem, PESTPP-MOU re-evaluates all past solutions for dominance, using the current chance estimates, whenever chances are re-evaluated. It also resets the archive of nondominated solutions. This prevents spurious early chance estimates from producing implausible dominance relations or spurious infeasibility in later generations.
 
-When chances are reused, the PDFs/CDFs of the constraints and objectives are translated from the points at which they were evaluated to the new individuals by inverse-distance weighting. This assumes that points near each other in decision-variable space yield similar chance results. The translation differences the simulated constraint or objective values at the two points, treating these values as the means of the PDFs.
+When chances are reused for generations (with *opt_chance_points(all)*), a population individual that was not in the last stack evaluation shares the stacks of the five nearest individuals that were, using inverse-distance weighting. Nearness is a blend of nearness in decision variable space, with each decision variable scaled by its bound range, and nearness in simulated constraint/objective space, with each scaled by its stack standard deviation; *opt_chance_share_dv_weight* sets the weight on the decision variable part. From each sharing stack, the shift from the stack mean to the risk-based value is applied to the individual's own simulated constraint value, so the individual keeps its own simulated value and borrows only the spread. This assumes the individual's simulated value is close to the mean of its own (unevaluated) stack.
+
+Because the shift is taken from the stack mean, a single wild stack run (for example a model run that failed part way through but still wrote outputs) can move the mean a long way and give every individual that shares that stack a large, wrong shift, even though the stacked individual's own chance value, which is read directly from the sorted stack, may look fine. PESTPP-MOU checks every stack it evaluates for runs like this: for each constraint, a stack run is flagged when its distance from the stack median is more than 10 robust standard deviations (1.4826 times the median absolute deviation). It warns on the screen and in the record file when it finds them, lists them in *case.<gen>.stack_outliers.csv*, and, with *opt_chance_points(all)*, warns when those stacks are shared with individuals not in the stack. It does not drop them, so check the flagged runs and fix the model or the stack.
 
 
 Chance constraints are not the only way to carry uncertainty through a PESTPP-MOU analysis. Setting *opt_use_robust* to *true* selects robust optimisation instead. Each population member is paired with its own realisation of the uncertain (adjustable, non-decision-variable) parameters, and the population is optimised as it stands. No risk shifting is done, because the uncertainty is carried by the pairing, so no chance runs are made. The two approaches are mutually exclusive: PESTPP-MOU stops with an error message if *opt_use_robust* is combined with a non-neutral *opt_risk*.
@@ -5469,8 +5474,7 @@ PESTPP-MOU provides several advanced functions to increase its value as a decisi
 
 **Surrogate-assisted multiple-objective optimisation (SAMOO).** See Macasieb et al. (2025) for the theory and the full algorithm. SAMOO performs two optimisations, an inner and an outer one. Each is run with PESTPP-MOU and has its own PEST control file. The inner optimisation runs a surrogate model (preferably a Gaussian process regression (GPR) model) and the outer optimisation runs the deterministic model. The “model command line” section of each control file must reflect the model that it runs.
 
-During dominance sorting in the inner optimisation, the uncertainty of the emulator is accounted for through probabilistic Pareto dominance (PPD). PPD examines the overlap of the confidence ellipsoids of the GPR-predicted objective values to decide which individuals are probabilistically “better”. Activate PPD by setting *mou_env_selector* to *nsga_ppd*, and set the required level of confidence with *mou_ppd_beta* (recommended range 0.5 to 0.7). PPD also needs the standard deviation of each GPR prediction, so each emulated objective observation must have a corresponding standard deviation observation in the observation data section of the control file. Either add an observation named for the objective with the suffix *\_SD*, or give the name of the standard deviation observation (which need not end in *\_SD*) in the *link_to* column of the objective’s row in the observation data external file.
-runs a surrogate model (preferably a Gaussian Process Regression (GPR) model) while the outer iteration executes the deterministic model. These models must be correctly reflected in the "model command line" section of their respective PEST control file. During the dominance sorting process in the inner iteration, the uncertainty of the emulator (i.e., GPR) needs to be considered through Probabilistic Pareto Dominance (PPD) evaluation. PPD looks into the overlap of confidence ellipsoids of GPR prediction of objective function values to decide which are probabilistically "better" individuals. This can be enabled by passing *NSGA_PPD* in the *mou_env_selector* argument. Moreover, the level of confidence for determining which individuals are probabilistically "better" must also be specified through the *mou_ppd_beta* (recommended value: between 0.5-0.7). Lastly, as PPD accounts for uncertainty of GPR prediction of the objective values, the standard deviation of GPR predictions must also be reported by the GPR; hence, each emulated objective observation must have a corresponding standard deviation observation in the "observation data" section of the PEST control file. This can be done either: by adding an observation that is the objective name with suffix “\_SD” for each emulated observation, or by supplying the objective standard deviation observation name (does not necessarily need to end in “\_SD”) under the "link_to" column of their respective objective observation name in the observation data external file.
+During dominance sorting in the inner optimisation, the uncertainty of the emulator is accounted for through probabilistic Pareto dominance (PPD). PPD examines the overlap of the confidence ellipsoids of the GPR-predicted objective values to decide which individuals are probabilistically “better”. Activate PPD by setting *mou_env_selector* to *nsga_ppd*, and set the required level of confidence with *mou_ppd_beta* (recommended range 0.5 to 0.7). PPD also needs the standard deviation of each GPR prediction, so each emulated objective observation must have a corresponding standard deviation observation in the observation data section of the control file. Either add an observation named for the objective with the suffix *\_SD*, or give the name of the standard deviation observation (which need not end in *\_SD*) in the *link_to* column of the objective’s row in the observation data external file. Standard deviation observations must have a weight of zero; a non-zero weight is an error. This works the same whether the objectives are listed in *mou_objectives* or found by PESTPP-MOU from the group names. Prior information objectives (including “\_risk\_” when *mou_risk_objective* is used) have no uncertainty: they need no standard deviation observation, and their standard deviation is taken as zero in the dominance sort (this is noted in the run record file). All objectives, prior information objectives included, are used when PESTPP-MOU marks the ends of each front during crowding.
 
 
 **Dropping violating members.** PESTPP-MOU honours the *drop_violations* column of the observation data section, which is described for PESTPP-IES in section 9.2.7. A population member whose simulated outputs violate an observation nominated in that column is removed from the population when its run is processed, rather than being carried forward and penalised. As in PESTPP-IES, the nomination respects observation weights, so a nominated observation with a weight of zero is not enforced. The same nomination also decides which runs may be abandoned before they finish when partial results are requested; see *request_partial_obs_interval* in section 5.3.5.
@@ -5481,7 +5485,7 @@ PESTPP-MOU is run like all other tools in the PEST++ suite; see chapter 5. Model
 
 If NOPTMAX is zero, PESTPP-MOU runs the model once, using the values in the parameter data section of the control file. If NOPTMAX is -1, PESTPP-MOU evaluates the initial decision-variable population and any requested chance runs, records the outputs and stops.
 
-Constraints and objectives are identified as in PESTPP-OPT, through observation and prior information equation group names. Group names that start with “less_than” identify less-than constraints or minimisation objectives; group names that start with “greater_than” identify greater-than constraints or maximisation objectives. Constraints are distinguished from objectives with *mou_objectives*: any observation or prior information equation name (not group name) listed there is treated as an objective. Although it is tempting to make every constraint an objective, the algorithms perform worse as objectives are added, and two or three objectives is a better choice: five is the maximum accepted by PESTPP-MOU. Note the dual behaviour of one quantity as both constraint and objective (see section 8.2.4). To use a single model output as both, supply it to PEST++ twice, with different names and groups. This focuses solutions around the optimal trade-off portion of the Pareto frontier, rather than wasting time on solutions far from the Pareto-efficient knee solution.
+Constraints and objectives are identified as in PESTPP-OPT, through observation and prior information equation group names. Group names that start with “less_than” identify less-than constraints or minimisation objectives; group names that start with “greater_than” identify greater-than constraints or maximisation objectives. Constraints are distinguished from objectives with *mou_objectives*: any observation or prior information equation name (not group name) listed there is treated as an objective. Objectives must have a non-zero weight: listing a zero-weighted observation or prior information equation in *mou_objectives* is an error. If *mou_objectives* is not supplied, every non-zero-weighted observation and prior information equation in a “less_than” or “greater_than” group is treated as an objective, and zero-weighted ones are ignored. Although it is tempting to make every constraint an objective, the algorithms perform worse as objectives are added, and two or three objectives is a better choice; more than about five is rarely workable, although PESTPP-MOU does not enforce a limit. Note the dual behaviour of one quantity as both constraint and objective (see section 8.2.4). To use a single model output as both, supply it to PEST++ twice, with different names and groups. This focuses solutions around the optimal trade-off portion of the Pareto frontier, rather than wasting time on solutions far from the Pareto-efficient knee solution.
 
 Decision variables are distinguished from other parameters through *opt_dec_var_groups*, which lists the parameter groups whose members are decision variables. If it is not specified, all adjustable parameters are treated as decision variables. Global evolutionary methods do not scale to high dimensions; a realistic maximum is likely hundreds of decision variables.
 
@@ -5587,7 +5591,7 @@ Variables discussed in section 5.3.5 that control parallel run management are no
 | *mou_generator(pso)* | text | Generator(s) used to create offspring. Valid values are “de” (differential evolution), “pso” (particle swarm optimisation), “sbx” (simulated binary crossover), “pm” (polynomial mutation) and “simplex” (gradient simplex with increased parallelism). A comma-separated list divides the offspring of each generation equally among the listed generators. “pso” cannot be combined with other generators. |
 | *mou_dv_population_file* | text | A CSV, JCO or JCB file that contains the initial population. If not supplied, the initial population is drawn from a uniform distribution between the decision-variable bounds. |
 | *mou_obs_population_restart_file* | text | A CSV, JCO or JCB file that contains the simulation results with which to restart PESTPP-MOU. Requires *mou_dv_population_file*. The user must ensure that the two files correspond (for example, that they are from the same generation of a previous PESTPP-MOU analysis). |
-| *mou_objectives* | text | Comma-separated list of observations and/or prior information equations to use as objectives. Their group names must define the extremum sought (minimise or maximise), using the same rules as for naming constraints. |
+| *mou_objectives* | text | Comma-separated list of observations and/or prior information equations to use as objectives. Their group names must define the extremum sought (minimise or maximise), using the same rules as for naming constraints. Each must have a non-zero weight. |
 | *mou_max_archive_size(500)* | integer | Maximum number of solutions held in the archive. |
 | *mou_risk_objective(false)* | Boolean | Treat risk as an objective. Requires an adjustable parameter named *\_risk\_* and active chance processes. |
 | *mou_verbose_level(1)* | integer | Level of verbosity. 1 is minimal and 4 is everything. |
@@ -5616,8 +5620,6 @@ Variables discussed in section 5.3.5 that control parallel run management are no
 | *mou_max_nn_search* | integer | Number of nearest neighbours examined when the crowding distance is calculated for probabilistic Pareto dominance sorting. Defaults to *mou_population_size*. |
 | *mou_fit_gamma(0.25)* | real | Confidence level used in the crowding distance calculation for probabilistic Pareto dominance sorting. If zero, it is derived from *mou_ppd_beta* and *mou_fit_epsilon*. |
 | *mou_fit_epsilon(0.05)* | real | Used with *mou_ppd_beta* to derive the confidence level when *mou_fit_gamma* is zero. |
-| *mou_hypervolume_extreme(1.0e+10)* | real | Value assigned to the hypervolume partition of an extreme (boundary) solution, which has no finite hypervolume of its own. |
-| *mou_outer_repo_obs_file* | text | A CSV file of nondominated solutions from a previous outer iteration, used to seed the hypervolume partitions when probabilistic Pareto dominance is active. If not supplied, the partitions start empty. |
 | *mou_shuffle_fixed_pars(false)* | Boolean | Shuffle the per-member values of fixed parameters across the new population every generation, rather than keeping each member’s fixed values with it. Only has an effect when the population carries per-member fixed parameter values. |
 | *mou_debug_dv_handling(false)* | Boolean | Debugging flag. If true, no redraws are attempted when particle swarm decision-variable values fall outside their bounds. |
 | *random_seed(358183147)* | unsigned integer | Seed for the random number generator. Used for drawing the initial population, for the generators, for any chance-constraint stack, and for the member pairing under *opt_use_robust*. Also accepted as *rand_seed*. |
@@ -5768,7 +5770,15 @@ Table 14.1 summarises the files recorded by PESTPP-SQP. The PEST control file is
 </tr>
 <tr class="even">
 <td><em>case.phi_viol.summary.csv</em></td>
-<td>Best objective function value and total constraint violation at each iteration.</td>
+<td>Objective function value and total constraint violation of the accepted solution at each iteration.</td>
+</tr>
+<tr class="odd">
+<td><em>case.base.par</em></td>
+<td>Decision-variable values of the current accepted solution (the base realisation). Overwritten each iteration (ensemble mode).</td>
+</tr>
+<tr class="even">
+<td><em>case.base.rei</em></td>
+<td>Residuals file of the current accepted solution. Overwritten each iteration (ensemble mode).</td>
 </tr>
 <tr class="odd">
 <td><em>case.<;N>;.base.par</em></td>
@@ -5816,6 +5826,23 @@ Table 14.1 summarises the files recorded by PESTPP-SQP. The PEST control file is
 <td>Parameter stack used to evaluate chances at iteration N. Written only if chance constraints are active. See section 8.3.</td>
 </tr>
 <tr class="odd">
+<td><em>case.<;N>;.obs_stack.csv</em><br>
+<em>case.<;N>;.obs_stack.jcb</em></td>
+<td>Observation stack (the model outputs of the parameter stack) at iteration N. Written only if stack-based chance constraints are active.</td>
+</tr>
+<tr class="even">
+<td><em>case.<;N>;.stack_outliers.csv</em></td>
+<td>Stack runs flagged as outliers at iteration N (more than 10 robust standard deviations from the stack median for a constraint). Written only if any are flagged.</td>
+</tr>
+<tr class="odd">
+<td><em>case.<;N>;.jcb</em></td>
+<td>Jacobian matrix at iteration N; N is zero for the initial Jacobian (finite difference mode only).</td>
+</tr>
+<tr class="even">
+<td><em>feas_ies_<;N>;_case.*</em></td>
+<td>Files recorded by the PESTPP-IES-based feasibility search started at iteration N. Only written if <em>sqp_use_ies_infeas</em> is true, or the solution has been infeasible for more than <em>sqp_max_consec_infeas_ies</em> consecutive iterations.</td>
+</tr>
+<tr class="odd">
 <td><em>case.rnf</em></td>
 <td>Binary file containing parameter values of permanently failed model runs. See section 5.4.1.</td>
 </tr>
@@ -5840,7 +5867,7 @@ As is the usual protocol for members of the PEST++ suite, values of control vari
 | *sqp_num_refined_search_pts(1)* | integer | Number of intermediate (adaptively refined) candidate points added around the best line-search scale factor. |
 | *sqp_filter_tol(0.001)* | real | Tolerance for objective function and violation dominance in the filter acceptance criterion. |
 | *sqp_working_set_tol(0.10)* | real | Relative tolerance used to classify an inequality constraint as active (in the working set). |
-| *sqp_viol_pad(1e-4)* | real | Small padding added to constraint violations when evaluating working set membership. |
+| *sqp_viol_pad(1e-4)* | real | Feasibility tolerance used by the filter. Individual constraint violations smaller than this value are ignored, and a solution whose total constraint violation is smaller than this value is treated as feasible. |
 | *sqp_update_hessian(true)* | Boolean | Update the Hessian every iteration. If false, the identity matrix is used throughout. |
 | *sqp_hessian_update_method(bfgs)* | text | Hessian update formula: “bfgs” (with Powell damping), “sr1” or “stosag” (ensemble-approximated curvature). |
 | *sqp_powell_damping_factor(0.2)* | real | Damping factor used in Powell’s modification of the BFGS update to maintain positive definiteness. |
