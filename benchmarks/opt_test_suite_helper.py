@@ -133,20 +133,28 @@ def hosaki(x):
     return (sim,np.array([-999])),[]
 
 def helper(func):
-    pdf = pd.read_csv("dv.dat",sep='\s+',index_col=0, header=None, names=["parnme","parval1"])
-    #obj1,obj2 = func(pdf.values)
-    x_vals = pdf.values
-    if x_vals.ndim == 2 and x_vals.shape[0] == 1:
-        x_vals = x_vals[0]
-    objs,constrs = func(pdf.values)
-    
+    # this function is copied into each problem's forward_run.py and runs once per model run,
+    # so no pandas - importing it cost more than the whole model. dv.dat and additive_par.dat
+    # are just "name value" lines; the values go in as an (n,1) column like the old
+    # read_csv(...).values did, so the problem functions see the same thing
+    def read_vals(fname):
+        vals = []
+        with open(fname,'r') as f:
+            for line in f:
+                raw = line.split()
+                if len(raw) >= 2:
+                    vals.append(float(raw[1]))
+        return np.array(vals,dtype=float).reshape(-1,1)
+
+    objs,constrs = func(read_vals("dv.dat"))
+
     if os.path.exists("additive_par.dat"):
         obj1,obj2 = objs[0],objs[1]
-        cdf = pd.read_csv("additive_par.dat", sep='\s+', index_col=0,header=None, names=["parnme","parval1"])
-        obj1[0] += cdf.parval1.values[0]
-        obj2[0] += cdf.parval1.values[1]
+        add_vals = read_vals("additive_par.dat")[:,0]
+        obj1[0] += add_vals[0]
+        obj2[0] += add_vals[1]
         for i in range(len(constrs)):
-            constrs[i] += cdf.parval1.values[i+2]
+            constrs[i] += add_vals[i+2]
 
     with open("obj.dat",'w') as f:
         for i,obj in enumerate(objs):
@@ -294,7 +302,7 @@ def setup_problem(name,additive_chance=False, risk_obj=False, self_adaptive=Fals
 
     # write these functions to the forward run script
     with open(os.path.join(test_d,"forward_run.py"),'w') as f:
-        f.write("import os\nimport numpy as np\nimport pandas as pd\n")
+        f.write("import os\nimport numpy as np\n")
         for func_line in func_lines:
             f.write(func_line)
         for helper_line in helper_lines:

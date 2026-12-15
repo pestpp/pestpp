@@ -206,6 +206,7 @@ protected:
 		const Eigen::VectorXd &residuals_vec, const vector<string> &obs_names_vec,
 		const Parameters &base_run_active_ctl_par, const Parameters &freeze_active_ctl_pars,
 		DynamicRegularization &tmp_regul_scheme, bool scale_upgrade = false);
+	int clamp_model_pars_to_bounds(Parameters &model_pars);
 	int check_bnd_par(Parameters &new_freeze_active_ctl_pars, const Parameters &current_active_ctl_pars, 
 		const Parameters &new_upgrade_active_ctl_pars, 
 		const Parameters &new_grad_active_ctl_pars = Parameters(),

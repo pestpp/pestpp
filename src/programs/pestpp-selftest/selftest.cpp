@@ -43,6 +43,7 @@
 #include "network_package.h"
 #include "utilities.h"
 #include "RunStorage.h"
+#include "Serialization.h"
 #include "SVDSolver.h"
 #include "SVDPackage.h"
 #include "Regularization.h"
@@ -2797,6 +2798,546 @@ static void test_partial_capability_handshake()
     // has something else to say
     CHK(NetPackage::advertises_partial(string("host=abc ") + NetPackage::PARTIAL_CAPABILITY_TAG + " dir=/tmp"),
         "the tag must be found among other free-form text");
+}
+
+static string hmac_hex(const uint8_t* p, size_t n)
+{
+    static const char* digits = "0123456789abcdef";
+    string s;
+    for (size_t i = 0; i < n; ++i) { s += digits[p[i] >> 4]; s += digits[p[i] & 15]; }
+    return s;
+}
+
+// a connected pair of tcp sockets on 127.0.0.1, so the handshake and signed messages are
+// tested over a real socket the same way on every os. returns false if the os refused
+static bool hmac_loopback_pair(int& a, int& b)
+{
+    w_init();
+    int lst = (int)::socket(AF_INET, SOCK_STREAM, 0);
+    if (lst < 0) return false;
+    sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    if (::bind(lst, (sockaddr*)&addr, sizeof(addr)) != 0) { w_close(lst); return false; }
+    socklen_t len = sizeof(addr);
+    if (::getsockname(lst, (sockaddr*)&addr, &len) != 0) { w_close(lst); return false; }
+    if (::listen(lst, 1) != 0) { w_close(lst); return false; }
+    a = (int)::socket(AF_INET, SOCK_STREAM, 0);
+    if (a < 0 || ::connect(a, (sockaddr*)&addr, sizeof(addr)) != 0) { w_close(lst); return false; }
+    b = (int)::accept(lst, nullptr, nullptr);
+    w_close(lst);
+    return b >= 0;
+}
+
+static void test_panther_hmac()
+{
+    using namespace panther_auth;
+    cout << "[panther hmac: hashes match published vectors, handshake and signed messages over a real socket]" << endl;
+
+    // --- sha-256, FIPS 180-4 examples (the million 'a' one runs the block-by-block path)
+    auto sha_hex = [](const string& s) {
+        array<uint8_t, 32> d = sha256((const uint8_t*)s.data(), s.size());
+        return hmac_hex(d.data(), d.size());
+    };
+    CHK(sha_hex("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", "sha256('abc')");
+    CHK(sha_hex("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "sha256('')");
+    CHK(sha_hex("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq") ==
+        "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1", "sha256 two-block message");
+    {
+        Sha256 s;
+        string chunk(1000, 'a');
+        for (int i = 0; i < 1000; ++i) s.update((const uint8_t*)chunk.data(), chunk.size());
+        array<uint8_t, 32> d = s.finish();
+        CHK(hmac_hex(d.data(), d.size()) == "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0",
+            "sha256 of one million 'a', fed in pieces");
+    }
+
+    // --- hmac-sha256, RFC 4231 cases 1, 2 and 6 (6 has a key longer than a block)
+    auto hm_hex = [](const string& k, const string& m) {
+        array<uint8_t, 32> d = hmac_sha256((const uint8_t*)k.data(), k.size(), (const uint8_t*)m.data(), m.size());
+        return hmac_hex(d.data(), d.size());
+    };
+    CHK(hm_hex(string(20, '\x0b'), "Hi There") == "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7", "hmac rfc4231 case 1");
+    CHK(hm_hex("Jefe", "what do ya want for nothing?") == "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843", "hmac rfc4231 case 2");
+    CHK(hm_hex(string(131, '\xaa'), "Test Using Larger Than Block-Size Key - Hash Key First") ==
+        "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54", "hmac rfc4231 case 6");
+
+    // --- pbkdf2-hmac-sha256, RFC 7914 section 11
+    {
+        vector<uint8_t> k = pbkdf2_hmac_sha256("passwd", "salt", 1, 64);
+        CHK(hmac_hex(k.data(), k.size()) == "55ac046e56e3089fec1691c22544b605f94185216dde0465e68b9d57c20dacbc49ca9cccf179b645991664b39d77ef317c71b845b1e30bd509112041d3a19783",
+            "pbkdf2 rfc7914 c=1");
+        k = pbkdf2_hmac_sha256("Password", "NaCl", 80000, 64);
+        CHK(hmac_hex(k.data(), k.size()) == "4ddcd8f60b98be21830cee5ef22701f9641a4418d04c0414aeff08876b34ab56a1d425a1225833549adb841b51c9b3176a272bdebba1d078478f62b397f33c8d",
+            "pbkdf2 rfc7914 c=80000");
+    }
+
+    // --- the secret -> key recipe master and agents both use (value from python's hashlib)
+    string secret = "a long enough test secret 123";
+    Key base = derive_base_key(secret);
+    CHK(hmac_hex(base.data(), base.size()) == "771e45fda79528af57acb7d0aa901da81293ee0d696527914b3acbd4d385e472",
+        "derive_base_key matches pbkdf2(secret, 'pestpp-panther-v1', 200000)");
+    bool threw = false;
+    try { derive_base_key("short secret"); } catch (const exception&) { threw = true; }
+    CHK(threw, "a secret shorter than 20 characters is refused");
+
+    uint8_t x[4] = { 1, 2, 3, 4 }, y[4] = { 1, 2, 3, 4 }, z[4] = { 1, 2, 3, 5 };
+    CHK(equal_ct(x, y, 4) && !equal_ct(x, z, 4), "equal_ct");
+    uint8_t r1[32], r2[32];
+    random_bytes(r1, 32); random_bytes(r2, 32);
+    CHK(!equal_ct(r1, r2, 32), "two draws of os random bytes differ");
+
+    // --- the option: case kept, never echoed back
+    {
+        PO o; o.set_defaults();
+        CHK(o.get_panther_secret().empty() && o.get_option("PANTHER_SECRET").empty(), "panther_secret is off by default");
+        CHK(o.set_option("PANTHER_SECRET", "MixedCase Secret xyz 123") == PO::ARG_STATUS::ARG_ACCEPTED, "panther_secret accepted");
+        CHK(o.get_panther_secret() == "MixedCase Secret xyz 123", "panther_secret keeps its case");
+        CHK(o.get_option("PANTHER_SECRET") == "<set>", "get_option never returns the secret itself");
+        stringstream ss; o.summary(ss);
+        CHK(ss.str().find("MixedCase") == string::npos && ss.str().find("MIXEDCASE") == string::npos,
+            "the option report never prints the secret");
+    }
+
+    // --- handshake + signed messages over a real socket
+    Key other = derive_base_key("a different secret that is long", 20, 1000);
+    auto handshake = [](const Key& mkey, const Key& akey, Session& ms, Session& as, bool& mok, bool& aok,
+                        string& mwhy, string& awhy) {
+        int m = -1, a = -1;
+        if (!hmac_loopback_pair(m, a)) { mok = aok = false; mwhy = awhy = "no loopback socket"; return; }
+        thread t([&]() { aok = agent_handshake(a, akey, as, 5000, 5000, awhy); });
+        mok = master_handshake(m, mkey, ms, 5000, mwhy);
+        t.join();
+        w_close(m); w_close(a);
+    };
+    {
+        Session ms, as; bool mok, aok; string mwhy, awhy;
+        handshake(base, base, ms, as, mok, aok, mwhy, awhy);
+        CHK(mok && aok, "same secret: handshake succeeds on both sides (" + mwhy + awhy + ")");
+        CHK(ms.active && as.active, "same secret: both sessions are active");
+        CHK(ms.k_send == as.k_recv && ms.k_recv == as.k_send, "same secret: each direction's key matches the other side");
+        CHK(!(ms.k_send == ms.k_recv), "the two directions use different keys");
+        Session ms2, as2;
+        handshake(base, base, ms2, as2, mok, aok, mwhy, awhy);
+        CHK(!(ms2.k_send == ms.k_send), "a second connection gets new keys, so nothing recorded on the first is any good");
+    }
+    {
+        Session ms, as; bool mok, aok; string mwhy, awhy;
+        handshake(base, other, ms, as, mok, aok, mwhy, awhy);
+        CHK(!mok && mwhy.find("does not match") != string::npos, "wrong secret: master rejects the agent (" + mwhy + ")");
+        CHK(!aok && awhy.find("rejected") != string::npos, "wrong secret: agent is told why (" + awhy + ")");
+        CHK(!ms.active && !as.active, "wrong secret: no session on either side");
+    }
+    {
+        // an agent with no secret (or an older build) answers with an unsigned message
+        int m = -1, a = -1;
+        CHK(hmac_loopback_pair(m, a), "loopback socket pair");
+        Session ms; string why;
+        thread t([&]() {
+            uint8_t first[39];
+            string w;
+            int64_t n = sizeof(first);
+            w_recvall(a, (int8_t*)first, &n);
+            NetPackage np(NetPackage::PackType::CORRUPT_MESG, 0, 0, "");
+            char d = '\0';
+            np.send(a, &d, 0);
+        });
+        bool ok = master_handshake(m, base, ms, 5000, why);
+        t.join();
+        CHK(!ok && why.find("old, unsigned protocol") != string::npos, "unsigned agent: master rejects it plainly (" + why + ")");
+        w_close(m); w_close(a);
+    }
+    {
+        // a master with no secret (or an older build) opens with an unsigned message
+        int m = -1, a = -1;
+        CHK(hmac_loopback_pair(m, a), "loopback socket pair");
+        NetPackage np(NetPackage::PackType::REQ_RUNDIR, 0, 0, "");
+        char d = '\0';
+        np.send(m, &d, sizeof(d));
+        Session as; string why;
+        bool ok = agent_handshake(a, base, as, 5000, 5000, why);
+        CHK(!ok && why.find("old, unsigned protocol") != string::npos, "unsigned master: agent says so plainly (" + why + ")");
+        w_close(m); w_close(a);
+    }
+
+    // the master's handshake in two steps, as the master's message loop runs it: the reply is
+    // fed in as it arrives, here one byte at a time, so a slow or silent connection never
+    // makes the master wait
+    {
+        int m = -1, a = -1;
+        CHK(hmac_loopback_pair(m, a), "loopback socket pair");
+        Session as; bool aok = false; string awhy;
+        thread t([&]() { aok = agent_handshake(a, base, as, 5000, 5000, awhy); });
+        MasterHandshake hs;
+        vector<uint8_t> hello = master_hello(hs);
+        int64_t len = hello.size();
+        w_sendall(m, (int8_t*)hello.data(), &len);
+        Session ms; vector<uint8_t> out; string why;
+        int res = 0, n_fed = 0;
+        while (res == 0)
+        {
+            uint8_t b;
+            if (w_recv(m, (int8_t*)&b, 1, 0) != 1) break;
+            res = master_take_reply(hs, &b, 1, base, ms, out, why);
+            n_fed++;
+        }
+        CHK(res == 1 && n_fed == 70, "two-step handshake: a reply fed one byte at a time is taken after all 70 (" + why + ")");
+        CHK(master_reply_needed(hs) == 0, "nothing more is asked for once the reply is in");
+        len = out.size();
+        w_sendall(m, (int8_t*)out.data(), &len);
+        t.join();
+        CHK(aok && ms.active && ms.k_send == as.k_recv && ms.k_recv == as.k_send,
+            "two-step handshake: the agent accepts it and the keys match (" + awhy + ")");
+        w_close(m); w_close(a);
+    }
+    {
+        // a wrong code is turned away as soon as the 5 bytes are in, not after 70
+        auto feed = [&](const vector<uint8_t>& bytes, int& n_used, string& why, vector<uint8_t>& out) {
+            MasterHandshake hs; master_hello(hs);
+            Session ms; int res = 0; n_used = 0;
+            for (uint8_t b : bytes) { res = master_take_reply(hs, &b, 1, base, ms, out, why); n_used++; if (res != 0) break; }
+            return res;
+        };
+        int n_used = 0; string why; vector<uint8_t> out;
+        vector<uint8_t> legacy(legacy_code(), legacy_code() + code_len());
+        legacy.resize(70, 0);
+        CHK(feed(legacy, n_used, why, out) == -1 && n_used == 5 && why.find("old, unsigned protocol") != string::npos,
+            "two-step handshake: an unsigned agent is refused after 5 bytes (" + why + ")");
+        string http = "GET / HTTP/1.1\r\nHost: x\r\n\r\n";
+        CHK(feed(vector<uint8_t>(http.begin(), http.end()), n_used, why, out) == -1 && n_used == 5 &&
+            why.find("not a pest++ panther message") != string::npos,
+            "two-step handshake: a web request is refused after 5 bytes (" + why + ")");
+        vector<uint8_t> wrong_type(signed_code(), signed_code() + code_len());
+        wrong_type.push_back('Q');
+        wrong_type.resize(70, 0);
+        CHK(feed(wrong_type, n_used, why, out) == -1 && why.find("wrong message type") != string::npos,
+            "two-step handshake: the wrong message type is refused (" + why + ")");
+        vector<uint8_t> bad_proof(signed_code(), signed_code() + code_len());
+        bad_proof.push_back('R');
+        bad_proof.resize(70, 7);
+        CHK(feed(bad_proof, n_used, why, out) == -1 && why.find("does not match") != string::npos &&
+            out.size() == code_len() + 1 && out.back() == 'X',
+            "two-step handshake: a bad proof is refused and the agent is told (" + why + ")");
+        MasterHandshake hs; master_hello(hs);
+        CHK(master_incomplete_reply_msg(hs, "timeout").find("said nothing") != string::npos,
+            "a connection that sends nothing is reported as saying nothing");
+        Session ms;
+        master_take_reply(hs, bad_proof.data(), 10, base, ms, out, why);
+        CHK(master_incomplete_reply_msg(hs, "timeout").find("cut short") != string::npos,
+            "a connection that stops part way is reported as cut short");
+    }
+
+    // signed messages: a matched pair of sessions, as the handshake leaves them
+    Session snd, rcv;
+    snd.active = rcv.active = true;
+    random_bytes(snd.k_send.data(), 32);
+    rcv.k_recv = snd.k_send;
+    string payload = "par1 1.5 par2 2.5";
+    {
+        int s = -1, r = -1;
+        CHK(hmac_loopback_pair(s, r), "loopback socket pair");
+        NetPackage out(NetPackage::PackType::START_RUN, 7, 42, "run info");
+        CHK(out.send(s, payload.data(), payload.size(), &snd).first == 1, "signed send");
+        CHK(snd.send_ctr == 1, "send counter moves on after a whole message is sent");
+        NetPackage in;
+        pair<int, string> res = in.recv(r, &rcv);
+        CHK(res.first == 1, "signed recv passes its checks (" + res.second + ")");
+        string got(in.get_data().begin(), in.get_data().end());
+        CHK(got == payload && in.get_run_id() == 42 && in.get_group_id() == 7 &&
+            in.get_type() == NetPackage::PackType::START_RUN && in.get_info_txt() == "run info",
+            "signed recv returns the same header and data");
+        CHK(rcv.recv_ctr == 1, "recv counter moves on after a message passes");
+
+        // a replay: the same message again, same counter - the receiver has moved on
+        snd.send_ctr = 0;
+        out.send(s, payload.data(), payload.size(), &snd);
+        res = in.recv(r, &rcv);
+        CHK(res.first == -2 && res.second.find("hmac check failed") != string::npos, "a replayed message is refused (" + res.second + ")");
+        w_close(s); w_close(r);
+    }
+    {
+        // a changed byte: capture a signed message raw, flip one data byte, pass it on
+        int s1 = -1, r1s = -1, s2 = -1, r2 = -1;
+        CHK(hmac_loopback_pair(s1, r1s) && hmac_loopback_pair(s2, r2), "loopback socket pairs");
+        Session a = snd, b = snd;
+        a.send_ctr = b.send_ctr = 5;
+        Session rr; rr.active = true; rr.k_recv = snd.k_send; rr.recv_ctr = 5;
+        NetPackage out(NetPackage::PackType::RUN_FINISHED, 1, 2, "");
+        out.send(s1, payload.data(), payload.size(), &a);
+        vector<int8_t> raw(4096);
+        int n = w_recv(r1s, raw.data(), raw.size(), 0);
+        raw.resize(max(n, 0));
+        CHK(raw.size() > 40, "captured the raw signed message");
+        if (raw.size() > 40)
+        {
+            raw[raw.size() - 16 - 3] ^= 1;  // inside the data, just before the data tag
+            int64_t len = raw.size();
+            w_sendall(s2, raw.data(), &len);
+            NetPackage in;
+            pair<int, string> res = in.recv(r2, &rr);
+            CHK(res.first == -2 && res.second.find("hmac check failed on the message data") != string::npos,
+                "a message with one changed byte is refused (" + res.second + ")");
+        }
+        w_close(s1); w_close(r1s); w_close(s2); w_close(r2);
+    }
+    {
+        // mismatched settings on a live connection are named, not reported as garbage
+        int s = -1, r = -1;
+        CHK(hmac_loopback_pair(s, r), "loopback socket pair");
+        Session a = snd; a.send_ctr = 0;
+        NetPackage out(NetPackage::PackType::PING, 0, 0, "");
+        char d = '\0';
+        out.send(s, &d, 0, &a);
+        NetPackage in;
+        pair<int, string> res = in.recv(r);
+        CHK(res.first == -2 && res.second.find("no panther_secret set") != string::npos,
+            "an unsigned receiver says plainly that the sender is signing (" + res.second + ")");
+        w_close(s); w_close(r);
+    }
+    {
+        int s = -1, r = -1;
+        CHK(hmac_loopback_pair(s, r), "loopback socket pair");
+        NetPackage out(NetPackage::PackType::PING, 0, 0, "");
+        char d = '\0';
+        out.send(s, &d, 0);
+        Session rr = rcv; rr.recv_ctr = 0;
+        NetPackage in;
+        pair<int, string> res = in.recv(r, &rr);
+        CHK(res.first == -2 && res.second.find("unsigned message") != string::npos,
+            "a signed receiver says plainly that the sender is not signing (" + res.second + ")");
+        Session idle;
+        CHK(out.send(s, &d, 0, &idle).first == -2, "a session that has not done the handshake refuses to send");
+        w_close(s); w_close(r);
+    }
+    {
+        // and with signing off nothing changed: the old protocol still round trips
+        int s = -1, r = -1;
+        CHK(hmac_loopback_pair(s, r), "loopback socket pair");
+        NetPackage out(NetPackage::PackType::RUN_FINISHED, 3, 4, "old style");
+        CHK(out.send(s, payload.data(), payload.size()).first == 1, "unsigned send");
+        NetPackage in;
+        pair<int, string> res = in.recv(r);
+        string got(in.get_data().begin(), in.get_data().end());
+        CHK(res.first == 1 && got == payload && in.get_run_id() == 4, "unsigned recv unchanged");
+        w_close(s); w_close(r);
+    }
+}
+
+// security review finding 3: fields read off the network are checked before they are used.
+// each case sends a made-up bad message over a real socket and checks it is refused with a
+// plain message, without reading past the end of anything or allocating what it asks for
+static void test_panther_input_checks()
+{
+    cout << "[panther input checks: bad type, size, payload and run id are refused cleanly]" << endl;
+
+    // a raw unsigned message, built byte by byte so the size and type can be anything
+    auto raw_msg = [](int64_t buf_sz, uint32_t type, int64_t group, int64_t run_id, const vector<int8_t>& data) {
+        vector<int8_t> m;
+        const int8_t code[5] = { 1, 3, 5, 7, 9 };
+        m.insert(m.end(), code, code + 5);
+        auto put = [&m](const void* p, size_t n) { const int8_t* b = (const int8_t*)p; m.insert(m.end(), b, b + n); };
+        put(&buf_sz, sizeof(buf_sz));
+        put(&type, sizeof(type));
+        put(&group, sizeof(group));
+        put(&run_id, sizeof(run_id));
+        vector<int8_t> desc(NetPackage::DESC_LEN, ' ');
+        desc.back() = '\0';
+        put(desc.data(), desc.size());
+        m.insert(m.end(), data.begin(), data.end());
+        return m;
+    };
+    int64_t header_sz = sizeof(int64_t) + sizeof(uint32_t) + sizeof(int64_t) + sizeof(int64_t) + NetPackage::DESC_LEN;
+
+    // (a) a type number past the end of the names table
+    {
+        int s = -1, r = -1;
+        CHK(hmac_loopback_pair(s, r), "loopback socket pair");
+        NetPackage out(static_cast<NetPackage::PackType>(999), 1, 2, "");
+        char d = '\0';
+        out.send(s, &d, 0);
+        NetPackage in;
+        pair<int, string> res = in.recv(r);
+        CHK(res.first == 1, "a message with an unknown type still arrives (" + res.second + ")");
+        CHK(in.type_name() == "unknown type 999", "an unknown type is named, not looked up past the end (" + in.type_name() + ")");
+        ostringstream hdr;
+        in.print_header(hdr);
+        CHK(hdr.str().find("unknown type 999") != string::npos, "print_header copes with an unknown type");
+        NetPackage known(NetPackage::PackType::PARTIAL_OBS, 0, 0, "");
+        CHK(known.type_name() == "partial_obs", "the last real type still has its name (" + known.type_name() + ")");
+        w_close(s); w_close(r);
+    }
+
+    // (b) sizes: smaller than the header, a terabyte, and just over this side's cap
+    {
+        int s = -1, r = -1;
+        CHK(hmac_loopback_pair(s, r), "loopback socket pair");
+        vector<int8_t> m = raw_msg(10, 1, 0, 0, {});
+        int64_t len = m.size();
+        w_sendall(s, m.data(), &len);
+        NetPackage in;
+        pair<int, string> res = in.recv(r);
+        CHK(res.first == -2 && res.second.find("smaller than the header") != string::npos,
+            "a size smaller than the header is refused (" + res.second + ")");
+        w_close(s); w_close(r);
+    }
+    {
+        int s = -1, r = -1;
+        CHK(hmac_loopback_pair(s, r), "loopback socket pair");
+        vector<int8_t> m = raw_msg(int64_t(1) << 40, 1, 0, 0, {});
+        int64_t len = m.size();
+        w_sendall(s, m.data(), &len);
+        NetPackage in;
+        pair<int, string> res = in.recv(r);
+        CHK(res.first == -2 && res.second.find("over the limit") != string::npos,
+            "a terabyte size is refused before anything is allocated (" + res.second + ")");
+        w_close(s); w_close(r);
+    }
+    {
+        int s = -1, r = -1;
+        CHK(hmac_loopback_pair(s, r), "loopback socket pair");
+        vector<int8_t> data(1000, 'x');
+        NetPackage out(NetPackage::PackType::RUN_FINISHED, 1, 2, "");
+        out.send(s, data.data(), data.size());
+        out.send(s, data.data(), data.size());
+        NetPackage in;
+        pair<int, string> res = in.recv(r, nullptr, header_sz + 1000);
+        CHK(res.first == 1 && in.get_data().size() == 1000, "a message exactly at the cap is taken (" + res.second + ")");
+        res = in.recv(r, nullptr, header_sz + 999);
+        CHK(res.first == -2 && res.second.find("over the limit") != string::npos,
+            "a message one byte over the cap is refused (" + res.second + ")");
+        w_close(s); w_close(r);
+    }
+    {
+        // the signed path has the same cap: the header is genuine but the agent might not be
+        using namespace panther_auth;
+        Session snd, rcv;
+        snd.active = rcv.active = true;
+        random_bytes(snd.k_send.data(), 32);
+        rcv.k_recv = snd.k_send;
+        int s = -1, r = -1;
+        CHK(hmac_loopback_pair(s, r), "loopback socket pair");
+        vector<int8_t> data(1000, 'x');
+        NetPackage out(NetPackage::PackType::RUN_FINISHED, 1, 2, "");
+        out.send(s, data.data(), data.size(), &snd);
+        NetPackage in;
+        pair<int, string> res = in.recv(r, &rcv, header_sz + 999);
+        CHK(res.first == -2 && res.second.find("over the limit") != string::npos,
+            "a signed message over the cap is refused (" + res.second + ")");
+        w_close(s); w_close(r);
+    }
+
+    // (c) payloads too short for the names they are read against
+    {
+        auto doubles = [](const vector<double>& v) {
+            vector<int8_t> b(v.size() * sizeof(double));
+            memcpy(b.data(), v.data(), b.size());
+            return b;
+        };
+        vector<string> names3{ "A", "B", "C" };
+        Parameters pars;
+        string msg;
+        try { Serialization::unserialize(doubles({ 1.0, 2.0 }), pars, names3, 0); }
+        catch (const exception& e) { msg = e.what(); }
+        CHK(msg.find("too short") != string::npos, "two values for three names is refused (" + msg + ")");
+        msg.clear();
+        try { Serialization::unserialize(doubles({ 1.0, 2.0, 3.0 }), pars, names3, 8); }
+        catch (const exception& e) { msg = e.what(); }
+        CHK(msg.find("too short") != string::npos, "three values starting one value in is refused (" + msg + ")");
+        msg.clear();
+        try { Serialization::unserialize(doubles({ 1.0, 2.0, 3.0 }), pars, names3, 100); }
+        catch (const exception& e) { msg = e.what(); }
+        CHK(msg.find("too short") != string::npos, "a start past the end is refused (" + msg + ")");
+        Serialization::unserialize(doubles({ 1.0, 2.0, 3.0 }), pars, names3, 0);
+        CHK(pars.get_rec("C") == 3.0, "exactly enough values still reads");
+
+        vector<string> pn{ "P" }, on{ "O" };
+        Observations obs;
+        double rt = -1;
+        msg.clear();
+        try { Serialization::unserialize(doubles({ 1.0, 2.0 }), pars, pn, obs, on, rt); }
+        catch (const exception& e) { msg = e.what(); }
+        CHK(msg.empty() && rt == 0.0 && obs.get_rec("O") == 2.0,
+            "a result with no run time reads with run time 0 (" + msg + ")");
+        // exactly what pyemu's PyPestWorker sent before its fix: par and obs values then one zero byte
+        vector<int8_t> ppw = doubles({ 1.0, 2.0 });
+        ppw.push_back(0);
+        rt = -1;
+        msg.clear();
+        try { Serialization::unserialize(ppw, pars, pn, obs, on, rt); }
+        catch (const exception& e) { msg = e.what(); }
+        CHK(msg.empty() && rt == 0.0 && pars.get_rec("P") == 1.0 && obs.get_rec("O") == 2.0,
+            "a PyPestWorker result (values plus one zero byte) reads with run time 0 (" + msg + ")");
+        msg.clear();
+        try { Serialization::unserialize(doubles({ 1.0 }), pars, pn, obs, on, rt); }
+        catch (const exception& e) { msg = e.what(); }
+        CHK(msg.find("too short") != string::npos, "a result missing its obs values is still refused (" + msg + ")");
+        Serialization::unserialize(doubles({ 1.0, 2.0, 4.5 }), pars, pn, obs, on, rt);
+        CHK(rt == 4.5 && obs.get_rec("O") == 2.0, "a whole result still reads");
+
+        vector<string> sv;
+        CHK(Serialization::unserialize(vector<int8_t>(), sv) == 0 && sv.empty(), "an empty name list reads as no names");
+    }
+
+    // (d) run ids off the end of run storage, either end
+    {
+        const string stor = "selftest_runid.rns";
+        remove(stor.c_str());
+        RunStorage rs(stor);
+        rs.reset(vector<string>{ "P1" }, vector<string>{ "O1" }, stor);
+        Parameters pars;
+        pars.insert("P1", 1.0);
+        rs.add_run(pars, "run", 0.0);
+        rs.add_run(pars, "run", 0.0);
+        int status = 0;
+        string txt;
+        double val = 0;
+        auto refused = [&](int id) {
+            try { rs.get_info(id, status, txt, val); }
+            catch (const exception&) { return true; }
+            return false;
+        };
+        CHK(refused(-1), "run id -1 is refused");
+        CHK(refused(-1000000000), "a big negative run id is refused");
+        CHK(refused(2), "run id one past the end is refused");
+        CHK(refused(1000000000), "a huge run id is refused");
+        CHK(!refused(1), "the last real run id still reads");
+        rs.free_memory();
+        remove(stor.c_str());
+    }
+
+    // a result is only taken from the agent the run was sent to
+    {
+        using A = RunManagerPanther::RunReportAction;
+        int none = AgentInfoRec::UNKNOWN_ID;
+        CHK(RunManagerPanther::decide_run_report(5, 5, true) == A::USE, "its own run, secret set: used");
+        CHK(RunManagerPanther::decide_run_report(5, 5, false) == A::USE, "its own run, no secret: used");
+        CHK(RunManagerPanther::decide_run_report(6, 5, true) == A::REPORT_AND_IGNORE, "someone else's run, secret set: ignored");
+        CHK(RunManagerPanther::decide_run_report(6, 5, false) == A::REPORT_AND_USE, "someone else's run, no secret: reported, used as before");
+        CHK(RunManagerPanther::decide_run_report(5, none, true) == A::REPORT_AND_IGNORE, "an agent that was sent nothing, secret set: ignored");
+        CHK(RunManagerPanther::decide_run_report(none, none, true) == A::REPORT_AND_IGNORE,
+            "the 'no run' marker itself is never taken as a match");
+        CHK(RunManagerPanther::decide_run_report(int64_t(5) + (int64_t(1) << 32), 5, true) == A::REPORT_AND_IGNORE,
+            "a 64 bit run id that wraps to the sent one is not a match");
+    }
+
+    // between batches the idle thread doesn't act on finished/failed reports. acting on one reads
+    // and writes run storage, and the caller is reading results back from the same file stream
+    // on the main thread - a mou sweep threw "get_run_status_native() stream not good" when a
+    // run killed as overdue finished anyway and its report landed on the idle thread
+    {
+        using P = NetPackage::PackType;
+        CHK(RunManagerPanther::ignore_run_report_on_idle_thread(P::RUN_FINISHED, true), "idle thread: a finished report is ignored");
+        CHK(RunManagerPanther::ignore_run_report_on_idle_thread(P::RUN_FAILED, true), "idle thread: a failed report is ignored");
+        CHK(!RunManagerPanther::ignore_run_report_on_idle_thread(P::RUN_FINISHED, false),
+            "main thread (in a batch or draining at its end): a finished report is used");
+        CHK(!RunManagerPanther::ignore_run_report_on_idle_thread(P::RUN_FAILED, false), "main thread: a failed report is used");
+        CHK(!RunManagerPanther::ignore_run_report_on_idle_thread(P::RUN_KILLED, true),
+            "idle thread: a kill report is still handled (it only touches the in-memory schedule)");
+        CHK(!RunManagerPanther::ignore_run_report_on_idle_thread(P::PING, true), "idle thread: a ping is still handled");
+        CHK(!RunManagerPanther::ignore_run_report_on_idle_thread(P::READY, true), "idle thread: a ready message is still handled");
+    }
 }
 
 static void test_fixed_instruction_misreads()
@@ -5899,6 +6440,8 @@ int main()
     run_test(test_fixed_instruction_misreads, "test_fixed_instruction_misreads");
     run_test(test_file_availability_checks, "test_file_availability_checks");
     run_test(test_partial_capability_handshake, "test_partial_capability_handshake");
+    run_test(test_panther_hmac, "test_panther_hmac");
+    run_test(test_panther_input_checks, "test_panther_input_checks");
     run_test(test_instruction_file_partial_reads_are_never_wrong, "test_instruction_file_partial_reads_are_never_wrong");
     run_test(test_model_interface_partial_across_files, "test_model_interface_partial_across_files");
 #ifndef _WIN32

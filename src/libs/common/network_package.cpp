@@ -245,8 +245,10 @@ void NetPackage::reset(PackType _type, int _group, int _run_id, const string &_d
  *
  * @return Description.
  */
-std::pair<int,std::string> NetPackage::send(int sockfd, const void *data, int64_t data_len_l)
+std::pair<int,std::string> NetPackage::send(int sockfd, const void *data, int64_t data_len_l, panther_auth::Session* sess)
 {
+	if (sess != nullptr)
+		return send_signed(sockfd, data, data_len_l, *sess);
 	int n;
 
 	// first send security code
@@ -310,8 +312,10 @@ std::pair<int,std::string> NetPackage::send(int sockfd, const void *data, int64_
  *
  * @return Description.
  */
-pair<int,string>  NetPackage::recv(int sockfd)
+pair<int,string>  NetPackage::recv(int sockfd, panther_auth::Session* sess, int64_t max_buf_sz)
 {
+	if (sess != nullptr)
+		return recv_signed(sockfd, *sess, max_buf_sz);
 	long n;
 	int64_t header_sz = 0;
 	int64_t buf_sz = 0;
@@ -352,6 +356,11 @@ pair<int,string>  NetPackage::recv(int sockfd)
 		{
 			//cerr << "NetPackage::recv empty security code, terminating connection..." << endl;
 			return pair<int,string> (-2, "NetPackage::recv empty security code");
+		}
+		if (wrong_code && memcmp(rcv_security_code, panther_auth::signed_code(), sizeof(rcv_security_code)) == 0)
+		{
+			return pair<int,string>(-2, "NetPackage::recv got a signed (hmac) message but this side has no panther_secret set - "
+				"set the same panther_secret on the master and all agents, or on none");
 		}
 		if (wrong_code) //(security_cmp != 0)
 		{
@@ -410,6 +419,22 @@ pair<int,string>  NetPackage::recv(int sockfd)
 			}
 			i_start += sizeof(desc);
 			desc[DESC_LEN - 1] = '\0';
+			// the size comes off the network. too small and the data length goes negative;
+			// too big and resize() below tries to allocate it all (and zero it) - a made-up
+			// size of a terabyte gets this process killed for running out of memory
+			if (buf_sz < header_sz)
+			{
+				ss.str("");
+				ss << "NetPackage::recv message size " << buf_sz << " is smaller than the header (" << header_sz << " bytes)";
+				return pair<int,string>(-2, ss.str());
+			}
+			if (buf_sz > max_buf_sz)
+			{
+				ss.str("");
+				ss << "NetPackage::recv message size " << buf_sz << " bytes is over the limit of " << max_buf_sz
+					<< " bytes for this run";
+				return pair<int,string>(-2, ss.str());
+			}
 			//get data
 			data_len = buf_sz - i_start;
 			data.resize(data_len, '\0');
@@ -442,6 +467,160 @@ pair<int,string>  NetPackage::recv(int sockfd)
 	return pair<int,string> (n,ss.str());  // -2 on corrupt read, -1 on failure, 0 on a close connection or 1 on success
 }
 
+// signed message layout (panther_secret set):
+//   signed code (5) | header | header tag (16) | data | data tag (16)
+// the header is the same fixed layout as the unsigned message. the header tag is checked
+// before the size in the header is trusted, so a forged size can't make this side allocate
+// or wait for an arbitrary amount of data. both tags cover this direction's message counter.
+pair<int,string> NetPackage::send_signed(int sockfd, const void *data_ptr, int64_t data_len_l, panther_auth::Session& sess)
+{
+	if (!sess.active)
+		return pair<int,string>(-2, "NetPackage::send: panther_secret is set but this connection has no hmac session");
+	int64_t header_sz = sizeof(int64_t) + sizeof(type) + sizeof(group) + sizeof(run_id) + sizeof(desc);
+	if (data_len_l < 0)
+		data_len_l = 0;
+	int64_t buf_sz = header_sz + data_len_l;
+	vector<int8_t> header(header_sz, '\0');
+	size_t i_start = 0;
+	w_memcpy_s(&header[i_start], header_sz - i_start, &buf_sz, sizeof(buf_sz));
+	i_start += sizeof(buf_sz);
+	w_memcpy_s(&header[i_start], header_sz - i_start, &type, sizeof(type));
+	i_start += sizeof(type);
+	w_memcpy_s(&header[i_start], header_sz - i_start, &group, sizeof(group));
+	i_start += sizeof(group);
+	w_memcpy_s(&header[i_start], header_sz - i_start, &run_id, sizeof(run_id));
+	i_start += sizeof(run_id);
+	w_memcpy_s(&header[i_start], header_sz - i_start, desc, sizeof(desc));
+
+	const uint8_t* hb = reinterpret_cast<const uint8_t*>(header.data());
+	const uint8_t* db = reinterpret_cast<const uint8_t*>(data_ptr);
+	panther_auth::Tag tag_h = panther_auth::message_tag(sess.k_send, sess.send_ctr, 'h', hb, size_t(header_sz));
+	panther_auth::Tag tag_d = panther_auth::message_tag(sess.k_send, sess.send_ctr, 'd', db, size_t(data_len_l));
+
+	vector<int8_t> buf;
+	buf.reserve(panther_auth::code_len() + header_sz + 2 * tag_h.size() + data_len_l);
+	buf.insert(buf.end(), panther_auth::signed_code(), panther_auth::signed_code() + panther_auth::code_len());
+	buf.insert(buf.end(), header.begin(), header.end());
+	buf.insert(buf.end(), tag_h.begin(), tag_h.end());
+	if (data_len_l > 0)
+		buf.insert(buf.end(), reinterpret_cast<const int8_t*>(data_ptr), reinterpret_cast<const int8_t*>(data_ptr) + data_len_l);
+	buf.insert(buf.end(), tag_d.begin(), tag_d.end());
+
+	int64_t total = int64_t(buf.size());
+	int n = w_sendall(sockfd, buf.data(), &total);
+	if (n < 1)
+		return pair<int,string>(n, "NetPackage::send error: could not send signed message");
+	if (total != int64_t(buf.size()))
+	{
+		stringstream ss;
+		ss << "NetPackage::send error: could only send " << total << " out of " << buf.size() << " bytes";
+		return pair<int,string>(-2, ss.str());
+	}
+	// only now: a send that failed keeps its counter, so a retry carries the same tags
+	sess.send_ctr++;
+	stringstream ss;
+	ss << "sent " << buf.size() << " signed bytes";
+	return pair<int,string>(1, ss.str());
+}
+
+pair<int,string> NetPackage::recv_signed(int sockfd, panther_auth::Session& sess, int64_t max_buf_sz)
+{
+	if (!sess.active)
+		return pair<int,string>(-2, "NetPackage::recv: panther_secret is set but this connection has no hmac session");
+	try
+	{
+		int8_t code[5] = { 0, 0, 0, 0, 0 };
+		int64_t code_sz = sizeof(code);
+		int n = w_recvall(sockfd, code, &code_sz);
+		if (n == -1)
+			return pair<int,string>(-1, "NetPackage::lost connection");
+		if (n == 0)
+			return pair<int,string>(0, "NetPackage::connection closed");
+		if (memcmp(code, panther_auth::legacy_code(), sizeof(code)) == 0)
+			return pair<int,string>(-2, "NetPackage::recv got an unsigned message but this side has panther_secret set - "
+				"set the same panther_secret on the master and all agents, or on none");
+		if (memcmp(code, panther_auth::signed_code(), sizeof(code)) != 0)
+			return pair<int,string>(-2, "NetPackage::recv wrong security code on a signed connection");
+
+		int64_t header_sz = sizeof(int64_t) + sizeof(type) + sizeof(group) + sizeof(run_id) + sizeof(desc);
+		vector<int8_t> header(header_sz, '\0');
+		int64_t got = header_sz;
+		n = w_recvall(sockfd, header.data(), &got);
+		if (n < 1 || got != header_sz)
+			return pair<int,string>(n < 1 ? n : -2, "NetPackage::recv error reading signed header");
+		panther_auth::Tag tag;
+		int64_t tag_sz = int64_t(tag.size());
+		n = w_recvall(sockfd, reinterpret_cast<int8_t*>(tag.data()), &tag_sz);
+		if (n < 1 || tag_sz != int64_t(tag.size()))
+			return pair<int,string>(n < 1 ? n : -2, "NetPackage::recv error reading header tag");
+		panther_auth::Tag want = panther_auth::message_tag(sess.k_recv, sess.recv_ctr, 'h',
+			reinterpret_cast<const uint8_t*>(header.data()), size_t(header_sz));
+		if (!panther_auth::equal_ct(want.data(), tag.data(), tag.size()))
+			return pair<int,string>(-2, "NetPackage::recv hmac check failed on the message header - "
+				"the message was changed, replayed or arrived out of order");
+
+		// the header is genuine from here on, so its size can be trusted
+		int64_t buf_sz = 0;
+		size_t i_start = 0;
+		w_memcpy_s(&buf_sz, sizeof(buf_sz), &header[i_start], sizeof(buf_sz));
+		i_start += sizeof(buf_sz);
+		w_memcpy_s(&type, sizeof(type), &header[i_start], sizeof(type));
+		i_start += sizeof(type);
+		w_memcpy_s(&group, sizeof(group), &header[i_start], sizeof(group));
+		i_start += sizeof(group);
+		w_memcpy_s(&run_id, sizeof(run_id), &header[i_start], sizeof(run_id));
+		i_start += sizeof(run_id);
+		for (int i = 0; i < DESC_LEN; ++i)
+		{
+			if (!allowable_ascii_char(header[i_start + i]))
+			{
+				stringstream ss;
+				ss << "non - ascii char in header buffer at position " << i << ", character code: " << int(header[i_start + i]);
+				return pair<int,string>(-2, ss.str());
+			}
+			desc[i] = header[i_start + i];
+		}
+		desc[DESC_LEN - 1] = '\0';
+		if (buf_sz < header_sz)
+			return pair<int,string>(-2, "NetPackage::recv signed message has a size smaller than its header");
+		// the header is genuine, but the agent that sent it could still be a bad one
+		if (buf_sz > max_buf_sz)
+		{
+			stringstream ss;
+			ss << "NetPackage::recv signed message size " << buf_sz << " bytes is over the limit of " << max_buf_sz
+				<< " bytes for this run";
+			return pair<int,string>(-2, ss.str());
+		}
+
+		data_len = buf_sz - header_sz;
+		data.assign(size_t(data_len), '\0');
+		if (data_len > 0)
+		{
+			int64_t want_len = data_len;
+			n = w_recvall(sockfd, data.data(), &want_len);
+			if (n < 1 || want_len != data_len)
+				return pair<int,string>(n < 1 ? n : -2, "NetPackage::recv error reading signed data");
+		}
+		tag_sz = int64_t(tag.size());
+		n = w_recvall(sockfd, reinterpret_cast<int8_t*>(tag.data()), &tag_sz);
+		if (n < 1 || tag_sz != int64_t(tag.size()))
+			return pair<int,string>(n < 1 ? n : -2, "NetPackage::recv error reading data tag");
+		want = panther_auth::message_tag(sess.k_recv, sess.recv_ctr, 'd',
+			reinterpret_cast<const uint8_t*>(data.data()), size_t(data_len));
+		if (!panther_auth::equal_ct(want.data(), tag.data(), tag.size()))
+			return pair<int,string>(-2, "NetPackage::recv hmac check failed on the message data - "
+				"the message was changed, replayed or arrived out of order");
+		sess.recv_ctr++;
+		stringstream ss;
+		ss << "recv'd " << buf_sz << " signed bytes";
+		return pair<int,string>(1, ss.str());
+	}
+	catch (exception& e)
+	{
+		return pair<int,string>(-1, string("NetPackage::recv error: ") + e.what());
+	}
+}
+
 /**
  * @brief Print header.
  *
@@ -450,7 +629,17 @@ pair<int,string>  NetPackage::recv(int sockfd)
 void NetPackage::print_header(std::ostream &fout)
 {
 	fout << "NetPackage: type = " << int(type) <<", group = " << group << ", run_id = " << run_id << ", description = " << desc <<
-		", data package size = " << data.size() <<", pack type = " << pack_strings[static_cast<int>(get_type())] << endl;
+		", data package size = " << data.size() <<", pack type = " << type_name() << endl;
+}
+
+std::string NetPackage::type_name() const
+{
+	uint32_t i = static_cast<uint32_t>(type);
+	if (i < pack_strings.size())
+		return pack_strings[i];
+	stringstream ss;
+	ss << "unknown type " << i;
+	return ss.str();
 }
 
 

@@ -106,10 +106,18 @@ jobs:
       MACOSX_DEPLOYMENT_TARGET: "13.3"
     strategy:
       fail-fast: false
+      # the mac wheel only on develop/master pushes and manual runs - github's free plan allows
+      # only 5 macos jobs at once (see the pestppCI-mac comment in ci.yml). a job-level `if`
+      # cannot see `matrix`, so there are two lists and the gate picks one
       matrix:
-        include:
-          - { os: macos-15,     plat: macosx_14_0_arm64 }
-          - { os: windows-2022, plat: win_amd64 }
+        include: >-
+          ${{ fromJSON(
+            (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' ||
+            (github.event_name == 'push' &&
+             (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/master')))
+            && '[{"os":"macos-15","plat":"macosx_14_0_arm64"},{"os":"windows-2022","plat":"win_amd64"}]'
+            || '[{"os":"windows-2022","plat":"win_amd64"}]') }}
+    timeout-minutes: ${{ startsWith(matrix.os, 'macos') && 120 || 360 }}
     defaults:
       run:
         shell: bash -l {0}
@@ -170,10 +178,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { os: ubuntu-latest, artifact: wheel-linux }
-          - { os: macos-15,      artifact: wheel-macos-15 }
-          - { os: windows-2022,  artifact: wheel-windows-2022 }
+        include: >-
+          ${{ fromJSON(
+            (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' ||
+            (github.event_name == 'push' &&
+             (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/master')))
+            && '[{"os":"macos-15","artifact":"wheel-macos-15"},{"os":"ubuntu-latest","artifact":"wheel-linux"},{"os":"windows-2022","artifact":"wheel-windows-2022"}]'
+            || '[{"os":"ubuntu-latest","artifact":"wheel-linux"},{"os":"windows-2022","artifact":"wheel-windows-2022"}]') }}
+    timeout-minutes: ${{ startsWith(matrix.os, 'macos') && 120 || 360 }}
     steps:
       - uses: actions/setup-python@v6
         with:

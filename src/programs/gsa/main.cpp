@@ -202,6 +202,8 @@ int main(int argc, char* argv[])
             pest_scenario.get_pestpp_options().get_panther_echo_interval_milliseconds(),
             pest_scenario.get_pestpp_options().get_panther_persistent_workers(),
             pest_scenario.get_pestpp_options().get_panther_ping_interval_secs());
+		// hmac signing of panther messages - a no-op when panther_secret is not set
+		dynamic_cast<RunManagerPanther*>(run_manager_ptr)->set_panther_secret(pest_scenario.get_pestpp_options().get_panther_secret());
 	}
 	else if (cmdline.runmanagertype == CmdLine::RunManagerType::EXTERNAL)
 	{
@@ -411,13 +413,8 @@ int main(int argc, char* argv[])
 		throw PestError("A valid method for computing the sensitivity must be specified in the control file");
 	}
 
-	auto morris_r_it = gsa_opt_map.find("RAND_SEED");
-	if (morris_r_it != gsa_opt_map.end())
-	{
-		unsigned int seed = convert_cp<unsigned int>(morris_r_it->second);
-		gsa_method->set_seed(seed);
-	}
-	//gsa_method->set_seed(2);
+	//the same random_seed option (rand_seed is an alias) and default as every other tool
+	gsa_method->set_seed(pest_scenario.get_pestpp_options().get_random_seed());
 	frec << scientific << left << setw(30) << " gsa random seed " << gsa_method->get_seed() << endl;
 	// make model runs
 	if (gsa_restart == GSA_RESTART::NONE)

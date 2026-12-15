@@ -5,6 +5,7 @@ on:
     - cron: '0 8 * * *' # run at 8 AM UTC (12 am PST)
   push:
   pull_request:
+  workflow_dispatch:
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -20,13 +21,21 @@ jobs:
       MACOSX_DEPLOYMENT_TARGET: "13.3"
     strategy:
       fail-fast: false
+      # the mac build runs on develop/master pushes, the nightly run, manual runs and non-draft
+      # prs - not on every feature branch push. github's free plan allows only 5 macos jobs at
+      # once, and queued ones get cancelled (see the pestppCI-mac comment in ci.yml). a job-level
+      # `if` cannot see `matrix`, so there are two lists and the gate picks one
       matrix:
-        include:
-          #- {os: macos-latest, shell: bash}
-          - {os: macos-15, shell: bash}
-          - {os: ubuntu-latest, shell: bash}
-          - {os: ubuntu-22.04, shell: bash}
-          - {os: windows-2022, shell: bash}
+        include: >-
+          ${{ fromJSON(
+            (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' ||
+            (github.event_name == 'push' &&
+             (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/master')) ||
+            (github.event_name == 'pull_request' && !github.event.pull_request.draft))
+            && '[{"os":"macos-15","shell":"bash"},{"os":"ubuntu-latest","shell":"bash"},{"os":"ubuntu-22.04","shell":"bash"},{"os":"windows-2022","shell":"bash"}]'
+            || '[{"os":"ubuntu-latest","shell":"bash"},{"os":"ubuntu-22.04","shell":"bash"},{"os":"windows-2022","shell":"bash"}]') }}
+    # a hung mac job holds one of the 5 slots until github's 6 hour default
+    timeout-minutes: ${{ startsWith(matrix.os, 'macos') && 120 || 360 }}
     defaults:
       run:
         shell: ${{ matrix.shell }}

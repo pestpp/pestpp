@@ -53,7 +53,7 @@ def tenpar_narrow_range_test():
     """tenpar narrow test"""
     model_d = "ies_10par_xsec"
     test_d = os.path.join(model_d, "master_narrow_test")
-    template_d = os.path.join(model_d, "test_template")
+    template_d = scratch_template(os.path.join(model_d, "test_template"))
     if not os.path.exists(template_d):
         raise Exception("template_d {0} not found".format(template_d))
     if os.path.exists(test_d):
@@ -122,7 +122,7 @@ def tenpar_full_cov_test():
     """tenpar full cov test"""
     model_d = "ies_10par_xsec"
     test_d = os.path.join(model_d, "master_full_cov_test")
-    template_d = os.path.join(model_d, "test_template")
+    template_d = scratch_template(os.path.join(model_d, "test_template"))
     if not os.path.exists(template_d):
         raise Exception("template_d {0} not found".format(template_d))
     if os.path.exists(test_d):
@@ -188,7 +188,7 @@ def tenpar_subset_test():
     """test that using subset gets the same results in the single lambda case"""
     model_d = "ies_10par_xsec"
     test_d = os.path.join(model_d, "master_subset_test")
-    template_d = os.path.join(model_d, "test_template")
+    template_d = scratch_template(os.path.join(model_d, "test_template"))
     if not os.path.exists(template_d):
         raise Exception("template_d {0} not found".format(template_d))
     if os.path.exists(test_d):
@@ -235,7 +235,7 @@ def test_freyberg_full_cov():
     """freyberg full cov test"""
     model_d = "ies_freyberg"
     test_d = os.path.join(model_d, "master_draw_test")
-    template_d = os.path.join(model_d, "test_template")
+    template_d = scratch_template(os.path.join(model_d, "test_template"))
     if not os.path.exists(template_d):
         raise Exception("template_d {0} not found".format(template_d))
     if os.path.exists(test_d):
@@ -339,7 +339,7 @@ def test_freyberg_full_cov_reorder():
     """freyberg full cov reorder test"""
     model_d = "ies_freyberg"
     test_d = os.path.join(model_d, "master_draw_test")
-    template_d = os.path.join(model_d, "test_template")
+    template_d = scratch_template(os.path.join(model_d, "test_template"))
     if not os.path.exists(template_d):
         raise Exception("template_d {0} not found".format(template_d))
     if os.path.exists(test_d):
@@ -449,7 +449,7 @@ def test_freyberg_full_cov_reorder_run():
     """freyberg full cov reorder run test"""
     model_d = "ies_freyberg"
     test_d = os.path.join(model_d, "master_draw_test")
-    template_d = os.path.join(model_d, "test_template")
+    template_d = scratch_template(os.path.join(model_d, "test_template"))
     if not os.path.exists(template_d):
         raise Exception("template_d {0} not found".format(template_d))
     if os.path.exists(test_d):
@@ -529,12 +529,14 @@ def eval_synth():
         master_dir=test_d,worker_root=model_d,port=port)
 
 def test_chenoliver():
-    """chen and oliver test"""
+    """chen and oliver test: the 1-par cubic model, prior N(-2,0.5), one obs of 48.
+    checked against the true posterior mean, found by integrating on a grid"""
     model_d = "ies_chenoliver"
     test_d = os.path.join(model_d,"master1")
     template_d = scratch_template(os.path.join(model_d,"template"))
     # build the prior cov matrix
-    x = np.zeros((1,1)) + 0.5
+    prior_mean, prior_var = -2.0, 0.5
+    x = np.zeros((1,1)) + prior_var
     cov = pyemu.Cov(x=x,names=["par"])
     cov.to_ascii(os.path.join(template_d,"prior.cov"))
 
@@ -542,8 +544,9 @@ def test_chenoliver():
         shutil.rmtree(test_d)
     shutil.copytree(template_d,test_d)
     pst = pyemu.Pst(os.path.join(template_d,"pest.pst"))
+    assert pst.parameter_data.loc["par","parval1"] == prior_mean
     pst.parameter_data.loc[:,"parlbnd"] = -1.0e+10
-    pst.parameter_data.loc[:,"parubnd"] = 1.0+10
+    pst.parameter_data.loc[:,"parubnd"] = 1.0e+10
     pst.pestpp_options = {}
     pst.pestpp_options["parcov_filename"] = "prior.cov"
     pst.pestpp_options["ies_num_reals"] = 100
@@ -552,124 +555,81 @@ def test_chenoliver():
     par.loc[:,"parchglim"] = "relative"
     pst.write(os.path.join(test_d,"pest.pst"))
     pyemu.helpers.run(exe_path+" pest.pst",cwd=test_d)
-    
+
     num_reals = 30
-    noptmax = 3
-    
     silent_master = False
+    obsval = pst.observation_data.loc["obs","obsval"]
 
-    shutil.rmtree(test_d)
-    
-    pst.observation_data.loc[:,"weight"] = 0.25
+    def true_post_mean(weight):
+        m = np.linspace(-10, 12, 200001)
+        f = ((7.0 / 12.0) * m ** 3) - ((7.0 / 2.0) * m ** 2) + (8.0 * m)
+        lp = -(m - prior_mean) ** 2 / (2 * prior_var) - (weight ** 2) * (f - obsval) ** 2 / 2.0
+        p = np.exp(lp - lp.max())
+        return (p * m).sum() / p.sum()
 
-    pst.pestpp_options = {}
-    pst.pestpp_options["parcov_filename"] = "prior.cov"
-    pst.pestpp_options["ies_num_reals"] = num_reals
-    pst.pestpp_options["ies_lambda_mults"] = [0.01,1.0,10.0]
-    pst.pestpp_options["lambda_scale_fac"] = 1.0
-    pst.pestpp_options["ies_initial_lambda"] = 0.001
-    #pst.pestpp_options["ies_subset_size"] = 10
-    pst.pestpp_options["ies_use_approx"] = "false"
-    pst.pestpp_options["ies_use_prior_scaling"] = "true"
-    pst.control_data.noptmax = noptmax
+    def run_arm(weight, use_approx, noptmax):
+        if os.path.exists(test_d):
+            shutil.rmtree(test_d)
+        pst.observation_data.loc[:,"weight"] = weight
+        pst.pestpp_options = {}
+        pst.pestpp_options["parcov_filename"] = "prior.cov"
+        pst.pestpp_options["ies_num_reals"] = num_reals
+        if not use_approx:
+            pst.pestpp_options["ies_lambda_mults"] = [0.01,1.0,10.0]
+            pst.pestpp_options["lambda_scale_fac"] = 1.0
+        pst.pestpp_options["ies_initial_lambda"] = 0.001
+        pst.pestpp_options["ies_use_approx"] = use_approx
+        pst.pestpp_options["ies_use_prior_scaling"] = "true"
+        pst.control_data.noptmax = noptmax
+        pst.write(os.path.join(template_d,"pest.pst"))
+        pyemu.os_utils.start_workers(template_d,exe_path,"pest.pst",num_workers=20,
+            master_dir=test_d,worker_root=model_d,port=port,silent_master=silent_master)
+        phi = pd.read_csv(os.path.join(test_d,"pest.phi.actual.csv"))
+        last = int(phi.iteration.max())
+        df_obs = pd.read_csv(os.path.join(test_d,"pest.{0}.obs.csv".format(last)),index_col=0)
+        df_par = pd.read_csv(os.path.join(test_d,"pest.{0}.par.csv".format(last)),index_col=0)
+        print("weight",weight,"approx",use_approx,"last iter",last,"par mean",df_par.par.mean(),
+              "phi",phi["mean"].iloc[0],"->",phi["mean"].iloc[-1])
+        return df_obs, df_par, phi
 
-    pst.write(os.path.join(template_d,"pest.pst"))
-    
+    def plot(df_full_obs, df_full_par, df_approx_obs, df_approx_par, fname):
+        ax = plt.subplot(211)
+        ax2 = plt.subplot(212)
+        df_full_obs.obs.hist(bins=30,color='b',alpha=0.5, ax=ax)
+        df_approx_obs.obs.hist(bins=30,color='0.5',alpha=0.5,ax=ax)
+        df_full_par.par.hist(bins=30,color='b',alpha=0.5, ax=ax2)
+        df_approx_par.par.hist(bins=30,color='0.5',alpha=0.5,ax=ax2)
+        ax.set_title("full: {0:15g}, approx: {1:15g}".format(df_full_obs.obs.mean(),df_approx_obs.obs.mean()))
+        ax2.set_title("full: {0:15g}, approx: {1:15g}".format(df_full_par.par.mean(),df_approx_par.par.mean()))
+        plt.tight_layout()
+        plt.savefig(os.path.join(model_d,fname))
+        plt.close("all")
 
-    pyemu.os_utils.start_workers(template_d,exe_path,"pest.pst",num_workers=20,
-        master_dir=test_d,worker_root=model_d,port=port,silent_master=silent_master)
-    df_full_obs = pd.read_csv(os.path.join(test_d,"pest.{0}.obs.csv".format(noptmax)),index_col=0)
-    df_full_par = pd.read_csv(os.path.join(test_d,"pest.{0}.par.csv".format(noptmax)),index_col=0)
+    # obs variance 16. the full objective has two minima here - one near the prior around
+    # m=1 and the global one near 5.6 - and every realization's solve settles in the one near
+    # the prior. that is the trap this problem is known for, so there is no posterior mean to
+    # hit: just check both solutions fit better than the prior and moved toward the data
+    weight = 0.25
+    full_obs, full_par, full_phi = run_arm(weight, False, 3)
+    approx_obs, approx_par, approx_phi = run_arm(weight, True, 3)
+    plot(full_obs, full_par, approx_obs, approx_par, "full_approx_ov16.png")
+    print("true posterior mean, obs var 16:", true_post_mean(weight))
+    for phi, p in [(full_phi, full_par), (approx_phi, approx_par)]:
+        assert phi["mean"].iloc[-1] < phi["mean"].iloc[0]
+        assert p.par.mean() > prior_mean + 1.0
 
-    shutil.rmtree(test_d)
-    pst.pestpp_options = {}
-    pst.pestpp_options["parcov_filename"] = "prior.cov"
-    pst.pestpp_options["ies_num_reals"] = num_reals
-    #pst.pestpp_options["ies_lambda_mults"] = "0.01,1.0,100.0"
-    pst.pestpp_options["ies_initial_lambda"] = 0.001
-    #pst.pestpp_options["ies_subset_size"] = 10
-    pst.pestpp_options["ies_use_prior_scaling"] = "true"
-    pst.control_data.noptmax = noptmax
-    pst.write(os.path.join(template_d,"pest.pst"))
-
-    pyemu.os_utils.start_workers(template_d,exe_path,"pest.pst",num_workers=20,
-        master_dir=test_d,worker_root=model_d,port=port,silent_master=silent_master)
-    df_approx_obs = pd.read_csv(os.path.join(test_d,"pest.{0}.obs.csv".format(noptmax)),index_col=0)
-    df_approx_par = pd.read_csv(os.path.join(test_d,"pest.{0}.par.csv".format(noptmax)),index_col=0)
-
-    ax = plt.subplot(211)
-    ax2 = plt.subplot(212)
-    #ax.plot(df_full.loc[:,"mean"],color='b',label="full")
-    #ax.plot(df_approx.loc[:,"mean"],color='g',label="approx")
-    df_full_obs.obs.hist(bins=30,color='b',alpha=0.5, ax=ax)
-    df_approx_obs.obs.hist(bins=30,color='0.5',alpha=0.5,ax=ax)
-    df_full_par.par.hist(bins=30,color='b',alpha=0.5, ax=ax2)
-    df_approx_par.par.hist(bins=30,color='0.5',alpha=0.5,ax=ax2)
-    ax.set_title("full: {0:15g}, approx: {1:15g}".format(df_full_obs.obs.mean(),df_approx_obs.obs.mean()))
-    ax2.set_title("full: {0:15g}, approx: {1:15g}".format(df_full_par.par.mean(),df_approx_par.par.mean()))
-    plt.tight_layout()
-    plt.savefig(os.path.join(model_d,"full_approx_ov16.png"))
-    plt.close("all")
-    d = np.abs(df_full_par.par.mean() - 5.8)
-    #assert d < 0.05,"{0},{1}".format(d,df_full_par.PAR.mean())
-    print("{0},{1}".format(d,df_full_par.par.mean()))
-    d = np.abs(df_approx_par.par.mean() - 6.0)
-    #assert d < 0.05,"{0},{1}".format(d,df_approx_par.PAR.mean())
-    print("{0},{1}".format(d,df_approx_par.par.mean()))
-    pst.observation_data.loc[:,"weight"] = 1.0
-
-    shutil.rmtree(test_d)
-    pst.pestpp_options = {}
-    pst.pestpp_options["parcov_filename"] = "prior.cov"
-    pst.pestpp_options["ies_num_reals"] = num_reals
-    #pst.pestpp_options["ies_lambda_mults"] = "0.01,1.0,100.0"
-    pst.pestpp_options["ies_initial_lambda"] = 0.001
-    #pst.pestpp_options["ies_subset_size"] = 10
-    pst.pestpp_options["ies_use_approx"] = "false"
-    pst.pestpp_options["ies_use_prior_scaling"] = "true"
-    pst.control_data.noptmax = noptmax
-    pst.write(os.path.join(template_d,"pest.pst"))
-
-    pyemu.os_utils.start_workers(template_d,exe_path,"pest.pst",num_workers=25,
-        master_dir=test_d,worker_root=model_d,port=port,silent_master=silent_master)
-    df_full_obs = pd.read_csv(os.path.join(test_d,"pest.{0}.obs.csv".format(noptmax)),index_col=0)
-    df_full_par = pd.read_csv(os.path.join(test_d,"pest.{0}.par.csv".format(noptmax)),index_col=0)
-
-    shutil.rmtree(test_d)
-    pst.pestpp_options = {}
-    pst.pestpp_options["parcov_filename"] = "prior.cov"
-    pst.pestpp_options["ies_num_reals"] = num_reals
-    #pst.pestpp_options["ies_lambda_mults"] = "0.01,1.0,100.0"
-    pst.pestpp_options["ies_initial_lambda"] = 0.001
-    pst.pestpp_options["ies_use_prior_scaling"] = "true"
-    #pst.pestpp_options["ies_subset_size"] = 10
-    pst.control_data.noptmax = noptmax
-    pst.write(os.path.join(template_d,"pest.pst"))
-
-    pyemu.os_utils.start_workers(template_d,exe_path,"pest.pst",num_workers=25,
-        master_dir=test_d,worker_root=model_d,port=port,silent_master=silent_master)
-    df_approx_obs = pd.read_csv(os.path.join(test_d,"pest.{0}.obs.csv".format(noptmax)),index_col=0)
-    df_approx_par = pd.read_csv(os.path.join(test_d,"pest.{0}.par.csv".format(noptmax)),index_col=0)
-
-    ax = plt.subplot(211)
-    ax2 = plt.subplot(212)
-    #ax.plot(df_full.loc[:,"mean"],color='b',label="full")
-    #ax.plot(df_approx.loc[:,"mean"],color='g',label="approx")
-    df_full_obs.obs.hist(bins=30,color='b',alpha=0.5, ax=ax)
-    df_approx_obs.obs.hist(bins=30,color='0.5',alpha=0.5,ax=ax)
-    df_full_par.par.hist(bins=30,color='b',alpha=0.5, ax=ax2)
-    df_approx_par.par.hist(bins=30,color='0.5',alpha=0.5,ax=ax2)
-    ax.set_title("full: {0:15g}, approx: {1:15g}".format(df_full_obs.obs.mean(),df_approx_obs.obs.mean()))
-    ax2.set_title("full: {0:15g}, approx: {1:15g}".format(df_full_par.par.mean(),df_approx_par.par.mean()))
-    plt.tight_layout()
-    plt.savefig(os.path.join(model_d,"full_approx_ov1.png"))
-    plt.close("all")
-
-    d = np.abs(df_full_par.par.mean() - 5.8)
-
-    print("{0},{1}".format(d,df_full_par.par.mean()))
-    d = np.abs(df_approx_par.par.mean() - 6.0)
-    print("{0},{1}".format(d,df_approx_par.par.mean()))
+    # obs variance 1: one minimum, and both solutions should land on the true posterior mean.
+    # 3 iterations is nowhere near enough - the full solution is only at ~2.3 by then - but
+    # 20 gets both within a few hundredths
+    weight = 1.0
+    full_obs, full_par, full_phi = run_arm(weight, False, 20)
+    approx_obs, approx_par, approx_phi = run_arm(weight, True, 20)
+    plot(full_obs, full_par, approx_obs, approx_par, "full_approx_ov1.png")
+    truth = true_post_mean(weight)
+    print("true posterior mean, obs var 1:", truth)
+    for p in [full_par, approx_par]:
+        d = np.abs(p.par.mean() - truth)
+        assert d < 0.1, "par mean {0} vs true posterior mean {1}".format(p.par.mean(), truth)
     #assert d < 0.05,"{0},{1}".format(d,df_approx_par.PAR.mean())
 
 def eval_kirishima():
@@ -706,8 +666,15 @@ def test_freyberg_ineq():
         shutil.rmtree(test_d)
     print("loading pst")
     pst = pyemu.Pst(os.path.join(template_d, "pest.pst"))
-    pst.observation_data.loc[pst.nnz_obs_names[3],"obgnme"] = "less_than"
-    pst.observation_data.loc[pst.nnz_obs_names[3],"weight"] = 100.0
+    lt_name = pst.nnz_obs_names[3]
+    pst.observation_data.loc[lt_name,"obgnme"] = "less_than"
+    pst.observation_data.loc[lt_name,"weight"] = 100.0
+    # and one that is always satisfied, so the side of the inequality that should add nothing
+    # to phi gets checked too (the less_than one above is never reached by any realization)
+    gt_name = pst.nnz_obs_names[4]
+    pst.observation_data.loc[gt_name,"obgnme"] = "greater_than"
+    pst.observation_data.loc[gt_name,"obsval"] = 0.0
+    pst.observation_data.loc[gt_name,"weight"] = 100.0
     pst.pestpp_options = {}
     pst.pestpp_options["ies_num_reals"] = 10
     pst.pestpp_options["ies_subset_size"] = 4
@@ -718,6 +685,29 @@ def test_freyberg_ineq():
     print("starting slaves")
     pyemu.os_utils.start_workers(template_d, exe_path, "pest_ineq.pst", num_workers=10, master_dir=test_d,
                                worker_root=model_d,port=port)
+
+    # the group phi for each realization is one-sided: (w * violation)^2, zero when satisfied
+    gphi = pd.read_csv(os.path.join(test_d, "pest_ineq.phi.group.csv"))
+    gphi.loc[:, "obs_realization"] = gphi.obs_realization.astype(str)
+    noise = pd.read_csv(os.path.join(test_d, "pest_ineq.obs+noise.csv"), index_col=0)
+    noise.index = noise.index.map(str)
+    noise.columns = noise.columns.str.lower()
+    for itr in gphi.iteration.unique():
+        oe = pd.read_csv(os.path.join(test_d, "pest_ineq.{0}.obs.csv".format(itr)), index_col=0)
+        oe.index = oe.index.map(str)
+        oe.columns = oe.columns.str.lower()
+        g = gphi.loc[gphi.iteration == itr, :]
+        for _, row in g.iterrows():
+            r = row.obs_realization
+            lt = (100.0 * max(oe.loc[r, lt_name] - noise.loc[r, lt_name], 0.0)) ** 2
+            gt = (100.0 * max(noise.loc[r, gt_name] - oe.loc[r, gt_name], 0.0)) ** 2
+            assert np.abs(row.less_than - lt) <= 1.0e-3 * max(1.0, lt), (itr, r, row.less_than, lt)
+            assert gt == 0.0
+            assert row.greater_than == 0.0, (itr, r, row.greater_than)
+    # and the less_than violation was worked on
+    lt_mean = gphi.groupby("iteration").less_than.mean()
+    print(lt_mean)
+    assert lt_mean.iloc[-1] < lt_mean.iloc[0]
     with open(os.path.join(test_d,"pest_ineq.rmr"),'r') as f:
         for line in f:
             print(line)
@@ -1189,7 +1179,7 @@ def tenpar_localizer_test1():
     """tenpar local 1"""
     model_d = "ies_10par_xsec"
     test_d = os.path.join(model_d, "master_localizer_test11")
-    template_d = os.path.join(model_d, "test_template")
+    template_d = scratch_template(os.path.join(model_d, "test_template"))
     if not os.path.exists(template_d):
         raise Exception("template_d {0} not found".format(template_d))
     if os.path.exists(test_d):
@@ -1251,7 +1241,7 @@ def tenpar_localizer_test2():
     """tenpar local 2"""
     model_d = "ies_10par_xsec"
     test_d = os.path.join(model_d, "master_localizer_test2")
-    template_d = os.path.join(model_d, "test_template")
+    template_d = scratch_template(os.path.join(model_d, "test_template"))
     if not os.path.exists(template_d):
         raise Exception("template_d {0} not found".format(template_d))
     if os.path.exists(test_d):
@@ -1486,7 +1476,7 @@ def tenpar_localizer_test3():
     plt.close("all")
     model_d = "ies_10par_xsec"
     test_d = os.path.join(model_d, "master_localizer_test3")
-    template_d = os.path.join(model_d, "test_template")
+    template_d = scratch_template(os.path.join(model_d, "test_template"))
     if not os.path.exists(template_d):
         raise Exception("template_d {0} not found".format(template_d))
     if os.path.exists(test_d):
@@ -1556,15 +1546,28 @@ def tenpar_localizer_test3():
     plt.legend()
     plt.savefig(os.path.join(test_d, "local_test.pdf"))
 
+    # the localizer only lets use_pars see the obs, so the local run is the same upgrade as
+    # the run with every other par fixed
     for par in par_df1.columns:
-        diff = par_df1.loc[:, par] - par_df2.loc[:, par]
-        print(diff)
-        print(diff.sum())
-        diff = (par_df1.loc[:, par] - pe.loc[:, par]).apply(lambda x: np.abs(x))
-        print(diff.sum())
-        #assert diff.max() < 1e-4
+        diff = (par_df1.loc[:, par] - par_df2.loc[:, par]).abs()
+        print(par, diff.max())
+        assert diff.max() < 1.0e-6 * max(1.0, par_df1.loc[:, par].abs().max()), par
     diff = np.abs(phi_df1.loc[:,"mean"] - phi_df2.loc[:,"mean"])
     print(diff.max())
+    assert diff.max() < 1.0e-6 * phi_df1.loc[:,"mean"].abs().max()
+    # and the localized-out pars never move off the prior. (this used to compare every par to
+    # the prior, including the two that are supposed to move, which is why it was commented out)
+    pe_df = pd.read_csv(os.path.join(test_d, "pest_local.0.par.csv"), index_col=0)
+    pe_df.columns = pe_df.columns.str.lower()
+    for par in par_df1.columns:
+        if par in use_pars:
+            continue
+        diff = (par_df1.loc[:, par] - pe_df.loc[par_df1.index, par]).abs()
+        assert diff.max() < 1.0e-6 * max(1.0, pe_df.loc[:, par].abs().max()), (par, diff.max())
+    # the two that can move do move
+    for par in use_pars:
+        diff = (par_df1.loc[:, par] - pe_df.loc[par_df1.index, par]).abs()
+        assert diff.max() > 1.0e-3, par
     #assert diff.max().max() < 0.5
   
 
@@ -1672,7 +1675,7 @@ def tenpar_localizer_pdc_test():
     """tenpar local test with  pdc causing some pars to be completely localized out
     """
     model_d = "ies_10par_xsec"
-    template_d = os.path.join(model_d, "test_template")
+    template_d = scratch_template(os.path.join(model_d, "test_template"))
     if not os.path.exists(template_d):
         raise Exception("template_d {0} not found".format(template_d))
     
@@ -1809,7 +1812,7 @@ def tenpar_localizer_pdc_forgive_test():
     """tenpar local test with  pdc causing some pars to be completely localized out - with extra rows/cols
     """
     model_d = "ies_10par_xsec"
-    template_d = os.path.join(model_d, "test_template")
+    template_d = scratch_template(os.path.join(model_d, "test_template"))
     if not os.path.exists(template_d):
         raise Exception("template_d {0} not found".format(template_d))
     pst_name = os.path.join(template_d, "pest.pst")
@@ -1937,7 +1940,7 @@ def tenpar_localizer_pdc_forgive_test():
 
 def tenpar_localizer_pdc_obsgroup_test():
     model_d = "ies_10par_xsec"
-    template_d = os.path.join(model_d, "test_template")
+    template_d = scratch_template(os.path.join(model_d, "test_template"))
     if not os.path.exists(template_d):
         raise Exception("template_d {0} not found".format(template_d))
 
@@ -2030,7 +2033,7 @@ def tenpar_localizer_pdc_obsgroup_test():
 
 def tenpar_localizer_pdc_pargroup_forgive_test():
     model_d = "ies_10par_xsec"
-    template_d = os.path.join(model_d, "test_template")
+    template_d = scratch_template(os.path.join(model_d, "test_template"))
     if not os.path.exists(template_d):
         raise Exception("template_d {0} not found".format(template_d))
 
@@ -2162,7 +2165,7 @@ def tenpar_localizer_pdc_pargroup_forgive_test():
 
 def tenpar_localizer_incomplete_test():
     model_d = "ies_10par_xsec"
-    template_d = os.path.join(model_d, "test_template")
+    template_d = scratch_template(os.path.join(model_d, "test_template"))
     if not os.path.exists(template_d):
         raise Exception("template_d {0} not found".format(template_d))
 
@@ -2273,7 +2276,7 @@ def tenpar_localizer_incomplete_test():
 
 def tenpar_localizer_incomplete_group_test():
     model_d = "ies_10par_xsec"
-    template_d = os.path.join(model_d, "test_template")
+    template_d = scratch_template(os.path.join(model_d, "test_template"))
     if not os.path.exists(template_d):
         raise Exception("template_d {0} not found".format(template_d))
 
@@ -2381,7 +2384,7 @@ def tenpar_ineq_test():
     """tenpar ineq test"""
     model_d = "ies_10par_xsec"
     test_d = os.path.join(model_d, "master_ineq_test")
-    template_d = os.path.join(model_d, "test_template")
+    template_d = scratch_template(os.path.join(model_d, "test_template"))
     if not os.path.exists(template_d):
         raise Exception("template_d {0} not found".format(template_d))
     if os.path.exists(test_d):

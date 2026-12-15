@@ -2482,8 +2482,244 @@ def capi_host_quarantine_disabled_test():
     print("delta=0 accepted and reported by the option system")
 
 
+# ---- gaussian process ------------------------------------------------------------------
+
+
+def _gp_data(n=40, m=2, seed=1, noise=0.1, scale=1.0):
+    """a smooth 2-d function with gaussian noise. scale stretches the inputs"""
+    rng = np.random.default_rng(seed)
+    X = rng.uniform(size=(n, m))
+    Z = np.sin(6.0 * X[:, 0]) + X[:, 1] ** 2 + rng.normal(0.0, noise, n)
+    Xref = rng.uniform(size=(7, m))
+    return X * scale, Z, Xref * scale
+
+
+def _gp_kernel_np(X1, X2, d, kernel):
+    """the four kernels, written out independently of the library"""
+    r2 = ((X1[:, None, :] - X2[None, :, :]) ** 2).sum(axis=2)
+    r = np.sqrt(r2)
+    if kernel == "squared_exponential":
+        return np.exp(-r2 / d)
+    if kernel == "exponential":
+        return np.exp(-r / d)
+    if kernel == "matern32":
+        a = np.sqrt(3.0) * r / d
+        return (1.0 + a) * np.exp(-a)
+    if kernel == "matern52":
+        a = np.sqrt(5.0) * r / d
+        return (1.0 + a + a * a / 3.0) * np.exp(-a)
+    raise ValueError(kernel)
+
+
+def _gp_predict_np(X, Z, Xref, d, g, kernel):
+    """laGP's predictive mean and variance: phi = Z'K^-1 Z, s2 = phi/n * (1 + g - k'K^-1 k)"""
+    K = _gp_kernel_np(X, X, d, kernel) + g * np.eye(X.shape[0])
+    Ki = np.linalg.inv(K)
+    k = _gp_kernel_np(Xref, X, d, kernel)
+    phi = Z @ Ki @ Z
+    mean = k @ Ki @ Z
+    s2 = phi / X.shape[0] * (1.0 + g - np.einsum("ij,jk,ik->i", k, Ki, k))
+    return mean, s2
+
+
+def capi_gp_fixed_hyper_test():
+    """with d and g held fixed, every kernel's mean and variance match a plain numpy gp, and the
+    gradients match finite differences of the library's own predictions.
+
+    g is 1e-2 so K is well enough conditioned for finite differences: with h=1e-5 the worst
+    mismatch over all four kernels was 4e-9 (mean) and 5e-7 (variance), relative"""
+    from pestpp.pestpp_lib import GaussianProcess
+    X, Z, Xref = _gp_data()
+    for kernel, d in [("squared_exponential", 0.3), ("exponential", 0.8), ("matern32", 0.5),
+                      ("matern52", 0.5)]:
+        with GaussianProcess(X, Z, kernel=kernel, d=d, g=1.0e-2, lib_path=_find_library()) as gp:
+            assert gp.n == X.shape[0] and gp.m == X.shape[1] and gp.kernel == kernel
+            assert abs(gp.d - d) < 1.0e-12 and abs(gp.g - 1.0e-2) < 1.0e-12, (gp.d, gp.g)
+            pred = gp.predict(Xref, gradients=True)
+            mean, s2 = _gp_predict_np(X, Z, Xref, d, 1.0e-2, kernel)
+            # the library gets squared distance as |x|^2 + |y|^2 - 2x.y, which loses digits for
+            # close points, and the exponential kernel takes its square root: measured worst
+            # 1.4e-8 (mean) and 1e-8 relative (variance) for exponential, 1e-13 for the others
+            assert np.abs(pred["mean"] - mean).max() < 1.0e-7, kernel
+            assert np.abs(pred["s2"] - s2).max() < 1.0e-7 * np.abs(s2).max(), kernel
+            # central differences of the library's own mean and variance
+            h = 1.0e-5
+            for j in range(X.shape[1]):
+                xp, xm = Xref.copy(), Xref.copy()
+                xp[:, j] += h
+                xm[:, j] -= h
+                pp, pm = gp.predict(xp), gp.predict(xm)
+                fd_mean = (pp["mean"] - pm["mean"]) / (2.0 * h)
+                fd_s2 = (pp["s2"] - pm["s2"]) / (2.0 * h)
+                err_m = np.abs(pred["dmean"][:, j] - fd_mean) / (1.0 + np.abs(fd_mean))
+                err_s = np.abs(pred["ds2"][:, j] - fd_s2) / (1.0e-3 + np.abs(fd_s2))
+                assert err_m.max() < 1.0e-6, (kernel, j, pred["dmean"][:, j], fd_mean)
+                assert err_s.max() < 1.0e-5, (kernel, j, pred["ds2"][:, j], fd_s2)
+
+
+def _gp_pen_llik_np(X, Z, d, g):
+    """laGP's penalized log likelihood for the squared exponential kernel, with the gamma
+    priors darg()/garg() put on d and g (shape 1.5, rate = the 95% gamma quantile over the
+    largest squared distance, or the mean squared deviation of Z)"""
+    from scipy.stats import gamma
+    n = X.shape[0]
+    K = _gp_kernel_np(X, X, d, "squared_exponential") + g * np.eye(n)
+    sign, ldet = np.linalg.slogdet(K)
+    phi = Z @ np.linalg.solve(K, Z)
+    llik = -0.5 * (n * np.log(0.5 * phi) + ldet)
+    r2 = ((X[:, None, :] - X[None, :, :]) ** 2).sum(axis=2)
+    q = gamma.ppf(0.95, 1.5)
+    for v, rate in [(d, q / r2.max()), (g, q / np.mean((Z - Z.mean()) ** 2))]:
+        llik += gamma.logpdf(v, 1.5, scale=1.0 / rate)
+    return llik
+
+
+def capi_gp_mle_test():
+    """estimating d, g or both (squared exponential kernel).
+
+    d alone is checked against laGPy, which gets the same answer. laGPy can't be the reference
+    for the nugget: it throws for d fixed / g estimated (the bug this library had too) and uses
+    the lengthscale derivative for the nugget step. so the nugget cases are checked against a
+    brute force grid of the same penalized likelihood instead - the estimate must be at least
+    as good as the best grid point"""
+    from pestpp.pestpp_lib import GaussianProcess
+    X, Z, Xref = _gp_data()
+    lib = _find_library()
+    try:
+        import laGPy as lagpy
+    except Exception:
+        lagpy = None
+        print("laGPy not available - skipping the d-only comparison")
+    with GaussianProcess(X, Z, d=None, g=1.0e-4, lib_path=lib) as gp:
+        if lagpy is not None:
+            ref = lagpy.buildGP(X, Z, d=None, g=1.0e-4, export=False)
+            assert abs(gp.d - ref.d) < 1.0e-4 * ref.d, (gp.d, ref.d)
+            assert np.allclose(gp.predict(Xref)["mean"],
+                               np.asarray(ref.predict_lite(Xref)["mean"]).ravel(), rtol=1.0e-5)
+    lg = np.linspace(-5.0, 0.0, 400)
+    # d fixed, g estimated
+    with GaussianProcess(X, Z, d=0.3, g=None, lib_path=lib) as gp:
+        best = max(_gp_pen_llik_np(X, Z, 0.3, 10.0 ** v) for v in lg)
+        assert _gp_pen_llik_np(X, Z, 0.3, gp.g) >= best - 1.0e-6, (gp.g, best)
+    # both estimated
+    with GaussianProcess(X, Z, d=None, g=None, lib_path=lib) as gp:
+        ld = np.linspace(-2.5, 0.5, 120)
+        best = max(_gp_pen_llik_np(X, Z, 10.0 ** a, 10.0 ** b) for a in ld for b in lg[::4])
+        ours = _gp_pen_llik_np(X, Z, gp.d, gp.g)
+        assert ours >= best - 1.0e-6, (gp.d, gp.g, ours, best)
+        # the data has noise variance 0.01
+        assert 0.003 < gp.g < 0.03, gp.g
+
+
+def capi_gp_kernel_scale_test():
+    """stretching the inputs by a constant must not change the predictions - only d, by the
+    stretch (squared for the squared exponential kernel). the start and bounds for d used to
+    come from squared distances for every kernel, which broke this for small inputs"""
+    from pestpp.pestpp_lib import GaussianProcess
+    X, Z, Xref = _gp_data()
+    for kernel in ["squared_exponential", "exponential", "matern32", "matern52"]:
+        out = {}
+        for scale in [1.0, 0.01, 100.0]:
+            with GaussianProcess(X * scale, Z, kernel=kernel, lib_path=_find_library()) as gp:
+                out[scale] = (gp.d, gp.predict(Xref * scale)["mean"])
+        p = 2.0 if kernel == "squared_exponential" else 1.0
+        for scale in [0.01, 100.0]:
+            assert abs(out[scale][0] / scale ** p - out[1.0][0]) < 1.0e-3 * out[1.0][0], \
+                (kernel, scale, out[scale][0], out[1.0][0])
+            assert np.allclose(out[scale][1], out[1.0][1], rtol=1.0e-3, atol=1.0e-4), (kernel, scale)
+
+
+def capi_gp_local_test():
+    """local gp: matches laGPy's laGP (alc and nn), threads don't change the answer, and with
+    start = end = n it is just the full gp"""
+    from pestpp.pestpp_lib import GaussianProcess, gp_local_predict
+    X, Z, Xref = _gp_data(n=200)
+    lib = _find_library()
+    for method in ["alc", "nn"]:
+        one = gp_local_predict(X, Z, Xref, start=6, end=30, method=method, lib_path=lib)
+        four = gp_local_predict(X, Z, Xref, start=6, end=30, method=method, num_threads=4,
+                                lib_path=lib)
+        assert np.array_equal(one["mean"], four["mean"]) and np.array_equal(one["s2"], four["s2"]), \
+            "threads changed the local gp answer"
+        assert np.all(np.isfinite(one["mean"])) and np.all(one["s2"] > 0.0)
+        try:
+            import laGPy as lagpy
+        except Exception:
+            continue
+        for i in range(Xref.shape[0]):
+            ref = lagpy.laGP(Xref[i:i + 1], X, Z, start=6, end=30, method=method)
+            assert abs(one["mean"][i] - np.asarray(ref["mean"]).item()) < 1.0e-4 * (1.0 + abs(one["mean"][i])), \
+                (method, i, one["mean"][i], ref["mean"])
+    # the whole training set as the local design is the full gp
+    Xs, Zs = X[:25], Z[:25]
+    loc = gp_local_predict(Xs, Zs, Xref, start=25, end=25, method="nn", d=0.3, g=1.0e-3, lib_path=lib)
+    with GaussianProcess(Xs, Zs, d=0.3, g=1.0e-3, lib_path=lib) as gp:
+        full = gp.predict(Xref)
+    assert np.allclose(loc["mean"], full["mean"], rtol=1.0e-8), "local gp with every point != full gp"
+    # tiny starting designs - n/(n-2) used to flip the alc ranking for n = 1
+    small = gp_local_predict(X, Z, Xref, start=1, end=10, method="alc", d=0.3, g=1.0e-3, lib_path=lib)
+    assert np.all(np.isfinite(small["mean"]))
+
+
+def capi_gp_errors_test():
+    """bad input comes back as an error, not a crash, and a destroyed gp can't be used"""
+    import ctypes
+    from pestpp.pestpp_lib import GaussianProcess, gp_local_predict, PESTPP_INVALID_HANDLE
+    X, Z, Xref = _gp_data()
+    lib = _find_library()
+    for bad in [dict(kernel="no_such_kernel"), dict(kernel=9)]:
+        try:
+            GaussianProcess(X, Z, lib_path=lib, **bad)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("bad kernel {0} accepted".format(bad))
+    # the c side refuses a bad kernel id too
+    cl = ctypes.CDLL(lib)
+    h = ctypes.c_void_p()
+    Xf = np.asfortranarray(X)
+    dp = ctypes.POINTER(ctypes.c_double)
+    st = cl.pestpp_gp_create(Xf.ctypes.data_as(dp), ctypes.c_int(X.shape[0]), ctypes.c_int(X.shape[1]),
+                             np.ascontiguousarray(Z).ctypes.data_as(dp), ctypes.c_int(9),
+                             ctypes.c_double(0.3), ctypes.c_double(1.0e-3), ctypes.c_int(0),
+                             ctypes.byref(h))
+    assert st > PESTPP_OK, "kernel id 9 accepted"
+    cl.pestpp_last_global_error.restype = ctypes.c_char_p
+    assert b"kernel" in cl.pestpp_last_global_error(), cl.pestpp_last_global_error()
+    # aliases match the c++ names
+    with GaussianProcess(X, Z, kernel="rbf", d=0.3, lib_path=lib) as gp:
+        assert gp.kernel == "squared_exponential"
+    with GaussianProcess(X, Z, kernel="Matern-5/2", d=0.3, lib_path=lib) as gp:
+        assert gp.kernel == "matern52"
+    # destroyed: python refuses, and the c side answers invalid handle, twice
+    gp = GaussianProcess(X, Z, d=0.3, lib_path=lib)
+    raw = ctypes.c_void_p(gp.handle.value)
+    gp.destroy()
+    gp.destroy()
+    try:
+        gp.predict(Xref)
+    except PestppError as e:
+        assert "destroyed" in str(e), str(e)
+    else:
+        raise AssertionError("predict after destroy should raise")
+    cl.pestpp_gp_destroy.argtypes = (ctypes.c_void_p,)
+    assert cl.pestpp_gp_destroy(raw) == PESTPP_INVALID_HANDLE
+    try:
+        gp_local_predict(X, Z, Xref, method=None, lib_path=lib)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("method=None accepted")
+
+
+
 if __name__ == "__main__":
     capi_smoke_test()
+    capi_gp_fixed_hyper_test()
+    capi_gp_mle_test()
+    capi_gp_kernel_scale_test()
+    capi_gp_local_test()
+    capi_gp_errors_test()
     capi_snapshot_roundtrip_test()
     capi_resize_between_queue_and_harvest_test()
     capi_error_reporting_test()
