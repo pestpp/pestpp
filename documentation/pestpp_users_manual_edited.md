@@ -65,13 +65,46 @@ The PEST++ suite is still under active open-source development. Anyone intereste
 
 # <a id='s4' />License
 
-Programs of the PEST++ suite are distributed under the following license. This is the so-called “MIT license”. It is explained at the following site.
+Unless otherwise noted, This project is in the public domain in the United
+States because it contains materials that originally came from the United
+States Geological Survey, an agency of the United States Department of
+Interior. For more information, see the official USGS copyright policy at
+https://www.usgs.gov/information-policies-and-instructions/copyrights-and-credits
 
-<https://opensource.org/licenses/MIT>
+Additionally, we waive copyright and related rights in the work
+worldwide through the CC0 1.0 Universal public domain dedication.
 
-Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
 
-The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
+**CC0 1.0 Universal Summary**
+
+
+This is a human-readable summary of the
+[Legal Code (read the full text)](https://creativecommons.org/publicdomain/zero/1.0/legalcode).
+
+
+**No Copyright**
+
+The person who associated a work with this deed has dedicated the work to
+the public domain by waiving all of his or her rights to the work worldwide
+under copyright law, including all related and neighboring rights, to the
+extent allowed by law.
+
+You can copy, modify, distribute and perform the work, even for commercial
+purposes, all without asking permission.
+
+
+**Other Information**
+
+In no way are the patent or trademark rights of any person affected by CC0,
+nor are the rights that other persons may have in the work or in how the
+work is used, such as publicity or privacy rights.
+
+Unless expressly stated otherwise, the person who associated a work with
+this deed makes no warranties about the work, and disclaims liability for
+all uses of the work, to the fullest extent permitted by applicable law.
+When using or citing the work, you should not imply endorsement by the
+author or the affirmer.
+
 
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
@@ -2307,21 +2340,21 @@ Table 4.2 lists control variables that are common to several programs of the PES
 
 | Variable | Type | Role |
 |---|---|---|
-| *check_tplins(true)* | Boolean | If *true*, check that parameters and observations cited in the PEST control file agree with the template and instruction files at start-up (see section 4.5). |
-| *forgive_unknown_args(false)* | Boolean | If *true*, unrecognised or unused “++” arguments (or keywords) are reported but do not stop the run. |
-| *random_seed(358183147)* | integer | Seed for the random number generator. Also accepted as *rand_seed*. |
-| *tie_by_group(false)* | Boolean | Tie all adjustable parameters in a group to a single member of that group (see section 4.9.3). |
-| *enforce_tied_bounds(false)* | Boolean | Enforce parameter bounds on tied parameters (see section 3.1). |
-| *par_sigma_range(4.0)* | real | Difference between a parameter’s upper and lower bounds, expressed in standard deviations, when the prior parameter covariance matrix is built from bounds. |
-| *ensemble_output_precision(20)* | integer | Number of significant digits written to ASCII ensemble files. |
-| *save_dense(false)* | Boolean | Write binary ensembles in dense format (*.bin* extension). Applies only if *save_binary* is *true*. |
-| *fill_tpl_zeros(false)* | Boolean | Pad numbers written to template-file parameter spaces with leading zeros (see section 2.3). |
-| *tpl_force_decimal(false)* | Boolean | Write decimal rather than scientific notation to template-file parameter spaces. |
 | *additional_ins_delimiters* | text | Characters to be treated as additional delimiters when instruction files are processed. |
-| *num_tpl_ins_threads(1)* | integer | Number of threads used to process template and instruction files (see section 5.3.5.10). |
+| *check_tplins(true)* | Boolean | If *true*, check that parameters and observations cited in the PEST control file agree with the template and instruction files at start-up (see section 4.5). |
+| *enforce_tied_bounds(false)* | Boolean | Enforce parameter bounds on tied parameters (see section 3.1). |
+| *ensemble_output_precision(20)* | integer | Number of significant digits written to ASCII ensemble files. |
+| *fill_tpl_zeros(false)* | Boolean | Pad numbers written to template-file parameter spaces with leading zeros (see section 2.3). |
+| *forgive_unknown_args(false)* | Boolean | If *true*, unrecognised or unused “++” arguments (or keywords) are reported but do not stop the run. |
 | *max_run_fail(3)* | integer | Maximum number of attempts at a model run, and of concurrent runs of the same parameter set (see section 5.3.5.5). |
-| *save_all_runs(false)* | Boolean | Retain every model run in *case.allruns.rns* (see section 5.3.5.19). |
+| *num_tpl_ins_threads(1)* | integer | Number of threads used to process template and instruction files (see section 5.3.5.10). |
 | *overdue_resched_fac(1.15)*, *overdue_giveup_fac(100)*, *overdue_giveup_minutes(1.0E+30)* | real | Control rescheduling and abandonment of overdue model runs (see sections 5.3.5.2 to 5.3.5.4). |
+| *par_sigma_range(4.0)* | real | Difference between a parameter’s upper and lower bounds, expressed in standard deviations, when the prior parameter covariance matrix is built from bounds. |
+| *random_seed(358183147)* | integer | Seed for the random number generator. Also accepted as *rand_seed*. |
+| *save_all_runs(false)* | Boolean | Retain every model run in *case.allruns.rns* (see section 5.3.5.19). |
+| *save_dense(false)* | Boolean | Write binary ensembles in dense format (*.bin* extension). Applies only if *save_binary* is *true*. |
+| *tie_by_group(false)* | Boolean | Tie all adjustable parameters in a group to a single member of that group (see section 4.9.3). |
+| *tpl_force_decimal(false)* | Boolean | Write decimal rather than scientific notation to template-file parameter spaces. |
 
 Table 4.2. General PEST++ control variables.
 
@@ -2900,9 +2933,9 @@ The IREGADJ variable supplied in the “regularisation” section of a PEST cont
 
 For a particular observation or prior information equation (let us specify its index as *j*), the “composite observation sensitivity” is defined as
 
-cso<sub>j</sub> = ((Q<sup>0.5</sup>JJ<sup>T</sup>Q<sup>0.5</sup>)<sup>0.5</sup>)<sub>j</sub>/m. (6.9)
+cso<sub>j</sub> = ((Q<sup>0.5</sup>JJ<sup>T</sup>Q<sup>0.5</sup>)<sup>0.5</sup>)<sub>j</sub>/m. (6.8)
 
-where *m* is the number of adjustable parameters featured in the PEST control file. Equation 6.9 specifies that the composite sensitivity of observation *j* is the magnitude of the *j*<sup>th</sup> row of the Jacobian matrix multiplied by the weight associated with that observation; this magnitude is then divided by the number of adjustable parameters. It is thus a measure of the sensitivity of the model output corresponding to that observation to all parameters involved in the inversion process. The total composite observation sensitivity of a particular regularisation group can be calculated by summing the composite sensitivities of all observations or prior information equations that comprise the group.
+where *m* is the number of adjustable parameters featured in the PEST control file. Equation 6.8 specifies that the composite sensitivity of observation *j* is the magnitude of the *j*<sup>th</sup> row of the Jacobian matrix multiplied by the weight associated with that observation; this magnitude is then divided by the number of adjustable parameters. It is thus a measure of the sensitivity of the model output corresponding to that observation to all parameters involved in the inversion process. The total composite observation sensitivity of a particular regularisation group can be calculated by summing the composite sensitivities of all observations or prior information equations that comprise the group.
 
 If IREGADJ is set to 1, PESTPP-GLM multiplies the weights pertaining to all members of each regularisation group by a group-specific factor. This factor is chosen so that, after this operation has been performed, the total composite sensitivities of all regularisation groups are the same.
 
@@ -2956,41 +2989,41 @@ In order to simplify the following equations, it is assumed that regularisation 
 
 If the Marquardt lambda is ignored, equation 6.5 becomes
 
-<u>k</u> = (Z<sup>t</sup>QZ)<sup>-1</sup>Z<sup>t</sup>Qh (6.10)
+<u>k</u> = (Z<sup>t</sup>QZ)<sup>-1</sup>Z<sup>t</sup>Qh (6.9)
 
-This equation cannot be employed if an inverse problem is nonunique, or borders on nonuniqueness despite inclusion of Tikhonov regularisation. Under these circumstances Z<sup>t</sup>QZ is a singular or near-singular matrix. As such, it cannot be inverted, or can be inverted only with a high potential for numerical error. Attempts to solve an inverse problem through direct use of equation 6.10 under these circumstances can lead to numerical instability at best, and cessation of progress of the inversion process at worst. However, while these problems may afflict PEST if using its default solver (that has been in place since its inception), they will never afflict programs of the PEST++ suite. This is because they employ singular value decomposition (or methods closely related to it) for solution of the inverse problem.
+This equation cannot be employed if an inverse problem is nonunique, or borders on nonuniqueness despite inclusion of Tikhonov regularisation. Under these circumstances Z<sup>t</sup>QZ is a singular or near-singular matrix. As such, it cannot be inverted, or can be inverted only with a high potential for numerical error. Attempts to solve an inverse problem through direct use of equation 6.9 under these circumstances can lead to numerical instability at best, and cessation of progress of the inversion process at worst. However, while these problems may afflict PEST if using its default solver (that has been in place since its inception), they will never afflict programs of the PEST++ suite. This is because they employ singular value decomposition (or methods closely related to it) for solution of the inverse problem.
 
 A matrix has a null space if there exists at least one non-zero vector δk for which
 
-0 = Zδk (6.11)
+0 = Zδk (6.10)
 
-By combining equations 6.10 to 6.11, it is readily apparent that the existence of a null space promulgates nonuniqueness of solution of an inverse problem; if <u>k</u> is a solution to that problem, then so is <u>k</u>+δk.
+By combining equations 6.9 to 6.10, it is readily apparent that the existence of a null space promulgates nonuniqueness of solution of an inverse problem; if <u>k</u> is a solution to that problem, then so is <u>k</u>+δk.
 
 Like any matrix, the matrix Q<sup>½</sup>Z can, through singular value decomposition, be expressed as
 
-Q<sup>½</sup>Z = USV<sup>t</sup> (6.12)
+Q<sup>½</sup>Z = USV<sup>t</sup> (6.11)
 
-For convenience of the following discussion, let us suppose that Q<sup>½</sup>Z has more columns than rows. It will definitely have a null space under these circumstances. Equation 6.12 can then be expanded as
+For convenience of the following discussion, let us suppose that Q<sup>½</sup>Z has more columns than rows. It will definitely have a null space under these circumstances. Equation 6.11 can then be expanded as
 
-Q<sup>½</sup>Z = US<sub>1</sub>V<sup>t</sup><sub>1</sub> + US<sub>2</sub>V<sup>t</sup><sub>2</sub> (6.13)
+Q<sup>½</sup>Z = US<sub>1</sub>V<sup>t</sup><sub>1</sub> + US<sub>2</sub>V<sup>t</sup><sub>2</sub> (6.12)
 
 where S<sub>1</sub> contains only positive singular values and S<sub>2</sub> contains singular values which are zero or near-zero. The columns of V<sub>2</sub> then span the (effective) null space of Q<sup>½</sup>Z while the columns of V<sub>1</sub> span its orthogonal complement which we describe herein as “the solution space”.
 
 A unique solution of minimum error variance to the inverse problem posed by equation 6.1 can then be calculated as
 
-<u>k</u> = V<sub>1</sub>S<sup>-1</sup><sub>1</sub>U<sup>t</sup> Q<sup>½</sup>h (6.14)
+<u>k</u> = V<sub>1</sub>S<sup>-1</sup><sub>1</sub>U<sup>t</sup> Q<sup>½</sup>h (6.13)
 
-Numerical stability of the solution process implemented through equation 6.14 is guaranteed because the only matrix that needs to be inverted is S<sub>1</sub>; this has positive-valued diagonal entries and zero-valued off-diagonal entries.
+Numerical stability of the solution process implemented through equation 6.13 is guaranteed because the only matrix that needs to be inverted is S<sub>1</sub>; this has positive-valued diagonal entries and zero-valued off-diagonal entries.
 
-It is easy to show that singular value decomposition of Z<sup>t</sup>QZ of equation 6.10 leads to
+It is easy to show that singular value decomposition of Z<sup>t</sup>QZ of equation 6.9 leads to
 
-Z<sup>t</sup>QZ = VS<sup>2</sup>V<sup>t</sup> (6.15)
+Z<sup>t</sup>QZ = VS<sup>2</sup>V<sup>t</sup> (6.14)
 
-where V and S in equation 6.15 are the same as those of equation 6.12. The same solution <u>k</u> to the inverse problem as that obtained through equation 6.14 can then be calculated as
+where V and S in equation 6.14 are the same as those of equation 6.11. The same solution <u>k</u> to the inverse problem as that obtained through equation 6.13 can then be calculated as
 
-<u>k</u> = (V<sub>1</sub>S<sup>-2</sup><sub>1</sub>V<sup>t</sup><sub>1</sub>)Z<sup>t</sup>Qh (6.16)
+<u>k</u> = (V<sub>1</sub>S<sup>-2</sup><sub>1</sub>V<sup>t</sup><sub>1</sub>)Z<sup>t</sup>Qh (6.15)
 
-Like the solution calculated using equation 6.14, the solution to the inverse problem calculated using 6.16 is numerically stable regardless of the ill-posedness of the inverse problem. This is because the solution is restricted to the orthogonal complement of the null space of Q<sup>½</sup>Z, and because no singular or near-singular matrices need to be inverted in obtaining this solution. While the solution is not unique, it is of minimised error variance. See Doherty (2015) for details.
+Like the solution calculated using equation 6.13, the solution to the inverse problem calculated using 6.15 is numerically stable regardless of the ill-posedness of the inverse problem. This is because the solution is restricted to the orthogonal complement of the null space of Q<sup>½</sup>Z, and because no singular or near-singular matrices need to be inverted in obtaining this solution. While the solution is not unique, it is of minimised error variance. See Doherty (2015) for details.
 
 As stated above, PESTPP-GLM uses singular value decomposition, or variants thereof, to solve the inverse problem that is defined through the PEST control file with which it is provided. However, only one of the above options is available: singular value decomposition is undertaken only on Z<sup>t</sup>QZ. (Actually, although not discussed in the present sub-section, the Marquardt lambda is included in these matrices before they are decomposed in order to enhance inversion performance in nonlinear contexts.)
 
@@ -3070,7 +3103,7 @@ The *der_forgive* control variable can be used to govern PESTPP’s behaviour un
 
 PESTPP-GLM records composite parameter sensitivities in a file named *case.sen* where *case* is the filename base of the PEST control file. These are recorded during each iteration of the inversion process. Two composite parameter sensitivities are recorded. The first is the *csp* statistic of Doherty (2015), calculated using the equation
 
-csp<sub>j</sub>= ((J<sup>T</sup>QJ)<sup>0.5</sup>)<sub>j</sub>/n (6.17)
+csp<sub>j</sub>= ((J<sup>T</sup>QJ)<sup>0.5</sup>)<sub>j</sub>/n (6.16)
 
 where J is the Jacobian matrix, Q is the weight matrix and *n* is the number of non-zero-weighted observations. PESTPP-GLM also records the composite scaled sensitivity of Hill and Tiedeman (2007) in this same file; see that text for details of its computation. Where regularisation is employed in the inversion process, two sets of these two composite sensitivities are calculated. Regularisation observations and prior information equations are included in one of them, while these are excluded from the other. Where they are included, the weights applied to regularisation are multiplied by the current regularisation weight factor.
 
@@ -3137,40 +3170,40 @@ When PESTPP-GLM undertakes gradient based inversion, the NOPTMAX, PHIREDSTP, NPH
 
 If the PEST control file on which the inversion process is based contains a “singular value decomposition” section, then the variables MAXSING and EIGTHRESH that appear in this section determine the singular value truncation point. If no “singular value decomposition” section is present in the PEST control file, then the default value for MAXSING is the number of adjustable parameters featured in the PEST control file; the default value for EIGTHRESH is 1.0E-7.
 
-### <a id='s10-2-3' />6.3.3 PEST++ Control Variables
+### <a id='s10-2-3' />6.3.3 PESTPP-GLM Control Variables
 
 Table 6.2 lists PEST++ control variables. All of these are optional. If a variable is not supplied, a default value is used. The default is shown in parentheses after the name of each variable. Variables are grouped in approximate accordance with their roles. Variables discussed in section 5.3.5 that control parallel run management are not listed in Table 6.2.
 
 | Variable                    | Type               | Role                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 |---------------------------------|------------------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| *jac_scale(true)* | Boolean | Scale parameters by their sensitivities when calculating parameter upgrades. This can increase numerical precision but can also increase computation time. |
-| *svd_pack(bdcsvd)* | text | The package used to undertake singular value decomposition of the J<sup>t</sup>QJ matrix (modified to include the Marquardt lambda and regularisation). Options are “eigen”, “bdcsvd” and “redsvd”. |
-| *lambdas(0.1,1,10,100,1000)* | real | Values for the Marquardt lambda used in calculation of parameter upgrades. If supplied, these values are used as given in all iterations. If not supplied, the default list is shifted by a factor of 10 towards the previous iteration’s best lambda when that lambda is an end member of the list. |
-| *lambda_scale_fac(0.75,1.0,1.1)* | real | Factors used to scale each parameter upgrade vector calculated using a different value of lambda. This results in a line search along each upgrade vector direction. The number of tested parameter upgrades (and hence model runs) is equal to the number of lambdas times the number of scaling factors. Set *lambda_scale_fac* to 1.0 to disable the line search. |
 | *base_jacobian* | text | The name of a JCO or JCB file. The Jacobian matrix in this file is used for the first iteration of the inversion process. |
-| *hotstart_resfile* | text | The name of a residuals file from a previous PESTPP-GLM run. PESTPP-GLM treats the model outputs in this file as those corresponding to initial parameter values, and uses them instead of undertaking the initial model run. |
-| *uncertainty(true)* | Boolean | Activate or deactivate FOSM-based parameter and (optionally) forecast uncertainty estimation. |
-| *parcov* | text | The name of a JCO, JCB, UNC or COV file from which the prior parameter covariance matrix used in FOSM analysis is read. |
-| *par_sigma_range(4.0)* | real | The number of standard deviations spanned by the difference between a parameter’s upper and lower bounds. PEST++ calculates standard deviation for parameters by dividing the difference between the upper and lower bound by this value.|
-| *forecasts* | text | The names of one or more observations in the “observation data” section of the PEST control file, or the name of a file listing them. These are treated as predictions in FOSM predictive uncertainty analysis. Also accepted as *predictions*. |
-| *glm_num_reals(0)* | integer | Number of parameter realisations to draw from the posterior parameter distribution (using final, estimated parameter values as the parameter mean vector, and the FOSM-based posterior covariance matrix). The model is run once for each realisation. The resulting observation ensemble is saved in a CSV file named *case.N.post.obsen.csv* and the parameter ensemble in *case.N.post.paren.csv*. |
-| *save_binary(false)* | Boolean | Save parameter and observation ensembles in binary format. If *true*, the ensembles are saved in files named *case.N.post.paren.jcb* and *case.N.post.obsen.jcb*. |
-| *tie_by_group(false)* | Boolean | Tie all adjustable parameters by group designation; all user-supplied parameter tied-parent relationships are preserved. The effective number of adjustable parameters thus becomes the number of parameter groups (which contain at least one adjustable parameter) plus the number of parameters that have others tied to them. |
-| *iteration_summary(true)* | Boolean | Activate or deactivate writing of CSV files summarising parameters (*case.ipar*), objective functions (*case.iobj*), sensitivities (*case.isen*) and parameter-to-run-id mapping (*case.rid*). The trial parameter upgrade file (*case.upg.csv*) is written regardless. |
 | *der_forgive(true)* | Boolean | If *true*, a model run failure during calculation of finite-difference derivatives with respect to a parameter freezes that parameter at its current value for the remainder of the iteration. If *false*, PESTPP-GLM terminates execution with an appropriate message. |
 | *enforce_tied_bounds(false)* | Boolean | Enforce parameter bounds on tied parameters. |
-| *glm_accept_mc_phi(false)* | Boolean | Accept the lowest-phi FOSM-based realisation at each base iteration if its phi is lower than the lambda-testing phi. |
-| *random_seed(358183147)* | unsigned integer | Seed for the random number generator. Used for FOSM-based Monte Carlo. Also accepted as *rand_seed*. |
-| *glm_iter_mc(false)* | Boolean | Undertake FOSM-based posterior Monte Carlo during each iteration. If *false*, Monte Carlo is undertaken only after the iterations are complete (depending on the *glm_num_reals* and *uncertainty* flags). |
 | *ensemble_output_precision(20)* | integer | Number of significant digits to use in ASCII format ensemble files. |
-| *glm_normal_form(diag)*           | text | The form of the normal matrix to use. Can be “ident” (identity matrix lambda scaling), “diag” (use the diagonal of X<sup>t</sup>QX for lambda scaling), “prior” (scale with the inverse of the prior parameter covariance matrix), or "HP" (similar to diag but attempts to more closely resemble the exact normal matrix scaling formula from PEST_HP), or "jacobi" (Marquardt's scaling: the damping term is λ·diag(X<sup>t</sup>QX), so each parameter is damped in proportion to its own sensitivity, whereas "diag" applies the same λ to every parameter in parameter units. The scaling 1/sqrt(diag(X<sup>t</sup>QX)) is computed directly, without an additional singular value decomposition, so it is not affected by ill-conditioning of X<sup>t</sup>QX, and the result does not depend on parameter units. Parameters with zero or negligible relative sensitivity are held fixed for the upgrade, and an upgrade that would move any log-transformed parameter more than ten decades is scaled down before the usual change limits apply. Because the least sensitive parameters receive the least damping, this form relies on RELPARMAX and FACPARMAX more than "diag" does and can spend the allowed step on poorly informed parameters. Results are problem dependent: it is most useful where parameter units or sensitivities span many orders of magnitude, and on well-scaled problems it is often no better than "diag"). |
+| *forecasts()* | text | The names of one or more observations in the “observation data” section of the PEST control file, or the name of a file listing them. These are treated as predictions in FOSM predictive uncertainty analysis. Also accepted as *predictions*. |
+| *glm_accept_mc_phi(false)* | Boolean | Accept the lowest-phi FOSM-based realisation at each base iteration if its phi is lower than the lambda-testing phi. |
 | *glm_hp_lambdas(false)* | Boolean | Override normal GLM lambda determination with PEST_HP-style lambdas and lambda scale factors. |
-| *glm_panther_lambdas(false)* | Boolean | Add lambdas and lambda scale factors to, or remove them from, *lambdas* and *lambda_scale_fac* as needed to match the number of agents currently connected to PANTHER. *glm_hp_lambdas* overrides this option if both are *true*. Has no effect in serial. |
 | *glm_irls_eps(-1.0)*                | real                 | If greater than zero, activates L1 (iteratively reweighted least squares) regularisation: after every iteration each regularisation prior information equation is reweighted as w = w<sup>0</sup>/sqrt(max(\|r\|, glm_irls_eps)), where r is its residual. The value is the floor on the residual, in residual units. Requires PESTMODE regularisation and weighted prior information in a regularisation group. Experimental; see section 6.2.3.1. |
-| *glm_irls_start_iter(1)*            | integer                | The first iteration after which IRLS reweighting is applied; earlier iterations use the control file weights unchanged. Only used if *glm_irls_eps* is greater than zero. |
 | *glm_irls_max_dev(-1)*            | integer                | If zero or greater, the IRLS residual floor is solved for at each reweighting so that at most this many prior information equations sit above it (the deviations that get the L1 treatment); *glm_irls_eps* then acts as the minimum floor. Negative (the default) leaves the floor at *glm_irls_eps*. Only used if *glm_irls_eps* is greater than zero. Experimental; see section 6.2.3.1. |
-| *reg_use_achievable_target(true)*           | Boolean | Allow PESTPP-GLM to relax the target measurement objective function for an iteration when the measurement objective function has stalled and FRACPHIM, rather than PHIMLIM, is setting that target. See section 6.2.2. |
+| *glm_irls_start_iter(1)*            | integer                | The first iteration after which IRLS reweighting is applied; earlier iterations use the control file weights unchanged. Only used if *glm_irls_eps* is greater than zero. |
+| *glm_iter_mc(false)* | Boolean | Undertake FOSM-based posterior Monte Carlo during each iteration. If *false*, Monte Carlo is undertaken only after the iterations are complete (depending on the *glm_num_reals* and *uncertainty* flags). |
+| *glm_normal_form(diag)*           | text | The form of the normal matrix to use. Can be “ident” (identity matrix lambda scaling), “diag” (use the diagonal of X<sup>t</sup>QX for lambda scaling), “prior” (scale with the inverse of the prior parameter covariance matrix), or "HP" (similar to diag but attempts to more closely resemble the exact normal matrix scaling formula from PEST_HP), or "jacobi" (Marquardt's scaling: the damping term is λ·diag(X<sup>t</sup>QX), so each parameter is damped in proportion to its own sensitivity, whereas "diag" applies the same λ to every parameter in parameter units. The scaling 1/sqrt(diag(X<sup>t</sup>QX)) is computed directly, without an additional singular value decomposition, so it is not affected by ill-conditioning of X<sup>t</sup>QX, and the result does not depend on parameter units. Parameters with zero or negligible relative sensitivity are held fixed for the upgrade, and an upgrade that would move any log-transformed parameter more than ten decades is scaled down before the usual change limits apply. Because the least sensitive parameters receive the least damping, this form relies on RELPARMAX and FACPARMAX more than "diag" does and can spend the allowed step on poorly informed parameters. Results are problem dependent: it is most useful where parameter units or sensitivities span many orders of magnitude, and on well-scaled problems it is often no better than "diag"). |
+| *glm_num_reals(0)* | integer | Number of parameter realisations to draw from the posterior parameter distribution (using final, estimated parameter values as the parameter mean vector, and the FOSM-based posterior covariance matrix). The model is run once for each realisation. The resulting observation ensemble is saved in a CSV file named *case.N.post.obsen.csv* and the parameter ensemble in *case.N.post.paren.csv*. |
+| *glm_panther_lambdas(false)* | Boolean | Add lambdas and lambda scale factors to, or remove them from, *lambdas* and *lambda_scale_fac* as needed to match the number of agents currently connected to PANTHER. *glm_hp_lambdas* overrides this option if both are *true*. Has no effect in serial. |
+| *hotstart_resfile* | text | The name of a residuals file from a previous PESTPP-GLM run. PESTPP-GLM treats the model outputs in this file as those corresponding to initial parameter values, and uses them instead of undertaking the initial model run. |
+| *iteration_summary(true)* | Boolean | Activate or deactivate writing of CSV files summarising parameters (*case.ipar*), objective functions (*case.iobj*), sensitivities (*case.isen*) and parameter-to-run-id mapping (*case.rid*). The trial parameter upgrade file (*case.upg.csv*) is written regardless. |
+| *jac_scale(true)* | Boolean | Scale parameters by their sensitivities when calculating parameter upgrades. This can increase numerical precision but can also increase computation time. |
+| *lambda_scale_fac(0.75,1.0,1.1)* | real | Factors used to scale each parameter upgrade vector calculated using a different value of lambda. This results in a line search along each upgrade vector direction. The number of tested parameter upgrades (and hence model runs) is equal to the number of lambdas times the number of scaling factors. Set *lambda_scale_fac* to 1.0 to disable the line search. |
+| *lambdas(0.1,1,10,100,1000)* | real | Values for the Marquardt lambda used in calculation of parameter upgrades. If supplied, these values are used as given in all iterations. If not supplied, the default list is shifted by a factor of 10 towards the previous iteration’s best lambda when that lambda is an end member of the list. |
 | *max_reg_iter(20)*           | integer                | The maximum number of iterations of the numerical procedure that finds the regularisation weight factor for an iteration. See section 4.16. |
+| *par_sigma_range(4.0)* | real | The number of standard deviations spanned by the difference between a parameter’s upper and lower bounds. PEST++ calculates standard deviation for parameters by dividing the difference between the upper and lower bound by this value.|
+| *parcov* | text | The name of a JCO, JCB, UNC or COV file from which the prior parameter covariance matrix used in FOSM analysis is read. |
+| *random_seed(358183147)* | unsigned integer | Seed for the random number generator. Used for FOSM-based Monte Carlo. Also accepted as *rand_seed*. |
+| *reg_use_achievable_target(true)*           | Boolean | Allow PESTPP-GLM to relax the target measurement objective function for an iteration when the measurement objective function has stalled and FRACPHIM, rather than PHIMLIM, is setting that target. See section 6.2.2. |
+| *save_binary(false)* | Boolean | Save parameter and observation ensembles in binary format. If *true*, the ensembles are saved in files named *case.N.post.paren.jcb* and *case.N.post.obsen.jcb*. |
+| *svd_pack(bdcsvd)* | text | The package used to undertake singular value decomposition of the J<sup>t</sup>QJ matrix (modified to include the Marquardt lambda and regularisation). Options are “eigen”, “bdcsvd” and “redsvd”. |
+| *tie_by_group(false)* | Boolean | Tie all adjustable parameters by group designation; all user-supplied parameter tied-parent relationships are preserved. The effective number of adjustable parameters thus becomes the number of parameter groups (which contain at least one adjustable parameter) plus the number of parameters that have others tied to them. |
+| *uncertainty(true)* | Boolean | Activate or deactivate FOSM-based parameter and (optionally) forecast uncertainty estimation. |
 
 Table 6.2. PESTPP-GLM control variables. Variables which control parallel run management can be supplied in addition to these. See section 5.3.5.
 
@@ -3246,14 +3279,14 @@ PEST++ variables which control the operation of the Method of Morris are listed 
 
 | Variable                 | Type         | Role                                                                                                                                                                                                                                                                                                                                |
 |------------------------------|------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| *enforce_tied_bounds(false)* | Boolean          | Enforce parameter bounds on any tied parameters. |
 | *gsa_method(morris)*         | text             | The method used. Options are “morris” and “sobol”.                                                                                                                                                                                                                                                                                                       |
-| *random_seed(358183147)*       | unsigned integer | Seed for the random number generator. Also accepted as *rand_seed*. |
-| *gsa_morris_r(4)*            | integer          | Sample size. The number of times that an elementary effect is computed for each parameter. That is, the number of sequences of *m* model runs undertaken by PESTPP-SEN, where *m* is the number of adjustable parameters featured in the PEST control file.                                                                             |
-| *gsa_morris_p(4)*            | integer          | The number of levels employed to grid the interval \[0,1\] associated with each transformed parameter. The number of intervals into which \[0, 1\] is therefore subdivided is *p*-1.                                                                                                                                                    |
 | *gsa_morris_delta*         | real             | Δ of equation 7.2. The default is *p*/\[2(*p*-1)\]. The value supplied must be a multiple of 1/\[2(*p*-1)\]. This is not checked, so users must take care when supplying this variable.                                                                                                       |
 | *gsa_morris_obs_sen(true)*   | Boolean          | If *false*, PESTPP-SEN computes parameter sensitivities for the objective function only. If *true*, it also computes parameter sensitivities for each model output corresponding to observations in the “observation data” section of the PEST control file. |
+| *gsa_morris_p(4)*            | integer          | The number of levels employed to grid the interval \[0,1\] associated with each transformed parameter. The number of intervals into which \[0, 1\] is therefore subdivided is *p*-1.                                                                                                                                                    |
+| *gsa_morris_r(4)*            | integer          | Sample size. The number of times that an elementary effect is computed for each parameter. That is, the number of sequences of *m* model runs undertaken by PESTPP-SEN, where *m* is the number of adjustable parameters featured in the PEST control file.                                                                             |
+| *random_seed(358183147)*       | unsigned integer | Seed for the random number generator. Also accepted as *rand_seed*. |
 | *tie_by_group(false)*        | Boolean          | Tie all adjustable parameters together within each parameter group. Initial parameter ratios are maintained as parameters are adjusted. Parameters that are already tied, or that have parameters tied to them, are not affected. |
-| *enforce_tied_bounds(false)* | Boolean          | Enforce parameter bounds on any tied parameters. |
 
 Table 7.1. Variables used by PESTPP-SEN to control the operation of the Method of Morris.
 
@@ -3312,12 +3345,12 @@ PEST++ variables which control the operation of the Method of Sobol are listed i
 
 | Variable     | Type         | Role                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 |------------------------|------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| *gsa_method(morris)*    | text             | Select “sobol” to implement Method of Sobol.                                                                                                                                                                                                                                                                                                                                                                                                                                       |
-| *random_seed(358183147)* | unsigned integer | Seed for the random number generator. Also accepted as *rand_seed*. |
-| *gsa_sobol_samples(4)* | integer          | The number of samples to use in computing variances. Two series of parameter samples are used, and the model is also run once per adjustable parameter for each sample, so the number of model runs is this number multiplied by (*m* + 2), where *m* is the number of adjustable parameters. See Saltelli et al (2008) for details.                                                                                                                                                                                                                                                                  |
-| *gsa_sobol_par_dist(unif)* | text             | Whether parameter samples are drawn from a uniform or normal distribution. Values are “unif” or “norm” respectively. In the latter case, samples are centred on parameter values provided in the PEST control file, while the standard deviation is a quarter of the difference between a parameter’s upper and lower bounds. Log-uniform and log-normal distributions are used for parameters that are log-transformed in the PEST control file. |
-| *tie_by_group(false)*  | Boolean          | Tie all adjustable parameters together within each parameter group. Initial parameter ratios are maintained as parameters are adjusted. Parameters that are already tied, or that have parameters tied to them, are not affected. |
 | *enforce_tied_bounds(false)* | Boolean    | Enforce parameter bounds on any tied parameters. |
+| *gsa_method(morris)*    | text             | Select “sobol” to implement Method of Sobol.                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| *gsa_sobol_par_dist(unif)* | text             | Whether parameter samples are drawn from a uniform or normal distribution. Values are “unif” or “norm” respectively. In the latter case, samples are centred on parameter values provided in the PEST control file, while the standard deviation is a quarter of the difference between a parameter’s upper and lower bounds. Log-uniform and log-normal distributions are used for parameters that are log-transformed in the PEST control file. |
+| *gsa_sobol_samples(4)* | integer          | The number of samples to use in computing variances. Two series of parameter samples are used, and the model is also run once per adjustable parameter for each sample, so the number of model runs is this number multiplied by (*m* + 2), where *m* is the number of adjustable parameters. See Saltelli et al (2008) for details.                                                                                                                                                                                                                                                                  |
+| *random_seed(358183147)* | unsigned integer | Seed for the random number generator. Also accepted as *rand_seed*. |
+| *tie_by_group(false)*  | Boolean          | Tie all adjustable parameters together within each parameter group. Initial parameter ratios are maintained as parameters are adjusted. Parameters that are already tied, or that have parameters tied to them, are not affected. |
 
 Table 7.2. Variables used by PESTPP-SEN to control the operation of the Method of Sobol.
 
@@ -3369,7 +3402,7 @@ PESTPP-OPT not only solves a constrained optimisation problem. It solves a const
 
 PESTPP-OPT offers three ways to incorporate uncertainty in model-based constraints: supplying constraint weights in the PEST control file as standard deviations, using “stack-based” constraint uncertainty, and using linear methods.
 
-The simplest way to use chance constraints is to supply the standard deviations of model-based constraints as their weights. These standard deviations could have been calculated through the use of pyEMU or the PREDUNC suite and then transferred to the control file. Or these weights could have been calculated empirically from a Monte Carlo analysis. This option is activated by setting *opt_std_weights* to *true*.
+The simplest way to use chance constraints is to supply the standard deviations of model-based constraints as their weights. These standard deviations could have been calculated through the use of pyEMU or the PREDUNC suite and then transferred to the control file. Or these weights could have been calculated empirically from a Monte Carlo analysis. This option is activated by setting *opt_std_weights* to *true*. When *opt_std_weights* is *true*, the weights directly represent standard deviation rather then the reciprocal in contrast with weights used for history matching with PESTPP-GLM, PESTPP-DA, and PESTPP-IES.
 
 The linear-analysis form of chance constraints use the same methods that are available through PESTPP-GLM (if the *uncertainty* control variable is set to *true*), PyEMU and the PEST PREDUNC utilities. These are also referred to as “first order second moment”, or FOSM, methods. FOSM methods require user-characterisation of prior parameter uncertainty, user-characterisation of measurement noise associated with the calibration dataset, a Jacobian matrix that provides sensitivities of model outputs used in the calibration process to adjustable parameters, and the sensitivities of pertinent model predictions (i.e., the predictions to which chance constraints will be applied during the optimisation process) to parameters used by the model. If asked to do so, PESTPP-OPT can calculate these sensitivities itself. Optionally, it can deduce prior parameter uncertainties from parameter bounds supplied in a PEST control file and also through the use of a \* *parameter data external* section with *standard_deviation* column specified in the external parameter data file(s). It calculates measurement noise from the values of observation weights that appear in this same PEST control file, or, optionally, from an *\* observation data external* section with a *standard_deviation* column specified in the external observation data file(s).
 
@@ -3638,31 +3671,31 @@ Special consideration should be given to the DERINC parameter group value. The d
 
 | Variable                    | Type | Role                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 |---------------------------------|----------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| *opt_dec_var_groups*          | text     | Comma-delimited string identifying which parameter groups are to be treated as decision variables. If not supplied, all adjustable parameters are treated as decision variables.                                                                                                                                                                                                                                                                              |
-| *opt_ext_var_groups* | text     | Comma-delimited string identifying which parameter groups are to be treated as "external" decision variables, that is decision variables that do not influence model outputs and that therefore do not require a finite-difference run of the model to fill the pertinent column of the response matrix.                                                                                                                                                      |
-| *opt_constraint_groups*       | text     | Comma- delimited string identifying which observation and prior information groups are to be treated as constraints. Group names for "less than" constraints must start with "l\_" or “less\_”; group names for "greater than" constraints must start with "g\_" or “greater\_”. If this control variable is omitted, all observation and prior information groups that meet these naming conventions are treated as constraints.                             |
-| *opt_obj_func*                | text     | String identifying the prior information equation or two-column ASCII file that contains coefficients used in formulation of the objective function (see equation 8.4). If this control variable is not supplied, then each decision variable is given a coefficient of 1.0 in formulation of the objective function.                                                                                                                                         |
-| *opt_direction(min)*            | text     | Either "min" or "max". “min” specifies that the objective function be minimised, while “max” specifies that it be maximised.                                                                                                                                                                                                                                                                                                                                  |
-| *opt_risk(0.5)*                 | real     | A number between 0.0 and 1.0. A value of 0.5 signifies risk neutrality. A value of 0.95 seeks a 95% risk averse application of optimisation constraints, while a value of 0.05 seeks a 5% risk tolerant application of optimisation constraints.                                                                                                                                                                                                              |
-| *opt_recalc_chance_every(1)*    | integer  | Number of iterations of the SLP process over which chance constraints are reused. If set to 1, a calibration Jacobian matrix is calculated during every iteration if FOSM-based chance constraints are used, or the stack is re-evaluated if stack-based chance constraints are used. Also accepted as *opt_recalc_fosm_every*. |
-| *opt_chance_schedule*         | text     | A two-column ASCII file of SLP iteration numbers and Boolean flags that sets the iterations in which chances are re-evaluated. Iterations not listed follow *opt_recalc_chance_every*. Chances are always evaluated in the first iteration.                                                                                                                        |
-| *parcov*                      | text     | Provide the name of a JCO, JCB, UNC or COV file from which the prior covariance matrix used in FOSM analysis is read.                                                                                                                                                                                                                                                                                                                                         |
-| *par_sigma_range(4.0)*          | real     | The difference between a parameter’s upper and lower bounds expressed as standard deviations.                                                                                                                                                                                                                                                                                                                                                                 |
-| *opt_iter_tol(0.001)*          | real     | Solution closure criterion applied to objective function and decision variables.                                                                                                                                                                                                                                                                                                                                                                              |
 | *base_jacobian*               | text     | Provide the name of a Jacobian matrix file (with extension *.jco* or *.jcb*). Sensitivities read from this file are used for the first iteration of the constrained optimisation process.                                                                                                                                                                                                                                                                     |
-| *hotstart_resfile*            | text     | The name of a residuals file produced by PESTPP-GLM or PESTPP-OPT. PESTPP-OPT assumes that model output values contained in this file correspond to the values of parameters (including decision variables) listed in the PEST control file. Hence it does not carry out the initial model run.                                                                                                                                                               |
-| *opt_coin_log(true)*            | Boolean  | Flag to record solution information from the optimisation library in *case.coin_log* and to write the linear program of each iteration to an MPS file.                                                                                                                                                                                                                                                                                                                                                                        |
-| *opt_std_weights(false)*        | Boolean  | Flag that identifies constraint weights as standard deviations. If set to *true*, PESTPP-OPT skips FOSM-based constraint uncertainty calculation and uses observation weights directly as standard deviations in the calculation of risk. These standard deviations can be calculated externally via PREDUNC or pyEMU, or can be derived empirically from an ensemble. Setting this flag to true will override all other chance constraint flags and options. |
-| *opt_skip_final(false)*         | Boolean  | Flag to skip the final model run.                                                                                                                                                                                                                                                                                                                                                                                                                             |
-| *tie_by_group(false)*           | Boolean  | Flag to tie all adjustable parameters together within each parameter group. Initial parameter ratios are maintained as parameters are adjusted. Parameters that are designated as already tied, or that have parameters tied to them, are not affected.                                                                                                                                                                                                       |
 | *enforce_tied_bounds(false)*    | Boolean  | Flag to enforce parameter bounds on any tied parameters                                                                                                                                                                                                                                                                                                                                                                                                       |
-| *opt_stack_size(0)*             | integer  | Number of realisations to use in the stack. If positive, stack-based chance constraints are used. If *opt_par_stack* is not supplied, *opt_stack_size* realisations are drawn from the Prior. If *opt_par_stack* is supplied and the stack in that file is larger than *opt_stack_size*, the stack is truncated to *opt_stack_size*. Every stack that is run, or read from *opt_obs_stack*, is checked for runs that sit far from the rest of the stack: for each constraint, a run more than 10 robust standard deviations (1.4826 times the median absolute deviation) from the stack median is flagged. Flagged runs are reported in a warning and listed in *case.<iter>.stack_outliers.csv*, but are still used. This applies to PESTPP-OPT, PESTPP-SQP and PESTPP-MOU.                                                                                                                          |
-| *opt_par_stack*               | text     | File containing a parameter stack. The file extension determines whether the format is CSV or binary (JCB). The stack in this file must contain all adjustable parameters.                                                                                                                                                                                                                                                                                    |
-| *opt_obs_stack*               | text     | File containing an observation stack. The file extension determines whether the format is CSV or binary (JCB). Supplying this file avoids evaluating the stack in the first iteration, and possibly in subsequent iterations depending on the value of *opt_recalc_chance_every*.                                                                                                                                                                              |
+| *hotstart_resfile*            | text     | The name of a residuals file produced by PESTPP-GLM or PESTPP-OPT. PESTPP-OPT assumes that model output values contained in this file correspond to the values of parameters (including decision variables) listed in the PEST control file. Hence it does not carry out the initial model run.                                                                                                                                                               |
+| *opt_chance_schedule*         | text     | A two-column ASCII file of SLP iteration numbers and Boolean flags that sets the iterations in which chances are re-evaluated. Iterations not listed follow *opt_recalc_chance_every*. Chances are always evaluated in the first iteration.                                                                                                                        |
 | *opt_chance_share_dv_weight(0.5)* | real | PESTPP-MOU only, with *opt_chance_points(all)*. A number between 0.0 and 1.0 that sets how members that were not in the last stack evaluation pick the stacked members whose stacks they share. Nearness is a blend of nearness in decision variable space (each decision variable scaled by its bound range) and nearness in simulated constraint/objective space (each scaled by its stack standard deviation). This value is the weight on the decision variable part; 1.0 uses decision variables only, 0.0 uses simulated constraints/objectives only. |
+| *opt_coin_log(true)*            | Boolean  | Flag to record solution information from the optimisation library in *case.coin_log* and to write the linear program of each iteration to an MPS file.                                                                                                                                                                                                                                                                                                                                                                        |
+| *opt_constraint_groups*       | text     | Comma- delimited string identifying which observation and prior information groups are to be treated as constraints. Group names for "less than" constraints must start with "l\_" or “less\_”; group names for "greater than" constraints must start with "g\_" or “greater\_”. If this control variable is omitted, all observation and prior information groups that meet these naming conventions are treated as constraints.                             |
+| *opt_dec_var_groups*          | text     | Comma-delimited string identifying which parameter groups are to be treated as decision variables. If not supplied, all adjustable parameters are treated as decision variables.                                                                                                                                                                                                                                                                              |
+| *opt_direction(min)*            | text     | Either "min" or "max". “min” specifies that the objective function be minimised, while “max” specifies that it be maximised.                                                                                                                                                                                                                                                                                                                                  |
+| *opt_ext_var_groups* | text     | Comma-delimited string identifying which parameter groups are to be treated as "external" decision variables, that is decision variables that do not influence model outputs and that therefore do not require a finite-difference run of the model to fill the pertinent column of the response matrix.                                                                                                                                                      |
 | *opt_include_bnd_pi(true)*      | Boolean  | Augment the prior information constraints with a pair of constraints per decision variable holding it within its bounds. This is what keeps the linear program from being unbounded, so it should only be set to *false* when the bounds are enforced some other way. |
 | *opt_iter_derinc_fac(1.0)*      | real     | Factor by which the DERINC of every decision variable is multiplied after the first SLP iteration, so that response-matrix increments can be tightened as the solution is approached. Must be greater than 0.0 and no greater than 1.0. A value of 1.0 leaves DERINC unchanged. |
+| *opt_iter_tol(0.001)*          | real     | Solution closure criterion applied to objective function and decision variables.                                                                                                                                                                                                                                                                                                                                                                              |
+| *opt_obj_func*                | text     | String identifying the prior information equation or two-column ASCII file that contains coefficients used in formulation of the objective function (see equation 8.4). If this control variable is not supplied, then each decision variable is given a coefficient of 1.0 in formulation of the objective function.                                                                                                                                         |
+| *opt_obs_stack*               | text     | File containing an observation stack. The file extension determines whether the format is CSV or binary (JCB). Supplying this file avoids evaluating the stack in the first iteration, and possibly in subsequent iterations depending on the value of *opt_recalc_chance_every*.                                                                                                                                                                              |
+| *opt_par_stack*               | text     | File containing a parameter stack. The file extension determines whether the format is CSV or binary (JCB). The stack in this file must contain all adjustable parameters.                                                                                                                                                                                                                                                                                    |
+| *opt_recalc_chance_every(1)*    | integer  | Number of iterations of the SLP process over which chance constraints are reused. If set to 1, a calibration Jacobian matrix is calculated during every iteration if FOSM-based chance constraints are used, or the stack is re-evaluated if stack-based chance constraints are used. Also accepted as *opt_recalc_fosm_every*. |
+| *opt_risk(0.5)*                 | real     | A number between 0.0 and 1.0. A value of 0.5 signifies risk neutrality. A value of 0.95 seeks a 95% risk averse application of optimisation constraints, while a value of 0.05 seeks a 5% risk tolerant application of optimisation constraints.                                                                                                                                                                                                              |
+| *opt_skip_final(false)*         | Boolean  | Flag to skip the final model run.                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| *opt_stack_size(0)*             | integer  | Number of realisations to use in the stack. If positive, stack-based chance constraints are used. If *opt_par_stack* is not supplied, *opt_stack_size* realisations are drawn from the Prior. If *opt_par_stack* is supplied and the stack in that file is larger than *opt_stack_size*, the stack is truncated to *opt_stack_size*. Every stack that is run, or read from *opt_obs_stack*, is checked for runs that sit far from the rest of the stack: for each constraint, a run more than 10 robust standard deviations (1.4826 times the median absolute deviation) from the stack median is flagged. Flagged runs are reported in a warning and listed in *case.<iter>.stack_outliers.csv*, but are still used. This applies to PESTPP-OPT, PESTPP-SQP and PESTPP-MOU.                                                                                                                          |
+| *opt_std_weights(false)*        | Boolean  | Flag that identifies constraint weights as standard deviations. If set to *true*, PESTPP-OPT skips FOSM-based constraint uncertainty calculation and uses observation weights directly as standard deviations in the calculation of risk in contrast with weights used for history matching with PESTPP-GLM, PESTPP-DA, and PESTPP-IES. These standard deviations can be calculated externally via PREDUNC or pyEMU, or can be derived empirically from an ensemble. Setting this flag to true will override all other chance constraint flags and options. |
+| *par_sigma_range(4.0)*          | real     | The difference between a parameter’s upper and lower bounds expressed as standard deviations.                                                                                                                                                                                                                                                                                                                                                                 |
+| *parcov*                      | text     | Provide the name of a JCO, JCB, UNC or COV file from which the prior covariance matrix used in FOSM analysis is read.                                                                                                                                                                                                                                                                                                                                         |
 | *random_seed(358183147)*         | unsigned integer  | Seed for the random number generator. Used for drawing the parameter stack when stack-based chance constraints are active. Also accepted as *rand_seed*. |
+| *tie_by_group(false)*           | Boolean  | Flag to tie all adjustable parameters together within each parameter group. Initial parameter ratios are maintained as parameters are adjusted. Parameters that are designated as already tied, or that have parameters tied to them, are not affected.                                                                                                                                                                                                       |
 
 Table 8.2. PESTPP-OPT control variables. Parallel run management variables can be supplied in addition to these. See section 5.3.5.
 
@@ -3756,7 +3789,9 @@ Optionally, users can forego the use of measurement noise realisations through t
 
 Still another option to cope with the need to define weights and noise that are non-commensurate is to employ the *external* control file section format for observation data (e.g., *\* observation data external*) and in the external observation data file(s), supply the column *standard_deviation* as values of expected noise and supply the *weight* column in the external files as the values necessary to form a balanced composite objective function. In this way, PESTPP-IES will generate realisations of observation noise using the covariance matrix implied by the *standard_deviation* entries and will use the weights during the upgrade calculation process and during objective function calculations.
 
-Given the issues that users have encountered with the way noise and weights interact, from version 5.2.10 PESTPP-IES defaults to a no-noise setting (*ies_no_noise* true) unless the user supplies a noise-specific option. These are *ies_no_noise* (with either value), *ies_observation_ensemble*, *obscov*, a *standard_deviation* column in the external observation data, or use of the MDA solver. The reset is echoed to the screen and the run record file.
+Given the issues that users have encountered with the way noise and weights interact, from version 5.2.10 PESTPP-IES defaults to a no-noise setting (*ies_no_noise* true) unless the user supplies a noise-specific option. These are *ies_no_noise* (with either value), *ies_observation_ensemble*, *obscov*, a *standard_deviation* column in the external observation data, or use of the MDA solver. The reset is echoed to the screen and the run record file.  
+
+
 
 ### <a id='s13-1-7' />9.1.7 Regularisation
 
@@ -4290,29 +4325,19 @@ The set of control variables may change with time. Refer to the PEST++ web site 
 </thead>
 <tbody>
 <tr class="odd">
-<td><em>ies_num_reals(50)</em></td>
+<td><em>enforce_tied_bounds(false)</em></td>
+<td>Boolean</td>
+<td>Flag to enforce parameter bounds on any tied parameters. Depending on the ratio between the tied and free parameters, this option can greatly limit parameter changes.</td>
+</tr>
+<tr class="even">
+<td><em>ensemble_output_precision(20)</em></td>
 <td>integer</td>
-<td>The number of realisations to draw in order to form parameter and observation ensembles.</td>
-</tr>
-<tr class="even">
-<td><em>parcov()</em></td>
-<td>text</td>
-<td>The name of a file containing the prior parameter covariance matrix. This can be a parameter uncertainty file (extension <em>.unc</em>), a covariance matrix file (extension <em>.cov</em>) or a binary JCO or JCB file (extension <em>.jco</em> or <em>.jcb</em>).</td>
+<td>Number of significant digits to use in ASCII format ensemble files.</td>
 </tr>
 <tr class="odd">
-<td><em>par_sigma_range(4.0)</em></td>
+<td><em>ies_accept_phi_fac(1.05)</em></td>
 <td>real</td>
-<td>The difference between a parameter’s upper and lower bounds expressed as standard deviations.</td>
-</tr>
-<tr class="even">
-<td><em>ies_parameter_ensemble()</em></td>
-<td>text</td>
-<td>The name of a CSV or JCO/JCB file (recognised by its extension) containing user-supplied parameter realisations comprising the initial (prior) parameter ensemble. If this keyword is omitted, PESTPP-IES generates the initial parameter ensemble itself.</td>
-</tr>
-<tr class="odd">
-<td><em>ies_observation_ensemble()</em></td>
-<td>text</td>
-<td>The name of a CSV or JCO/JCB file (recognised by its extension) containing user-supplied observation plus noise realisations comprising the observation plus noise ensemble. If this keyword is omitted, PESTPP-IES generates the observation plus noise ensemble itself.</td>
+<td>The factor (>; 1.0) applied to the previous best mean objective function to determine if the current mean objective function is acceptable.</td>
 </tr>
 <tr class="even">
 <td><em>ies_add_base(true)</em></td>
@@ -4320,49 +4345,19 @@ The set of control variables may change with time. Refer to the PEST++ web site 
 <td>If set to true, instructs PESTPP-IES to include a “realisation” in the initial parameter ensemble comprised of parameter values read from the “parameter data” section of the PEST control file. The corresponding observation ensemble is comprised of measurements read from the “observation data” section of the PEST control file.</td>
 </tr>
 <tr class="odd">
-<td><em>ies_restart_observation_ensemble()</em></td>
-<td>text</td>
-<td>The name of a CSV or JCO/JCB file (recognised by its extension) containing model outputs calculated using a parameter ensemble. If it reads this file, PESTPP-IES does not calculate these itself, proceeding to upgrade calculations instead.</td>
-</tr>
-<tr class="even">
-<td><em>ies_restart_parameter_ensemble()</em></td>
-<td>text</td>
-<td>The name of a CSV or JCO/JCB file (recognised by its extension) containing a parameter ensemble that corresponds to the <em>ies_restart_observation_ensemble()</em>. This option requires that the <em>ies_restart_observation_ensemble(</em>) control variable also be supplied. This ensemble is only used in the calculation of the regularisation component of the objective function for a restarted PESTPP-IES analysis.</td>
-</tr>
-<tr class="odd">
-<td><em>ies_enforce_bounds(true)</em></td>
+<td><em>ies_autoadaloc(false)</em></td>
 <td>Boolean</td>
-<td>If set to <em>true</em> PESTPP-IES will not transgress bounds supplied in the PEST control file when generating or accepting parameter realisations, and when adjusting these realisations.</td>
+<td>Flag to activate automatic adaptive localisation.</td>
 </tr>
 <tr class="even">
-<td><em>ies_initial_lambda()</em></td>
-<td>real</td>
-<td>The initial Marquardt lambda. The default value is <span class="math inline">\(10^{floor\left( \log_{10}\frac{\mu_{Φ}}{2n} \right)}.\ \ \)</span>If supplied as a negative value, then the abs(ies_initial_lambda) is used as multiplier of the default initial-phi-based value.</td>
+<td><em>ies_autoadaloc_indicator_pars()</em></td>
+<td>text</td>
+<td>The name of 1 or more parameters to treat as indicator parameters in the automatic adaptive localisation process to help define the level of spurious correlation.</td>
 </tr>
 <tr class="odd">
-<td><em>ies_lambda_mults(0.1,1.0,10.0)</em></td>
+<td><em>ies_autoadaloc_sigma_dist(1.0)</em></td>
 <td>real</td>
-<td>Comma-separated factors by which to multiply the best lambda from the previous iteration to yield values for testing parameter upgrades during the current iteration.</td>
-</tr>
-<tr class="even">
-<td><em>lambda_scale_fac(0.75,1.0,1.1)</em></td>
-<td>real</td>
-<td>Comma-separated line search factors along parameter upgrade directions computed using different Marquardt lambdas.</td>
-</tr>
-<tr class="odd">
-<td><em>ies_subset_size(-10)</em></td>
-<td>integer</td>
-<td>Number of realisations used in testing and evaluation of different Marquardt lambdas. If supplied as a negative value, then abs(<em>ies_subset_size</em>) is treated as a percentage of the current ensemble size, so that the subset size follows the size of the ensemble.</td>
-</tr>
-<tr class="even">
-<td><em>ies_use_approx(true)</em></td>
-<td>Boolean</td>
-<td>Use complex or simple formula provided by Chen and Oliver (2013) for calculation of parameter upgrades. The more complex formula includes a function which constrains parameter realisations to respect prior means and probabilities.</td>
-</tr>
-<tr class="odd">
-<td><em>ies_reg_factor(0.0)</em></td>
-<td>real</td>
-<td>Regularisation objective function as a fraction of measurement objective function when constraining parameter realisations to respect initial values.</td>
+<td>The factor by which a correlation coefficient must exceed the standard deviation of background correlation coefficients to be considered significant.</td>
 </tr>
 <tr class="even">
 <td><em>ies_bad_phi(1.8E308)</em></td>
@@ -4375,29 +4370,79 @@ The set of control variables may change with time. Refer to the PEST++ web site 
 <td>If the objective function calculated for a given realisation is greater than the current mean objective function of the ensemble plus the objective function standard deviation of the ensemble times <em>ies_bad_phi_sigma()</em>, that realisation is treated as failed. If negative, its absolute value is treated as the upper quantile for identifying “bad” realisations.</td>
 </tr>
 <tr class="even">
-<td><em>ies_use_prior_scaling(true)</em></td>
-<td>Boolean</td>
-<td>Use a scaling factor based on the prior parameter distribution when evaluating parameter-to-model-output covariance used in calculation of the randomised Jacobian matrix.</td>
+<td><em>ies_center_on()</em></td>
+<td>text</td>
+<td>A realisation name that should be used for the ensemble centre in calculating the approximate Jacobian matrix. The realisation name must be in both the parameter and observation ensembles. If not passed, the mean vector is used as the centre. The value “_MEDIAN_” can also be used, which instructs PESTPP-IES to use the median vector for calculating anomalies.</td>
 </tr>
 <tr class="odd">
-<td><em>ies_use_empirical_prior(false)</em></td>
+<td><em>ies_csv_by_reals(true)</em></td>
 <td>Boolean</td>
-<td>Use an empirical, diagonal parameter covariance matrix for certain calculations. This matrix is contained in a file whose name is provided with the <em>ies_parameter_ensemble()</em> keyword.</td>
+<td>A flag to save parameter and observation ensemble CSV files by realisation instead of by variable name. If true, each row of the CSV file is a realisation. If false, each column of the CSV file is a realisation.</td>
 </tr>
 <tr class="even">
-<td><em>ies_save_lambda_ensembles(false)</em></td>
+<td><em>ies_drop_conflicts(false)</em></td>
 <td>Boolean</td>
-<td>Save a set of CSV or JCB files that record parameter realisations used when testing different Marquardt lambdas.</td>
+<td>Flag to remove non-zero weighted observations that are in a prior-data conflict state from the upgrade calculations.</td>
 </tr>
 <tr class="odd">
-<td><em>ies_verbose_level(1)</em></td>
-<td>integer</td>
-<td>The level of diagnostic output provided by PESTPP-IES, from 0 to 3 (larger values are reset to 3). If greater than 1, intermediate matrices are saved to ASCII files. This can require a considerable amount of storage.</td>
+<td><em>ies_enforce_bounds(true)</em></td>
+<td>Boolean</td>
+<td>If set to <em>true</em> PESTPP-IES will not transgress bounds supplied in the PEST control file when generating or accepting parameter realisations, and when adjusting these realisations.</td>
 </tr>
 <tr class="even">
-<td><em>ies_accept_phi_fac(1.05)</em></td>
+<td><em>ies_enforce_chglim(false)</em></td>
+<td>Boolean</td>
+<td>Flag to enforce parameter change limits (via FACPARMAX and RELPARMAX) in a way similar to PEST and PESTPP-GLM (by scaling the entire realisation). Only applied if <em>ies_enforce_bounds</em> is <em>true</em>.</td>
+</tr>
+<tr class="odd">
+<td><em>ies_enif_current_prec(false)</em></td>
+<td>Boolean</td>
+<td>Estimate the precision from the current ensemble instead of the prior. Requires <em>ies_use_approx(true)</em>. Not used if <em>ies_enif_prec_file</em> is supplied. See section 9.2.12.</td>
+</tr>
+<tr class="even">
+<td><em>ies_enif_graph()</em></td>
+<td>text</td>
+<td>The name of a square matrix file (JCO/JCB, ASCII matrix or CSV, recognised by extension) whose rows and columns are adjustable parameter names and whose nonzero entries say which parameters are directly related in the prior. The prior precision is estimated on this sparsity pattern from the prior ensemble. Used by <em>ies_use_enif</em>. Every adjustable parameter must appear.</td>
+</tr>
+<tr class="odd">
+<td><em>ies_enif_h_lasso(0.0)</em></td>
 <td>real</td>
-<td>The factor (>; 1.0) applied to the previous best mean objective function to determine if the current mean objective function is acceptable.</td>
+<td>The L1 penalty used to estimate the sparse parameter-to-observation map H, as a dimensionless fraction of the penalty that would zero the whole row. Used when a graph or precision file is supplied. Without a graph, a value greater than zero also selects the sparse H, with the step taken using <em>parcov_filename</em>. Zero (the default) means a fixed 0.01.</td>
+</tr>
+<tr class="even">
+<td><em>ies_enif_prec_file()</em></td>
+<td>text</td>
+<td>The name of a square, symmetric, positive definite matrix file (JCO/JCB, ASCII matrix or CSV, recognised by extension) over the adjustable parameters. It is read as the prior precision instead of being estimated, and its sparsity pattern also serves as the graph, so <em>ies_enif_graph</em> is not needed. Used by <em>ies_use_enif</em>.</td>
+</tr>
+<tr class="odd">
+<td><em>ies_enif_resid_inflate(true)</em></td>
+<td>Boolean</td>
+<td>Inflate the observation noise variance used in the update by the variance that the regressed H fails to explain for each observation. Turning this off is not recommended.</td>
+</tr>
+<tr class="even">
+<td><em>ies_enif_ridge(1.0e-6)</em></td>
+<td>real</td>
+<td>Ridge used in the dense ensemble regression for H when no graph is supplied and <em>ies_enif_h_lasso</em> is zero, as a fraction of the mean ensemble variance. Rarely needs changing.</td>
+</tr>
+<tr class="odd">
+<td><em>ies_enif_save_h(false)</em></td>
+<td>Boolean</td>
+<td>Save the sparse H each iteration as <em>case.N.enif_H.jcb</em>. Only written when a sparse H is estimated (see <em>ies_enif_h_lasso</em>).</td>
+</tr>
+<tr class="even">
+<td><em>ies_enif_shrink(-1.0)</em></td>
+<td>real</td>
+<td>Ridge added to each local regression when estimating the sparse prior precision, as a fraction of the local variance. If negative, the ridge of each parameter is chosen by cross-validation over the realisations (or set from the ratio of neighbours to realisations if there are fewer than 20 realisations). Not used if <em>ies_enif_prec_file</em> is supplied. Rarely needs changing.</td>
+</tr>
+<tr class="odd">
+<td><em>ies_group_draws(true)</em></td>
+<td>Boolean</td>
+<td>A flag to draw from the (multivariate) Gaussian prior by parameter/observation groups. This is usually a good idea since groups of parameters/observations are likely to have prior correlation.</td>
+</tr>
+<tr class="even">
+<td><em>ies_initial_lambda()</em></td>
+<td>real</td>
+<td>The initial Marquardt lambda. The default value is <span class="math inline">\(10^{floor\left( \log_{10}\frac{\mu_{Φ}}{2n} \right)}.\ \ \)</span>If supplied as a negative value, then the abs(ies_initial_lambda) is used as multiplier of the default initial-phi-based value.</td>
 </tr>
 <tr class="odd">
 <td><em>ies_lambda_dec_fac(0.75)</em></td>
@@ -4410,219 +4455,9 @@ The set of control variables may change with time. Refer to the PEST++ web site 
 <td>The factor (>; 1.0) by which to increase the current value of the Marquardt lambda for further lambda testing if the current lambda testing cycle was unsuccessful.</td>
 </tr>
 <tr class="odd">
-<td><em>ies_subset_how(random)</em></td>
-<td>text</td>
-<td>How to select the subset of realisations for objective function evaluation during upgrade testing. Valid values are “first”, “last”, “random”, “phi_based” and “strat_random”.</td>
-</tr>
-<tr class="even">
-<td><em>ies_num_threads(-1)</em></td>
-<td>integer</td>
-<td>The number of threads to use during the localised upgrade solution process, the automatic adaptive localisation process. If the localiser contains many (>;10K) rows, then multithreading can substantially speed up the upgrade calculation process. <em>ies_num_threads()</em> should not be greater than the number of physical cores on the host machine.</td>
-</tr>
-<tr class="odd">
-<td><em>ies_localizer()</em></td>
-<td>text</td>
-<td>The name of a matrix to use for localisation. The extension of the file is used to determine the type: <em>.mat</em> is an ASCII matrix file, <em>.jcb</em>/<em>.jco</em> signifies use of (enhanced) Jacobian matrix format (a binary format), while <em>.csv</em> signifies a comma-delimited file. Note that adjustable parameters not listed in localisation matrix columns are implicitly treated as “fixed” while non-zero weighted observations not listed in rows of this matrix are implicitly treated as zero-weighted.</td>
-</tr>
-<tr class="even">
-<td><em>ies_group_draws(true)</em></td>
-<td>Boolean</td>
-<td>A flag to draw from the (multivariate) Gaussian prior by parameter/observation groups. This is usually a good idea since groups of parameters/observations are likely to have prior correlation.</td>
-</tr>
-<tr class="odd">
-<td><em>ies_save_binary(false)</em></td>
-<td>Boolean</td>
-<td>A flag to save parameter and observation ensembles in binary (i.e., JCB) format instead of CSV format.</td>
-</tr>
-<tr class="even">
-<td><em>ies_csv_by_reals(true)</em></td>
-<td>Boolean</td>
-<td>A flag to save parameter and observation ensemble CSV files by realisation instead of by variable name. If true, each row of the CSV file is a realisation. If false, each column of the CSV file is a realisation.</td>
-</tr>
-<tr class="odd">
-<td><em>ies_autoadaloc(false)</em></td>
-<td>Boolean</td>
-<td>Flag to activate automatic adaptive localisation.</td>
-</tr>
-<tr class="even">
-<td><em>ies_autoadaloc_sigma_dist(1.0)</em></td>
+<td><em>ies_lambda_mults(0.1,1.0,10.0)</em></td>
 <td>real</td>
-<td>The factor by which a correlation coefficient must exceed the standard deviation of background correlation coefficients to be considered significant.</td>
-</tr>
-<tr class="odd">
-<td><em>tie_by_group(false)</em></td>
-<td>Boolean</td>
-<td>Flag to tie all adjustable parameters together within each parameter group. Initial parameter ratios are maintained as parameters are adjusted. Parameters that are designated as already tied, or that have parameters tied to them, are not affected.</td>
-</tr>
-<tr class="even">
-<td><em>ies_enforce_chglim(false)</em></td>
-<td>Boolean</td>
-<td>Flag to enforce parameter change limits (via FACPARMAX and RELPARMAX) in a way similar to PEST and PESTPP-GLM (by scaling the entire realisation). Only applied if <em>ies_enforce_bounds</em> is <em>true</em>.</td>
-</tr>
-<tr class="odd">
-<td><em>ies_center_on()</em></td>
-<td>text</td>
-<td>A realisation name that should be used for the ensemble centre in calculating the approximate Jacobian matrix. The realisation name must be in both the parameter and observation ensembles. If not passed, the mean vector is used as the centre. The value “_MEDIAN_” can also be used, which instructs PESTPP-IES to use the median vector for calculating anomalies.</td>
-</tr>
-<tr class="even">
-<td><em>enforce_tied_bounds(false)</em></td>
-<td>Boolean</td>
-<td>Flag to enforce parameter bounds on any tied parameters. Depending on the ratio between the tied and free parameters, this option can greatly limit parameter changes.</td>
-</tr>
-<tr class="odd">
-<td><em>ies_no_noise(false)</em></td>
-<td>Boolean</td>
-<td>Flag to not generate and use realisations of measurement noise.</td>
-</tr>
-<tr class="even">
-<td><em>ies_drop_conflicts(false)</em></td>
-<td>Boolean</td>
-<td>Flag to remove non-zero weighted observations that are in a prior-data conflict state from the upgrade calculations.</td>
-</tr>
-<tr class="odd">
-<td><em>ies_pdc_sigma_distance(-1.0)</em></td>
-<td>real</td>
-<td>The number of standard deviations from the mean used in checking for prior-data conflict. If it is not positive, an observation is in conflict when the range of its prior simulated values does not overlap the range of its observed values plus noise.</td>
-</tr>
-<tr class="even">
-<td><em>ies_save_rescov(false)</em></td>
-<td>Boolean</td>
-<td>Flag to save the iteration-level residual covariance matrix. If <em>ies_save_binary</em> is True, then a binary format file is written, otherwise an ASCII format (.cov) file is written. The file name is case.N.res.cov/.jcb. Note that this functionality does not scale beyond about 20,000 non-zero-weighted observations</td>
-</tr>
-<tr class="odd">
-<td><em>obscov()</em></td>
-<td>text</td>
-<td>The name of a file containing the observation noise covariance matrix. This can be a parameter uncertainty file (extension <em>.unc</em>), a covariance matrix file (extension <em>.cov</em>) or a binary JCO or JCB file (extension <em>.jco</em> or <em>.jcb</em>). Please see the section on this matrix above to understand the implications of using this matrix</td>
-</tr>
-<tr class="even">
-<td><em>random_seed(358183147)</em></td>
-<td>unsigned integer</td>
-<td>Seed for the random number generator. Also accepted as <em>rand_seed</em>.</td>
-</tr>
-<tr class="odd">
-<td><em>ies_use_mda(false)</em></td>
-<td>Boolean</td>
-<td>Flag to use the (optionally iterative) Kalman update equation – the number of data assimilation iterations is controlled by NOPTMAX; NOPTMAX = 1 and <em>ies_use_mda(true)</em> results in the standard ensemble smoother Kalman update. If false, the GLM iterative ensemble smoother equation is used.</td>
-</tr>
-<tr class="even">
-<td><em>ies_mda_init_fac(10.0)</em></td>
-<td>real</td>
-<td>The initial MDA covariance inflation factor. Only used if <em>ies_use_mda</em> is true.</td>
-</tr>
-<tr class="odd">
-<td><em>ies_mda_dec_fac(0.5)</em></td>
-<td>real</td>
-<td>The factor by which the MDA covariance inflation factor is multiplied each iteration. Only used if <em>ies_use_mda</em> is true.</td>
-</tr>
-<tr class="even">
-<td><em>ies_upgrades_in_memory(true)</em></td>
-<td>Boolean</td>
-<td>Flag to hold parameter upgrade ensembles in memory during testing. If false, parameter ensembles are saved to disk during testing and the best-phi ensemble is loaded from disk after testing, which can reduce memory pressure for very high dimensional problems. If not supplied and the number of parameters is greater than 100,000, it is set to false.</td>
-</tr>
-<tr class="odd">
-<td><em>ies_ordered_binary(true)</em></td>
-<td>Boolean</td>
-<td>Flag to write control-file-ordered binary ensemble files. Only used if <em>save_binary</em> is true. If false, hash-ordered binary files are written – for very high dimensional problems, writing unordered binary can save lots of time. If not passed and number of parameters >; 100K, then <em>ies_ordered_binary</em> is set to false.</td>
-</tr>
-<tr class="even">
-<td><em>ensemble_output_precision(20)</em></td>
-<td>integer</td>
-<td>Number of significant digits to use in ASCII format ensemble files.</td>
-</tr>
-<tr class="odd">
-<td><em>ies_multimodal_alpha(0.0)</em></td>
-<td>real</td>
-<td>The fraction of the total ensemble size to use as the local neighbourhood realisations in the multimodal solution process. Must be between 0.0 and 1.0. A value of 0.0 disables the multimodal solution process, and a value of 1.0 is used with <em>ies_multimodal_weight_exponent</em>. Values of 0.1 to 0.25 seem to work well.</td>
-</tr>
-<tr class="even">
-<td><em>ies_multimodal_weight_exponent(0.0)</em></td>
-<td>real</td>
-<td>Exponent controlling soft, distance-based weighting of realisation contributions when <em>ies_multimodal_alpha</em> is 1.0 (that is, when a local neighbourhood subset is not being used). Larger values more strongly down-weight realisations that have a lower composite score – in combined parameter-space and objective-function distance – from the realisation being upgraded, approaching the behaviour of the local neighbourhood subset; a value of 0.0 (the default) weights all realisations equally and recovers the standard solution. Ignored when <em>ies_multimodal_alpha</em> is less than 1.0.</td>
-</tr>
-<tr class="odd">
-<td><em>ies_multimodal_phi_weight(0.5)</em></td>
-<td>real</td>
-<td>The relative importance of objective function (phi) value versus parameter-space distance in the composite score used to rank realisations in the multimodal solution process. Must be between 0 and 1. A value of 0.5 (the default) weights the two equally, which recovers the original behaviour; values nearer 1.0 favour phi distance and values nearer 0.0 favour parameter-space distance. Used by both <em>ies_multimodal_alpha</em> and <em>ies_multimodal_weight_exponent</em>.</td>
-</tr>
-<tr class="even">
-<td><em>ies_weight_ensemble()</em></td>
-<td>text</td>
-<td>The name of a CSV or JCO/JCB file (recognised by its extension) containing user-supplied weight vectors for each realisation. If this keyword is omitted, PESTPP-IES uses the weight vector in the control file for all realisations. Only used with <em>ies_multimodal_alpha</em></td>
-</tr>
-<tr class="odd">
-<td><em>ies_phi_factor_file</em></td>
-<td>text</td>
-<td>A two-column ASCII file that contains observation group “tags” and phi factors. Used to internally adjust weights to implement a balanced objective function using the mean residuals from the initial ensemble. If <em>ies_center_on()</em> identifies a different realisation to centre the ensemble on for upgrades, that residuals of the identified realisation are used instead of the mean to adjust weights.</td>
-</tr>
-<tr class="even">
-<td><em>ies_phi_factors_by_real(false)</em></td>
-<td>Boolean</td>
-<td>A flag to use internal weight balancing for each realisation. This option should be used in conjunction with the multi-modal solution process.</td>
-</tr>
-<tr class="odd">
-<td><em>ies_n_iter_reinflate(0)</em></td>
-<td>integer</td>
-<td>The number of iterations between covariance reinflation cycles. A value of 0 (the default) does not reinflate the parameter covariance. This argument can also be a sequence of integers, one number of iterations per reinflation cycle. See section 9.1.15.</td>
-</tr>
-<tr class="even">
-<td><em>ies_reinflate_factor(1.0)</em></td>
-<td>real</td>
-<td>A scaling factor between 0 and 1 to reduce the variance of the prior parameter ensemble anomalies before translating them to the current parameter ensemble mean vector.</td>
-</tr>
-<tr class="odd">
-<td><em>ies_update_by_reals(false)</em></td>
-<td>Boolean</td>
-<td>Flag to indicate whether or not to update each realisation according to its phi reduction when the ensemble mean phi meets the reduction criteria. Realisations that improve are always kept when the ensemble mean phi does not meet the criteria, independent of this flag.</td>
-</tr>
-<tr class="even">
-<td><em>ies_autoadaloc_indicator_pars()</em></td>
-<td>text</td>
-<td>The name of 1 or more parameters to treat as indicator parameters in the automatic adaptive localisation process to help define the level of spurious correlation.</td>
-</tr>
-<tr class="odd">
-<td><em>save_dense(false)</em></td>
-<td>Boolean</td>
-<td>Flag to save ensembles in a “dense” binary format, which in contrast to the sparse binary format of jcb/jco. Ensemble files will be given a “.bin” extension. These files can be read by PESTPP-IES (for restarting) and by pyEMU. This option only applies if <em>ies_save_binary</em> is true.</td>
-</tr>
-<tr class="even">
-<td><em>ies_run_realname</em></td>
-<td>text</td>
-<td>The name of a parameter realisation in an external parameter ensemble file to run. Only used if noptmax = -2.</td>
-</tr>
-<tr class="odd">
-<td><em>ies_reinflate_num_reals</em></td>
-<td>integer</td>
-<td>The number of realisations to use between reinflation cycles.  If negative, new realisations are drawn from the current ensemble.</td>
-</tr>
-<tr class="even">
-<td><em>ies_reinflate_solver()</em></td>
-<td>text</td>
-<td>The solver to use in each reinflation cycle, one entry per cycle; the last entry is held for any remaining cycles. Accepted values are “ies”, “esmda” and “enif”. Overrides <em>ies_use_mda</em> and <em>ies_use_enif</em> when supplied. For example “ies,enif” runs the standard update until the first reinflation and the ensemble information form after it. See sections 9.1.15 and 9.1.16.</td>
-</tr>
-<tr class="odd">
-<td><em>ies_reinflate_multimodal_alpha</em></td>
-<td>real</td>
-<td>The <em>ies_multimodal_alpha</em> to use in each reinflation cycle, one entry per cycle; the last entry is held for any remaining cycles. Each entry must be between 0.0 and 1.0, and 0.0 turns the multimodal solve off for that cycle. Overrides <em>ies_multimodal_alpha</em> when supplied. For example “0.0,0.25” runs the standard update until the first reinflation and the multimodal update after it. See sections 9.1.14 and 9.1.15.</td>
-</tr>
-<tr class="even">
-<td><em>ies_reinflate_structnoise_frac(0.0)</em></td>
-<td>real</td>
-<td>The fraction of the irreducible residual variance added to the noise realisations as structural noise, one entry per reinflation, walked like <em>ies_reinflate_factor</em> (last entry held). The residuals are captured at the first reinflation with a non-zero entry; a negative entry recaptures them at that reinflation and uses the magnitude as the fraction. 0.0 turns it off for that reinflation, and entirely if every entry is 0.0. PESTPP-IES only: PESTPP-DA reads it but does not use it. Experimental; see section 9.1.17.</td>
-</tr>
-<tr class="odd">
-<td><em>ies_structnoise_deweight(false)</em></td>
-<td>Boolean</td>
-<td>Also lower each observation weight by its irreducible residual variance at each reinflation where <em>ies_reinflate_structnoise_frac</em> is non-zero, in the weight ensemble and the control file weights. Weights are never increased. Has no effect on the ESMDA solve. Experimental; see section 9.1.17.</td>
-</tr>
-<tr class="even">
-<td><em>ies_structnoise_em(false)</em></td>
-<td>Boolean</td>
-<td>Build the structural correction on the excess of each observation's captured residual variance over the user's noise variance (taken from the noise realisations, not the weights), max(0, s<sup>2</sup> − σ<sup>2</sup>), instead of the whole residual variance. This is the EM update of the structural noise level; <em>ies_reinflate_structnoise_frac</em> scales it. Experimental; see section 9.1.17.</td>
-</tr>
-<tr class="odd">
-<td><em>ies_use_phi_lambda_iters(false)</em></td>
-<td>Boolean</td>
-<td>Flag to recalculate the Marquardt lambda from the current mean objective function at each iteration, instead of only for the first iteration.</td>
+<td>Comma-separated factors by which to multiply the best lambda from the previous iteration to yield values for testing parameter upgrades during the current iteration.</td>
 </tr>
 <tr class="even">
 <td><em>ies_loc_type(local)</em></td>
@@ -4635,9 +4470,9 @@ The set of control variables may change with time. Refer to the PEST++ web site 
 <td>Whether the localised solve is decomposed by parameters or by observations. Only “parameters” is supported; “observations” is deprecated and is reset to “parameters” with a warning.</td>
 </tr>
 <tr class="even">
-<td><em>ies_localizer_forgive_missing(false)</em></td>
-<td>Boolean</td>
-<td>Tolerate a localiser matrix whose rows or columns name parameters or observations that are not in the active set, rather than stopping. Useful when one localiser is reused across analyses, or when observations are activated part way through. Also accepted as <em>ies_localizer_forgive_extra</em>.</td>
+<td><em>ies_localizer()</em></td>
+<td>text</td>
+<td>The name of a matrix to use for localisation. The extension of the file is used to determine the type: <em>.mat</em> is an ASCII matrix file, <em>.jcb</em>/<em>.jco</em> signifies use of (enhanced) Jacobian matrix format (a binary format), while <em>.csv</em> signifies a comma-delimited file. Note that adjustable parameters not listed in localisation matrix columns are implicitly treated as “fixed” while non-zero weighted observations not listed in rows of this matrix are implicitly treated as zero-weighted.</td>
 </tr>
 <tr class="odd">
 <td><em>ies_localizer_combine_common(false)</em></td>
@@ -4645,49 +4480,249 @@ The set of control variables may change with time. Refer to the PEST++ web site 
 <td>Merge localiser columns that have the same nonzero pattern into one local solve, the way a parameter group column already is one. Only the pattern matters; the matrix values are not used by the solve. Unchanged results in the approximate form, the group-column result in the full form, and the observation-side factorisation done once per pattern instead of once per parameter.</td>
 </tr>
 <tr class="even">
+<td><em>ies_localizer_forgive_missing(false)</em></td>
+<td>Boolean</td>
+<td>Tolerate a localiser matrix whose rows or columns name parameters or observations that are not in the active set, rather than stopping. Useful when one localiser is reused across analyses, or when observations are activated part way through. Also accepted as <em>ies_localizer_forgive_extra</em>.</td>
+</tr>
+<tr class="odd">
+<td><em>ies_mda_dec_fac(0.5)</em></td>
+<td>real</td>
+<td>The factor by which the MDA covariance inflation factor is multiplied each iteration. Only used if <em>ies_use_mda</em> is true.</td>
+</tr>
+<tr class="even">
+<td><em>ies_mda_init_fac(10.0)</em></td>
+<td>real</td>
+<td>The initial MDA covariance inflation factor. Only used if <em>ies_use_mda</em> is true.</td>
+</tr>
+<tr class="odd">
+<td><em>ies_multimodal_alpha(0.0)</em></td>
+<td>real</td>
+<td>The fraction of the total ensemble size to use as the local neighbourhood realisations in the multimodal solution process. Must be between 0.0 and 1.0. A value of 0.0 disables the multimodal solution process, and a value of 1.0 is used with <em>ies_multimodal_weight_exponent</em>. Values of 0.1 to 0.25 seem to work well.</td>
+</tr>
+<tr class="even">
+<td><em>ies_multimodal_phi_weight(0.5)</em></td>
+<td>real</td>
+<td>The relative importance of objective function (phi) value versus parameter-space distance in the composite score used to rank realisations in the multimodal solution process. Must be between 0 and 1. A value of 0.5 (the default) weights the two equally, which recovers the original behaviour; values nearer 1.0 favour phi distance and values nearer 0.0 favour parameter-space distance. Used by both <em>ies_multimodal_alpha</em> and <em>ies_multimodal_weight_exponent</em>.</td>
+</tr>
+<tr class="odd">
+<td><em>ies_multimodal_weight_exponent(0.0)</em></td>
+<td>real</td>
+<td>Exponent controlling soft, distance-based weighting of realisation contributions when <em>ies_multimodal_alpha</em> is 1.0 (that is, when a local neighbourhood subset is not being used). Larger values more strongly down-weight realisations that have a lower composite score – in combined parameter-space and objective-function distance – from the realisation being upgraded, approaching the behaviour of the local neighbourhood subset; a value of 0.0 (the default) weights all realisations equally and recovers the standard solution. Ignored when <em>ies_multimodal_alpha</em> is less than 1.0.</td>
+</tr>
+<tr class="even">
+<td><em>ies_n_iter_reinflate(0)</em></td>
+<td>integer</td>
+<td>The number of iterations between covariance reinflation cycles. A value of 0 (the default) does not reinflate the parameter covariance. This argument can also be a sequence of integers, one number of iterations per reinflation cycle. See section 9.1.15.</td>
+</tr>
+<tr class="odd">
+<td><em>ies_no_noise(true)</em></td>
+<td>Boolean</td>
+<td>Flag to not generate and use realisations of measurement noise. If set as <em>true</em>, including <em>obscov</em> or <em>ies_observation_ensemble</em> will result in an error.</td>
+</tr>
+<tr class="even">
+<td><em>ies_num_reals(50)</em></td>
+<td>integer</td>
+<td>The number of realisations to draw in order to form parameter and observation ensembles.</td>
+</tr>
+<tr class="odd">
+<td><em>ies_num_threads(-1)</em></td>
+<td>integer</td>
+<td>The number of threads to use during the localised upgrade solution process, the automatic adaptive localisation process. If the localiser contains many (>;10K) rows, then multithreading can substantially speed up the upgrade calculation process. <em>ies_num_threads()</em> should not be greater than the number of physical cores on the host machine.</td>
+</tr>
+<tr class="even">
+<td><em>ies_observation_ensemble()</em></td>
+<td>text</td>
+<td>The name of a CSV or JCO/JCB file (recognised by its extension) containing user-supplied observation plus noise realisations comprising the observation plus noise ensemble. If this keyword is omitted, PESTPP-IES generates the observation plus noise ensemble itself.</td>
+</tr>
+<tr class="odd">
+<td><em>ies_ordered_binary(true)</em></td>
+<td>Boolean</td>
+<td>Flag to write control-file-ordered binary ensemble files. Only used if <em>save_binary</em> is true. If false, hash-ordered binary files are written – for very high dimensional problems, writing unordered binary can save lots of time. If not passed and number of parameters >; 100K, then <em>ies_ordered_binary</em> is set to false.</td>
+</tr>
+<tr class="even">
+<td><em>ies_parameter_ensemble()</em></td>
+<td>text</td>
+<td>The name of a CSV or JCO/JCB file (recognised by its extension) containing user-supplied parameter realisations comprising the initial (prior) parameter ensemble. If this keyword is omitted, PESTPP-IES generates the initial parameter ensemble itself.</td>
+</tr>
+<tr class="odd">
+<td><em>ies_pdc_sigma_distance(-1.0)</em></td>
+<td>real</td>
+<td>The number of standard deviations from the mean used in checking for prior-data conflict. If it is not positive, an observation is in conflict when the range of its prior simulated values does not overlap the range of its observed values plus noise.</td>
+</tr>
+<tr class="even">
+<td><em>ies_phi_factor_file</em></td>
+<td>text</td>
+<td>A two-column ASCII file that contains observation group “tags” and phi factors. Used to internally adjust weights to implement a balanced objective function using the mean residuals from the initial ensemble. If <em>ies_center_on()</em> identifies a different realisation to centre the ensemble on for upgrades, that residuals of the identified realisation are used instead of the mean to adjust weights.</td>
+</tr>
+<tr class="odd">
+<td><em>ies_phi_factors_by_real(false)</em></td>
+<td>Boolean</td>
+<td>A flag to use internal weight balancing for each realisation. This option should be used in conjunction with the multi-modal solution process.</td>
+</tr>
+<tr class="even">
+<td><em>ies_reg_factor(0.0)</em></td>
+<td>real</td>
+<td>Regularisation objective function as a fraction of measurement objective function when constraining parameter realisations to respect initial values.</td>
+</tr>
+<tr class="odd">
+<td><em>ies_reinflate_factor(1.0)</em></td>
+<td>real</td>
+<td>A scaling factor between 0 and 1 to reduce the variance of the prior parameter ensemble anomalies before translating them to the current parameter ensemble mean vector.</td>
+</tr>
+<tr class="even">
+<td><em>ies_reinflate_multimodal_alpha</em></td>
+<td>real</td>
+<td>The <em>ies_multimodal_alpha</em> to use in each reinflation cycle, one entry per cycle; the last entry is held for any remaining cycles. Each entry must be between 0.0 and 1.0, and 0.0 turns the multimodal solve off for that cycle. Overrides <em>ies_multimodal_alpha</em> when supplied. For example “0.0,0.25” runs the standard update until the first reinflation and the multimodal update after it. See sections 9.1.14 and 9.1.15.</td>
+</tr>
+<tr class="odd">
+<td><em>ies_reinflate_num_reals</em></td>
+<td>integer</td>
+<td>The number of realisations to use between reinflation cycles.  If negative, new realisations are drawn from the current ensemble.</td>
+</tr>
+<tr class="even">
+<td><em>ies_reinflate_solver()</em></td>
+<td>text</td>
+<td>The solver to use in each reinflation cycle, one entry per cycle; the last entry is held for any remaining cycles. Accepted values are “ies”, “esmda” and “enif”. Overrides <em>ies_use_mda</em> and <em>ies_use_enif</em> when supplied. For example “ies,enif” runs the standard update until the first reinflation and the ensemble information form after it. See sections 9.1.15 and 9.1.16.</td>
+</tr>
+<tr class="odd">
+<td><em>ies_reinflate_structnoise_frac(0.0)</em></td>
+<td>real</td>
+<td>The fraction of the irreducible residual variance added to the noise realisations as structural noise, one entry per reinflation, walked like <em>ies_reinflate_factor</em> (last entry held). The residuals are captured at the first reinflation with a non-zero entry; a negative entry recaptures them at that reinflation and uses the magnitude as the fraction. 0.0 turns it off for that reinflation, and entirely if every entry is 0.0. PESTPP-IES only: PESTPP-DA reads it but does not use it. Experimental; see section 9.1.17.</td>
+</tr>
+<tr class="even">
+<td><em>ies_restart_observation_ensemble()</em></td>
+<td>text</td>
+<td>The name of a CSV or JCO/JCB file (recognised by its extension) containing model outputs calculated using a parameter ensemble. If it reads this file, PESTPP-IES does not calculate these itself, proceeding to upgrade calculations instead.</td>
+</tr>
+<tr class="odd">
+<td><em>ies_restart_parameter_ensemble()</em></td>
+<td>text</td>
+<td>The name of a CSV or JCO/JCB file (recognised by its extension) containing a parameter ensemble that corresponds to the <em>ies_restart_observation_ensemble()</em>. This option requires that the <em>ies_restart_observation_ensemble(</em>) control variable also be supplied. This ensemble is only used in the calculation of the regularisation component of the objective function for a restarted PESTPP-IES analysis.</td>
+</tr>
+<tr class="even">
+<td><em>ies_run_realname</em></td>
+<td>text</td>
+<td>The name of a parameter realisation in an external parameter ensemble file to run. Only used if noptmax = -2.</td>
+</tr>
+<tr class="odd">
+<td><em>ies_save_binary(false)</em></td>
+<td>Boolean</td>
+<td>A flag to save parameter and observation ensembles in binary (i.e., JCB) format instead of CSV format.</td>
+</tr>
+<tr class="even">
+<td><em>ies_save_lambda_ensembles(false)</em></td>
+<td>Boolean</td>
+<td>Save a set of CSV or JCB files that record parameter realisations used when testing different Marquardt lambdas.</td>
+</tr>
+<tr class="odd">
+<td><em>ies_save_rescov(false)</em></td>
+<td>Boolean</td>
+<td>Flag to save the iteration-level residual covariance matrix. If <em>ies_save_binary</em> is True, then a binary format file is written, otherwise an ASCII format (.cov) file is written. The file name is case.N.res.cov/.jcb. Note that this functionality does not scale beyond about 20,000 non-zero-weighted observations</td>
+</tr>
+<tr class="even">
+<td><em>ies_structnoise_deweight(false)</em></td>
+<td>Boolean</td>
+<td>Also lower each observation weight by its irreducible residual variance at each reinflation where <em>ies_reinflate_structnoise_frac</em> is non-zero, in the weight ensemble and the control file weights. Weights are never increased. Has no effect on the ESMDA solve. Experimental; see section 9.1.17.</td>
+</tr>
+<tr class="odd">
+<td><em>ies_structnoise_em(false)</em></td>
+<td>Boolean</td>
+<td>Build the structural correction on the excess of each observation's captured residual variance over the user's noise variance (taken from the noise realisations, not the weights), max(0, s<sup>2</sup> − σ<sup>2</sup>), instead of the whole residual variance. This is the EM update of the structural noise level; <em>ies_reinflate_structnoise_frac</em> scales it. Experimental; see section 9.1.17.</td>
+</tr>
+<tr class="even">
+<td><em>ies_subset_how(random)</em></td>
+<td>text</td>
+<td>How to select the subset of realisations for objective function evaluation during upgrade testing. Valid values are “first”, “last”, “random”, “phi_based” and “strat_random”.</td>
+</tr>
+<tr class="odd">
+<td><em>ies_subset_size(-10)</em></td>
+<td>integer</td>
+<td>Number of realisations used in testing and evaluation of different Marquardt lambdas. If supplied as a negative value, then abs(<em>ies_subset_size</em>) is treated as a percentage of the current ensemble size, so that the subset size follows the size of the ensemble.</td>
+</tr>
+<tr class="even">
+<td><em>ies_update_by_reals(false)</em></td>
+<td>Boolean</td>
+<td>Flag to indicate whether or not to update each realisation according to its phi reduction when the ensemble mean phi meets the reduction criteria. Realisations that improve are always kept when the ensemble mean phi does not meet the criteria, independent of this flag.</td>
+</tr>
+<tr class="odd">
+<td><em>ies_upgrades_in_memory(true)</em></td>
+<td>Boolean</td>
+<td>Flag to hold parameter upgrade ensembles in memory during testing. If false, parameter ensembles are saved to disk during testing and the best-phi ensemble is loaded from disk after testing, which can reduce memory pressure for very high dimensional problems. If not supplied and the number of parameters is greater than 100,000, it is set to false.</td>
+</tr>
+<tr class="even">
+<td><em>ies_use_approx(true)</em></td>
+<td>Boolean</td>
+<td>Use complex or simple formula provided by Chen and Oliver (2013) for calculation of parameter upgrades. The more complex formula includes a function which constrains parameter realisations to respect prior means and probabilities.</td>
+</tr>
+<tr class="odd">
+<td><em>ies_use_empirical_prior(false)</em></td>
+<td>Boolean</td>
+<td>Use an empirical, diagonal parameter covariance matrix for certain calculations. This matrix is contained in a file whose name is provided with the <em>ies_parameter_ensemble()</em> keyword.</td>
+</tr>
+<tr class="even">
 <td><em>ies_use_enif(false)</em></td>
 <td>Boolean</td>
 <td>Use the ensemble information form (experimental) in place of the standard update. Requires a prior: <em>parcov_filename</em>, <em>ies_enif_graph</em> or <em>ies_enif_prec_file</em>. See sections 9.1.16 and 9.2.12.</td>
 </tr>
 <tr class="odd">
-<td><em>ies_enif_graph()</em></td>
+<td><em>ies_use_mda(false)</em></td>
+<td>Boolean</td>
+<td>Flag to use the (optionally iterative) Kalman update equation – the number of data assimilation iterations is controlled by NOPTMAX; NOPTMAX = 1 and <em>ies_use_mda(true)</em> results in the standard ensemble smoother Kalman update. If false, the GLM iterative ensemble smoother equation is used.</td>
+</tr>
+<tr class="even">
+<td><em>ies_use_phi_lambda_iters(false)</em></td>
+<td>Boolean</td>
+<td>Flag to recalculate the Marquardt lambda from the current mean objective function at each iteration, instead of only for the first iteration.</td>
+</tr>
+<tr class="odd">
+<td><em>ies_use_prior_scaling(true)</em></td>
+<td>Boolean</td>
+<td>Use a scaling factor based on the prior parameter distribution when evaluating parameter-to-model-output covariance used in calculation of the randomised Jacobian matrix.</td>
+</tr>
+<tr class="even">
+<td><em>ies_verbose_level(1)</em></td>
+<td>integer</td>
+<td>The level of diagnostic output provided by PESTPP-IES, from 0 to 3 (larger values are reset to 3). If greater than 1, intermediate matrices are saved to ASCII files. This can require a considerable amount of storage.</td>
+</tr>
+<tr class="odd">
+<td><em>ies_weight_ensemble()</em></td>
 <td>text</td>
-<td>The name of a square matrix file (JCO/JCB, ASCII matrix or CSV, recognised by extension) whose rows and columns are adjustable parameter names and whose nonzero entries say which parameters are directly related in the prior. The prior precision is estimated on this sparsity pattern from the prior ensemble. Used by <em>ies_use_enif</em>. Every adjustable parameter must appear.</td>
+<td>The name of a CSV or JCO/JCB file (recognised by its extension) containing user-supplied weight vectors for each realisation. Supplying a value required specification of <em>ies_obs_en</em> as well. If this keyword is omitted, PESTPP-IES uses the weight vector in the control file for all realisations. Only used for upgrade calculations with <em>ies_multimodal_alpha</em> or with a non-localized solve centered on a specific realisation <em>ies_center_on</em>. Otherwise used for phi reporting, lambda selection and bad-phi dropping only. This is an experimental feature.</td>
 </tr>
 <tr class="even">
-<td><em>ies_enif_shrink(-1.0)</em></td>
+<td><em>lambda_scale_fac(0.75,1.0,1.1)</em></td>
 <td>real</td>
-<td>Ridge added to each local regression when estimating the sparse prior precision, as a fraction of the local variance. If negative, the ridge of each parameter is chosen by cross-validation over the realisations (or set from the ratio of neighbours to realisations if there are fewer than 20 realisations). Not used if <em>ies_enif_prec_file</em> is supplied. Rarely needs changing.</td>
+<td>Comma-separated line search factors along parameter upgrade directions computed using different Marquardt lambdas.</td>
 </tr>
 <tr class="odd">
-<td><em>ies_enif_h_lasso(0.0)</em></td>
-<td>real</td>
-<td>The L1 penalty used to estimate the sparse parameter-to-observation map H, as a dimensionless fraction of the penalty that would zero the whole row. Used when a graph or precision file is supplied. Without a graph, a value greater than zero also selects the sparse H, with the step taken using <em>parcov_filename</em>. Zero (the default) means a fixed 0.01.</td>
-</tr>
-<tr class="even">
-<td><em>ies_enif_resid_inflate(true)</em></td>
-<td>Boolean</td>
-<td>Inflate the observation noise variance used in the update by the variance that the regressed H fails to explain for each observation. Turning this off is not recommended.</td>
-</tr>
-<tr class="odd">
-<td><em>ies_enif_ridge(1.0e-6)</em></td>
-<td>real</td>
-<td>Ridge used in the dense ensemble regression for H when no graph is supplied and <em>ies_enif_h_lasso</em> is zero, as a fraction of the mean ensemble variance. Rarely needs changing.</td>
-</tr>
-<tr class="even">
-<td><em>ies_enif_prec_file()</em></td>
+<td><em>obscov()</em></td>
 <td>text</td>
-<td>The name of a square, symmetric, positive definite matrix file (JCO/JCB, ASCII matrix or CSV, recognised by extension) over the adjustable parameters. It is read as the prior precision instead of being estimated, and its sparsity pattern also serves as the graph, so <em>ies_enif_graph</em> is not needed. Used by <em>ies_use_enif</em>.</td>
-</tr>
-<tr class="odd">
-<td><em>ies_enif_current_prec(false)</em></td>
-<td>Boolean</td>
-<td>Estimate the precision from the current ensemble instead of the prior. Requires <em>ies_use_approx(true)</em>. Not used if <em>ies_enif_prec_file</em> is supplied. See section 9.2.12.</td>
+<td>The name of a file containing the observation noise covariance matrix. This can be a parameter uncertainty file (extension <em>.unc</em>), a covariance matrix file (extension <em>.cov</em>) or a binary JCO or JCB file (extension <em>.jco</em> or <em>.jcb</em>). Please see the section on this matrix above to understand the implications of using this matrix</td>
 </tr>
 <tr class="even">
-<td><em>ies_enif_save_h(false)</em></td>
+<td><em>par_sigma_range(4.0)</em></td>
+<td>real</td>
+<td>The difference between a parameter’s upper and lower bounds expressed as standard deviations.</td>
+</tr>
+<tr class="odd">
+<td><em>parcov()</em></td>
+<td>text</td>
+<td>The name of a file containing the prior parameter covariance matrix. This can be a parameter uncertainty file (extension <em>.unc</em>), a covariance matrix file (extension <em>.cov</em>) or a binary JCO or JCB file (extension <em>.jco</em> or <em>.jcb</em>).</td>
+</tr>
+<tr class="even">
+<td><em>random_seed(358183147)</em></td>
+<td>unsigned integer</td>
+<td>Seed for the random number generator. Also accepted as <em>rand_seed</em>.</td>
+</tr>
+<tr class="odd">
+<td><em>save_dense(false)</em></td>
 <td>Boolean</td>
-<td>Save the sparse H each iteration as <em>case.N.enif_H.jcb</em>. Only written when a sparse H is estimated (see <em>ies_enif_h_lasso</em>).</td>
+<td>Flag to save ensembles in a “dense” binary format, which in contrast to the sparse binary format of jcb/jco. Ensemble files will be given a “.bin” extension. These files can be read by PESTPP-IES (for restarting) and by pyEMU. This option only applies if <em>ies_save_binary</em> is true.</td>
+</tr>
+<tr class="even">
+<td><em>tie_by_group(false)</em></td>
+<td>Boolean</td>
+<td>Flag to tie all adjustable parameters together within each parameter group. Initial parameter ratios are maintained as parameters are adjusted. Parameters that are designated as already tied, or that have parameters tied to them, are not affected.</td>
 </tr>
 
 </tbody>
@@ -4737,13 +4772,13 @@ Table 10.1 tabulates PESTPP-SWP control variables. All variables are optional. D
 
 | Variable                             | Type | Role                                                                                                                                                                                                                                                |
 |------------------------------------------|----------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| *sweep_parameter_csv_file(sweep_in.csv)* | text | The file that lists the parameter values used for model runs. The extension selects the format: *.csv*, *.jcb* or *.jco* (binary Jacobian-type file), or *.bin* (dense binary). |
-| *sweep_forgive(false)* | Boolean | If *true*, PESTPP-SWP provides values for parameters missing from the *sweep_parameter_csv_file* file, taking them from the PEST control file. |
-| *sweep_output_csv_file(sweep_out.csv)* | text | The file written by PESTPP-SWP. A *.bin* extension selects dense binary format; any other extension gives CSV. |
-| *sweep_chunk(500)* | integer | The number of runs queued for the run manager at one time. Each chunk is read, run and written as a single batch. |
 | *enforce_tied_bounds(false)* | Boolean | Flag to enforce parameter bounds on tied parameters. |
-| *tie_by_group(false)*                    | Boolean  | Flag to tie all adjustable parameters together within each parameter group. Initial parameter ratios are maintained as parameters are adjusted. Parameters that are designated as already tied, or that have parameters tied to them, are not affected. |
+| *sweep_chunk(500)* | integer | The number of runs queued for the run manager at one time. Each chunk is read, run and written as a single batch. |
+| *sweep_forgive(false)* | Boolean | If *true*, PESTPP-SWP provides values for parameters missing from the *sweep_parameter_csv_file* file, taking them from the PEST control file. |
 | *sweep_include_regul_phi(false)* | Boolean | Flag to include the contribution of prior information equations in the total objective function reported in the sweep output file. |
+| *sweep_output_csv_file(sweep_out.csv)* | text | The file written by PESTPP-SWP. A *.bin* extension selects dense binary format; any other extension gives CSV. |
+| *sweep_parameter_csv_file(sweep_in.csv)* | text | The file that lists the parameter values used for model runs. The extension selects the format: *.csv*, *.jcb* or *.jco* (binary Jacobian-type file), or *.bin* (dense binary). |
+| *tie_by_group(false)*                    | Boolean  | Flag to tie all adjustable parameters together within each parameter group. Initial parameter ratios are maintained as parameters are adjusted. Parameters that are designated as already tied, or that have parameters tied to them, are not affected. |
 
 Table 10.1. PESTPP-SWP control variables. Parallel run management variables can be supplied in addition to these; see section 5.3.5
 
@@ -5010,7 +5045,7 @@ This integer value sets the repository size, i.e., the maximum number of positio
 
 *REPMODE*
 
-This integer flag sets the repository management method employed. A value of 1 indicates that the adaptive grid-based method of Coello et al. (2004) will be used. A value of 2 indicates that the lexicographical ordering method of Siade et al. (2019) will be used. At the moment, only a 2 can be entered here – adaptive grid management techniques for general use in this software are still under development.
+This integer flag sets the repository management method employed. A value of 1 indicates that the adaptive grid-based method of Coello et al. (2004) will be used. A value of 2 indicates that the lexicographical ordering method of Siade et al. (2019) will be used. Adaptive grid management techniques for general use in this software are still under development.
 
 *NGRID*, *LONORM*, *SUPREP*, *NITEROUT* and *ITEROUT*
 
@@ -5120,7 +5155,7 @@ The solution equations implemented in PESTPP-DA are identical to those implement
 
 ## <a id='s15-2' />12.2 Theory
 
-### <a id='s15-2-1' />12.2.1 Background and Basic Equations
+### <a id='s15-2-1' />12.2.1 Background
 
 Data assimilation is the process of optimally combining uncertain model inputs (parameters and system states) and uncertain observations to estimate model parameters and states as the modelled system evolves in time. The following concepts are used to describe a data assimilation problem:
 
@@ -5150,9 +5185,9 @@ The frequency of assimilating observations depends on the problem and on the nee
 
 To access flexibility in frequency of data assimilation, PESTPP-DA requires user to divide the simulation period into time cycles: interval of times that define when observations will be assimilated (See Figure\*\*\*). Every observation and parameter must be associated to a time cycle number. Template and instruction files also require time cycle assignment. This implies that the parameters and/or observations may change depending on the time cycle.
 
-The time cycle might consist of a single model time step, multiple model time steps, or even the entire simulation period. When each time cycle consists of one model time step, data assimilation can be implemented every time step giving rise to the sequential data assimilation schemes such as Ensemble Kalman Filter (EnKF) or Ensemble Kalman Smoother (EnKS). When all observations are assigned to a single time cycle equal to the entire simulation period, all the observations will be assimilated simultaneously leading to the Ensemble Smoother implementation like PESTPP-IES. Between these two extremes, user can mix ES and EnKF arbitrarily (See for example Figure \*\*\*).
+The time cycle might consist of a single model time step, multiple model time steps, or even the entire simulation period. When each time cycle consists of one model time step, data assimilation can be implemented every time step giving rise to the sequential data assimilation schemes such as Ensemble Kalman Filter (EnKF) or Ensemble Kalman Smoother (EnKS). When all observations are assigned to a single time cycle equal to the entire simulation period, all the observations will be assimilated simultaneously leading to the Ensemble Smoother implementation like PESTPP-IES. Between these two extremes, user can mix ES and EnKF arbitrarily (See for example Figure 12.1).
 
-Although EnKF and EnKS schemes assimilate data on multiple time cycles, they differ in the way they restart the model (Ref). EnKF (Figure \*\*\*) restarts the model using the most updated state as initial conditions, while EnKS (Figure \*\*\*) restarts the model from a user defined time point (typically from the simulation beginning). PESTPP-DA implements a highly flexible data assimilation approach using standard template files and instructions files associated with each time cycles. For example, to implement EnKF (Fig \*\*\*), the user designs the structure of template files and instruction files to update model inputs using the most updated dynamic state and restart the model starting from end of last time cycles. Instruction files and templates files are used to define how to restart the model, which allows user to choose a rich combination of EnKF, EnKS, and ES.
+Although EnKF and EnKS schemes assimilate data on multiple time cycles, they differ in the way they restart the model (Ref). EnKF (Figure 12.1) restarts the model using the most updated state as initial conditions, while EnKS (Figure 12.1) restarts the model from a user defined time point (typically from the simulation beginning). PESTPP-DA implements a highly flexible data assimilation approach using standard template files and instructions files associated with each time cycles. For example, to implement EnKF (Fig \*\*\*), the user designs the structure of template files and instruction files to update model inputs using the most updated dynamic state and restart the model starting from end of last time cycles. Instruction files and templates files are used to define how to restart the model, which allows user to choose a rich combination of EnKF, EnKS, and ES.
 
 ### <a id='s15-2-3' />12.2.2.1 Batch Data Assimilation with PESTPP-DA
 
@@ -5361,11 +5396,9 @@ Table 12.1. Files recorded by PESTPP-DA.
 
 Like all the tools in the PEST++ suite, PESTPP-DA uses a control file. Because the sequential assimilation process is unique to PESTPP-DA, it requires the version 2 control file, which should use external csv files for all sections. These external csv files have a column labelled “cycle” for parameter data, observation data, model input and model output information.
 
-TODO: Add use case table images here
-
 ### <a id='s15-3-2' />12.3.2 Control Variables in the PEST Control File 
 
-As has been discussed, PESTPP-DA shares its solution techniques with PESTPP-IES, PESTPP-DA uses many of the same optional control variables as PESTPP-IES. For example, both PESTPP-DA and PESTPP-IES use a prior parameter ensemble and users can supply these ensembles through existing files. In PESTPP-IES, this ensemble can optionally be supplied as *ies_parameter_ensemble.* In PESTPP-DA, the corresponding argument is *da_parameter_ensemble*. All PESTPP-IES arguments are also accepted by PESTPP-DA. Users can supply both *ies_parameter_ensemble* and *da_parameter_ensemble* listed and PESTPP-DA will use the “da” argument. If only the “ies” argument is supplied, PESTPP-DA uses that value. In this way, users can use the same arguments for both PESTPP-DA and PESTPP-IES.
+As has been discussed, PESTPP-DA shares its solution techniques with PESTPP-IES, PESTPP-DA uses many of the same optional control variables as PESTPP-IES. For example, both PESTPP-DA and PESTPP-IES use a prior parameter ensemble and users can supply these ensembles through existing files. In PESTPP-IES, this ensemble can optionally be supplied as *ies_parameter_ensemble.* In PESTPP-DA, the corresponding argument is *da_parameter_ensemble*. All PESTPP-IES arguments are also accepted by PESTPP-DA with the exceptions of *ies_include_base*, *ies_n_iter_reinflate*, and related variables. The command line options  /g /j /r are also rejected by PESTPP-DA. Users can supply both *ies_parameter_ensemble* and *da_parameter_ensemble* listed and PESTPP-DA will use the “da” argument. If only the “ies” argument is supplied, PESTPP-DA uses that value. In this way, users can use the same arguments for both PESTPP-DA and PESTPP-IES.
 
 There are however, a few PESTPP-DA arguments that only apply to PESTPP-DA, these being the arguments that apply the cycle control process. 
 
@@ -5377,13 +5410,13 @@ Variables discussed in section 5.3.5 that control parallel run management are no
 
 | Variable                    | Type | Role                                                                                                                                                                                                                                                                                                                                                                           |
 |---------------------------------|----------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| *da_observation_cycle_table*  | text     | The name of a CSV file representing the cycle-specific observation values. The row index should be integer cycle numbers and the column labels (header) should be observation names from the control file – these observation names in the control must be assigned a non-zero weight to activate their use in this table. Missing values should be represented by an empty entry. |
-| *da_weight_cycle_table*       | text     | The name of a CSV file representing the cycle-specific weight values. The row index should be integer cycle numbers and the column labels (header) should be observation names from the control file – these observation names in the control must be assigned a non-zero weight to activate their use in this table. Missing values should be represented by an empty entry.      |
 | *da_hotstart_cycle(0)*           | integer  | The cycle number to start PESTPP-DA assimilation/simulation process. If no parameter and restart observation ensemble files are provided, a prior parameter ensemble is generated and used. If this argument is not supplied, the minimum cycle value found in control file quantities is used.                                                                                    |
+| *da_noptmax_schedule*         | text     | A two-column ASCII file of integers (space, tab or comma delimited): the cycle number and the NOPTMAX value to use for that cycle. Each NOPTMAX value must be -1 or greater than zero. For cycles that are not listed, NOPTMAX from the control file is used, which must not be zero if this file is supplied. |
+| *da_observation_cycle_table*  | text     | The name of a CSV file representing the cycle-specific observation values. The row index should be integer cycle numbers and the column labels (header) should be observation names from the control file – these observation names in the control must be assigned a non-zero weight to activate their use in this table. Missing values should be represented by an empty entry. |
+| *da_parameter_cycle_table*    | text     | A csv file that supplies parameter values by cycle, in the same form as the observation and weight cycle tables described in section 12.2.4. Parameters listed in it take the tabulated value for each cycle. If not supplied, parameter values do not vary by cycle. |
 | *da_stop_cycle*               | integer  | The cycle number after which PESTPP-DA stops. If not supplied, PESTPP-DA processes all cycles found.                                                                                                                                                                                                                                                                                   |
 | *da_use_simulated_states(true)* | Boolean  | Use the simulated states at the end of each cycle as the initial states for the next cycle. Set this option to *false* only for cases that include both initial and final state parameters. Users are cautioned against setting it to *false* (see section 12.2.3).                                                                                         |
-| *da_noptmax_schedule*         | text     | A two-column ASCII file of integers (space, tab or comma delimited): the cycle number and the NOPTMAX value to use for that cycle. Each NOPTMAX value must be -1 or greater than zero. For cycles that are not listed, NOPTMAX from the control file is used, which must not be zero if this file is supplied. |
-| *da_parameter_cycle_table*    | text     | A csv file that supplies parameter values by cycle, in the same form as the observation and weight cycle tables described in section 12.2.4. Parameters listed in it take the tabulated value for each cycle. If not supplied, parameter values do not vary by cycle. |
+| *da_weight_cycle_table*       | text     | The name of a CSV file representing the cycle-specific weight values. The row index should be integer cycle numbers and the column labels (header) should be observation names from the control file – these observation names in the control must be assigned a non-zero weight to activate their use in this table. Missing values should be represented by an empty entry.      |
 
 Table 12.2. PESTPP-DA specific control variables. PESTPP-DA shares all other control variables with PESTPP-IES.
 
@@ -5587,41 +5620,41 @@ Variables discussed in section 5.3.5 that control parallel run management are no
 
 | Variable | Type | Role |
 |---|---|---|
-| *mou_population_size(100)* | integer | Size of the population. |
-| *mou_generator(pso)* | text | Generator(s) used to create offspring. Valid values are “de” (differential evolution), “pso” (particle swarm optimisation), “sbx” (simulated binary crossover), “pm” (polynomial mutation) and “simplex” (gradient simplex with increased parallelism). A comma-separated list divides the offspring of each generation equally among the listed generators. “pso” cannot be combined with other generators. |
-| *mou_dv_population_file* | text | A CSV, JCO or JCB file that contains the initial population. If not supplied, the initial population is drawn from a uniform distribution between the decision-variable bounds. |
-| *mou_obs_population_restart_file* | text | A CSV, JCO or JCB file that contains the simulation results with which to restart PESTPP-MOU. Requires *mou_dv_population_file*. The user must ensure that the two files correspond (for example, that they are from the same generation of a previous PESTPP-MOU analysis). |
-| *mou_objectives* | text | Comma-separated list of observations and/or prior information equations to use as objectives. Their group names must define the extremum sought (minimise or maximise), using the same rules as for naming constraints. Each must have a non-zero weight. |
-| *mou_max_archive_size(500)* | integer | Maximum number of solutions held in the archive. |
-| *mou_risk_objective(false)* | Boolean | Treat risk as an objective. Requires an adjustable parameter named *\_risk\_* and active chance processes. |
-| *mou_verbose_level(1)* | integer | Level of verbosity. 1 is minimal and 4 is everything. |
-| *mou_env_selector(nsga)* | text | Environmental selector. Valid values are “nsga”, “spea” and “nsga_ppd” (NSGA with probabilistic Pareto dominance; see section 13.2.4). |
 | *mou_crossover_probability(0.75)* | real | Crossover probability used by several generators. |
-| *mou_mutation_probability* | real | Mutation probability used by several generators. If not supplied, 1.0 divided by the number of decision variables is used. |
-| *mou_mating_selector(tournament)* | text | Mating selector. Valid values are “tournament” and “random”. |
 | *mou_de_f(0.8)* | real | Differential evolution “f” factor. |
-| *mou_save_population_every(-1)* | integer | Interval, in generations, at which generation-specific population files are saved. A value of zero or less saves none. |
-| *mou_pso_cognitive_const(2.0)* | real | Particle swarm cognitive constant. If two comma-separated values are supplied, the constant varies linearly from the first to the second over NOPTMAX generations. |
-| *mou_pso_social_const(2.0)* | real | Particle swarm social constant. If two comma-separated values are supplied, the constant varies linearly from the first to the second over NOPTMAX generations. |
-| *mou_pso_inertia(0.7,0.4,0)* | real | Particle swarm inertia weight, supplied as three values: the initial inertia, the final inertia and the number of iterations over which the inertia changes linearly from its initial to its final value. If the third value is zero, the inertia is held constant at its initial value. |
-| *mou_pso_vmax_factor(0.8)* | real | Particle swarm VMAX factor. |
-| *mou_pso_alpha(1.0)* | real | Exponent α for the particle swarm fitness calculation. If set to 0.0, α is adjusted every iteration, starting from 1.0 and rising to *mou_pso_rfit*. |
-| *mou_pso_rramp(-500)* | real | Particle swarm RRAMP variable, which controls how α is adjusted each iteration if α is 0.0. |
-| *mou_pso_rfit(2.0)* | real | Maximum value that the particle swarm α can take, if it is adjusted. |
-| *mou_pso_dv_bound_handling(clamp)* | text | Method used to restore generated decision-variable values that fall outside their bounds. “clamp” sets the value to the nearest bound, “reperturb” keeps drawing perturbations until the value is within bounds, and “hybrid” combines the two. |
+| *mou_debug_dv_handling(false)* | Boolean | Debugging flag. If true, no redraws are attempted when particle swarm decision-variable values fall outside their bounds. |
+| *mou_dv_population_file* | text | A CSV, JCO or JCB file that contains the initial population. If not supplied, the initial population is drawn from a uniform distribution between the decision-variable bounds. |
+| *mou_env_selector(nsga)* | text | Environmental selector. Valid values are “nsga”, “spea” and “nsga_ppd” (NSGA with probabilistic Pareto dominance; see section 13.2.4). |
+| *mou_fit_epsilon(0.05)* | real | Used with *mou_ppd_beta* to derive the confidence level when *mou_fit_gamma* is zero. |
+| *mou_fit_gamma(0.25)* | real | Confidence level used in the crowding distance calculation for probabilistic Pareto dominance sorting. If zero, it is derived from *mou_ppd_beta* and *mou_fit_epsilon*. |
+| *mou_generator(pso)* | text | Generator(s) used to create offspring. Valid values are “de” (differential evolution), “pso” (particle swarm optimisation), “sbx” (simulated binary crossover), “pm” (polynomial mutation) and “simplex” (gradient simplex with increased parallelism). A comma-separated list divides the offspring of each generation equally among the listed generators. “pso” cannot be combined with other generators. |
+| *mou_mating_selector(tournament)* | text | Mating selector. Valid values are “tournament” and “random”. |
+| *mou_max_archive_size(500)* | integer | Maximum number of solutions held in the archive. |
+| *mou_max_nn_search* | integer | Number of nearest neighbours examined when the crowding distance is calculated for probabilistic Pareto dominance sorting. Defaults to *mou_population_size*. |
+| *mou_mutation_probability* | real | Mutation probability used by several generators. If not supplied, 1.0 divided by the number of decision variables is used. |
+| *mou_objectives* | text | Comma-separated list of observations and/or prior information equations to use as objectives. Their group names must define the extremum sought (minimise or maximise), using the same rules as for naming constraints. Each must have a non-zero weight. |
+| *mou_obs_population_restart_file* | text | A CSV, JCO or JCB file that contains the simulation results with which to restart PESTPP-MOU. Requires *mou_dv_population_file*. The user must ensure that the two files correspond (for example, that they are from the same generation of a previous PESTPP-MOU analysis). |
 | *mou_population_schedule* | text | A two-column ASCII file that sets the population size for each generation. Generations not listed use *mou_population_size*. This can be useful for finding a group of feasible individuals for the initial population. |
-| *mou_simplex_reflections(10)* | integer | Number of poorly performing individuals to reflect. Must be less than the population size minus 1. |
+| *mou_population_size(100)* | integer | Size of the population. |
+| *mou_ppd_beta(0.5)* | real | Level of confidence required for probabilistic Pareto dominance sorting when “nsga_ppd” is the environmental selector. |
+| *mou_pso_alpha(1.0)* | real | Exponent α for the particle swarm fitness calculation. If set to 0.0, α is adjusted every iteration, starting from 1.0 and rising to *mou_pso_rfit*. |
+| *mou_pso_cognitive_const(2.0)* | real | Particle swarm cognitive constant. If two comma-separated values are supplied, the constant varies linearly from the first to the second over NOPTMAX generations. |
+| *mou_pso_dv_bound_handling(clamp)* | text | Method used to restore generated decision-variable values that fall outside their bounds. “clamp” sets the value to the nearest bound, “reperturb” keeps drawing perturbations until the value is within bounds, and “hybrid” combines the two. |
+| *mou_pso_inertia(0.7,0.4,0)* | real | Particle swarm inertia weight, supplied as three values: the initial inertia, the final inertia and the number of iterations over which the inertia changes linearly from its initial to its final value. If the third value is zero, the inertia is held constant at its initial value. |
+| *mou_pso_rfit(2.0)* | real | Maximum value that the particle swarm α can take, if it is adjusted. |
+| *mou_pso_rramp(-500)* | real | Particle swarm RRAMP variable, which controls how α is adjusted each iteration if α is 0.0. |
+| *mou_pso_social_const(2.0)* | real | Particle swarm social constant. If two comma-separated values are supplied, the constant varies linearly from the first to the second over NOPTMAX generations. |
+| *mou_pso_vmax_factor(0.8)* | real | Particle swarm VMAX factor. |
+| *mou_risk_objective(false)* | Boolean | Treat risk as an objective. Requires an adjustable parameter named *\_risk\_* and active chance processes. |
+| *mou_save_population_every(-1)* | integer | Interval, in generations, at which generation-specific population files are saved. A value of zero or less saves none. |
+| *mou_shuffle_fixed_pars(false)* | Boolean | Shuffle the per-member values of fixed parameters across the new population every generation, rather than keeping each member’s fixed values with it. Only has an effect when the population carries per-member fixed parameter values. |
 | *mou_simplex_factors(0.5,0.6,0.7,0.8)* | real | Backtracking points to test along each reflected simplex individual. |
 | *mou_simplex_mutation(false)* | Boolean | Add Gaussian mutation to the reflected simplex individuals. |
+| *mou_simplex_reflections(10)* | integer | Number of poorly performing individuals to reflect. Must be less than the population size minus 1. |
 | *mou_use_multigen_population(false)* | Boolean | Retain and reuse all members across all generations when evaluating dominance and feasibility. This reinforces the preference for feasible solutions, which can help with highly nonlinearly constrained problems. With a large population and many generations it slows PESTPP-MOU, because a much larger number of members must be dominance sorted. Activated automatically when chances are evaluated at “all” chance points and reused across generations. |
+| *mou_verbose_level(1)* | integer | Level of verbosity. 1 is minimal and 4 is everything. |
 | *opt_chance_schedule* | text | A two-column ASCII file that sets when chances are re-evaluated. Generations not listed are not re-evaluated. This gives finer control over chance evaluation than *opt_recalc_chance_every*. |
-| *mou_ppd_beta(0.5)* | real | Level of confidence required for probabilistic Pareto dominance sorting when “nsga_ppd” is the environmental selector. |
 | *opt_use_robust(false)* | Boolean | Use robust optimisation instead of chance constraints: each population member is paired with its own realisation of the uncertain parameters, and no risk shifting is done. Mutually exclusive with a non-neutral *opt_risk*. Requires uncertain parameters (an adjustable group not listed in *opt_dec_var_groups*) and a stack, supplied with *opt_par_stack* or drawn using *opt_stack_size*. See section 13.2.2. |
-| *mou_max_nn_search* | integer | Number of nearest neighbours examined when the crowding distance is calculated for probabilistic Pareto dominance sorting. Defaults to *mou_population_size*. |
-| *mou_fit_gamma(0.25)* | real | Confidence level used in the crowding distance calculation for probabilistic Pareto dominance sorting. If zero, it is derived from *mou_ppd_beta* and *mou_fit_epsilon*. |
-| *mou_fit_epsilon(0.05)* | real | Used with *mou_ppd_beta* to derive the confidence level when *mou_fit_gamma* is zero. |
-| *mou_shuffle_fixed_pars(false)* | Boolean | Shuffle the per-member values of fixed parameters across the new population every generation, rather than keeping each member’s fixed values with it. Only has an effect when the population carries per-member fixed parameter values. |
-| *mou_debug_dv_handling(false)* | Boolean | Debugging flag. If true, no redraws are attempted when particle swarm decision-variable values fall outside their bounds. |
 | *random_seed(358183147)* | unsigned integer | Seed for the random number generator. Used for drawing the initial population, for the generators, for any chance-constraint stack, and for the member pairing under *opt_use_robust*. Also accepted as *rand_seed*. |
 
 Table 13.2. PESTPP-MOU control variables. PESTPP-MOU shares many other control variables with PESTPP-OPT.
@@ -5860,45 +5893,45 @@ As is the usual protocol for members of the PEST++ suite, values of control vari
 
 | Variable | Type | Role |
 |---|---|---|
-| *sqp_num_reals(50)* | integer | Number of decision-variable realisations used to estimate the stochastic gradient. Must be positive: PESTPP-SQP uses only the ensemble gradient, so a value of zero or less leaves it with no way to compute a search direction and the run is refused. Ignored when *sqp_dv_en* supplies an ensemble, which brings its own size. |
-| *sqp_dv_en* | text | Initial decision-variable ensemble file (CSV, JCO or JCB). If not supplied, realisations are drawn from the prior parameter covariance. |
-| *sqp_restart_obs_en* | text | Observation ensemble file (CSV, JCO or JCB) with which to hot-start. Must correspond to the decision-variable ensemble. |
-| *sqp_alpha_mults(0.001,0.005,0.01,0.1,0.5,1.0)* | real | Line-search scale multipliers applied to the KKT search direction. |
-| *sqp_num_refined_search_pts(1)* | integer | Number of intermediate (adaptively refined) candidate points added around the best line-search scale factor. |
-| *sqp_filter_tol(0.001)* | real | Tolerance for objective function and violation dominance in the filter acceptance criterion. |
-| *sqp_working_set_tol(0.10)* | real | Relative tolerance used to classify an inequality constraint as active (in the working set). |
-| *sqp_viol_pad(1e-4)* | real | Feasibility tolerance used by the filter. Individual constraint violations smaller than this value are ignored, and a solution whose total constraint violation is smaller than this value is treated as feasible. |
-| *sqp_update_hessian(true)* | Boolean | Update the Hessian every iteration. If false, the identity matrix is used throughout. |
-| *sqp_hessian_update_method(bfgs)* | text | Hessian update formula: “bfgs” (with Powell damping), “sr1” or “stosag” (ensemble-approximated curvature). |
-| *sqp_powell_damping_factor(0.2)* | real | Damping factor used in Powell’s modification of the BFGS update to maintain positive definiteness. |
-| *sqp_hess_max_cond_num(1e8)* | real | Maximum condition number allowed for the Hessian before regularisation is applied. |
-| *sqp_reset_hessian_every(-1)* | integer | Reset the Hessian to the identity matrix every N iterations. -1 disables periodic resets. |
-| *sqp_use_ensemble_approx_hessian(true)* | Boolean | Use the ensemble-approximated (StoSAG-based) curvature to initialise the Hessian at the first iteration. |
-| *sqp_solve_method(null)* | text | KKT subproblem solver: “null” (null-space method) or “direct” (direct KKT solution). |
-| *sqp_rescale_search_dir(true)* | Boolean | Rescale the KKT search direction by parameter ranges before the line search. |
-| *sqp_subset_size(-10)* | integer | Number of ensemble members used in the line search. Negative values are interpreted as a percentage of the current ensemble size. |
-| *sqp_enforce_bounds(true)* | Boolean | Clamp line-search candidate decision variables to their bounds before they are run. |
 | *opt_use_robust(false)* | Boolean | Use robust optimisation: each decision-variable realisation is paired with its own uncertain-parameter realisation, and the ensemble is optimised as it stands. No risk shifting is done, so this cannot be combined with a non-neutral *opt_risk*. Supported by PESTPP-SQP and PESTPP-MOU; PESTPP-OPT rejects it. For PESTPP-SQP, a supplied *sqp_dv_en* must contain the uncertain parameters. For PESTPP-MOU, see section 13.2.2. |
-| *sqp_risk* | n/a | Deprecated. PESTPP-SQP stops with an error message if it is supplied. Use *opt_risk* for chance constraints, or *opt_use_robust* for robust optimisation. |
+| *random_seed(358183147)* | unsigned integer | Seed for the random number generator. Used for drawing the decision-variable ensemble, for the adaptive covariance draws and for any chance-constraint stack. Also accepted as *rand_seed*. |
+| *sqp_alpha_mults(0.001,0.005,0.01,0.1,0.5,1.0)* | real | Line-search scale multipliers applied to the KKT search direction. |
+| *sqp_cma_bound_handling(reject)* | text | How to treat an adaptive covariance draw that falls outside the decision-variable bounds. “reject” redraws the whole vector, up to a maximum number of attempts; “reflect” folds the offending decision variable back inside its bounds; “clip” pins it to the bound. On problems with many decision variables, whole-vector rejection can dominate the run time, and “reflect” or “clip” is then a better choice. |
+| *sqp_cma_c1(-1)* | real | Rank-one learning rate for the covariance update. -1 uses the automatically computed CMA default. |
+| *sqp_cma_cc(-1)* | real | Cumulation time scale for the rank-one evolution path. -1 uses the automatically computed CMA default. |
+| *sqp_cma_cmu(-1)* | real | Rank-mu learning rate for the covariance update. -1 uses the automatically computed CMA default. |
+| *sqp_cma_parent_num(-1)* | integer | Number of parent members used in the adaptive covariance update. -1 uses one quarter of the ensemble size. |
+| *sqp_cma_reinflation_factor(-1)* | real | Multiplicative reinflation applied to the covariance matrix when the base realisation is infeasible. -1 disables explicit reinflation. |
+| *sqp_cma_stepsize_control(false)* | Boolean | Enable experimental step-size adaptation through a sigma evolution path. |
+| *sqp_debug_cma(false)* | Boolean | Debugging flag. Record the CMA-approximated covariance matrix and update metrics. |
+| *sqp_debug_enable_constraint_weighted_jco(true)* | Boolean | If true, the constraint gradients are estimated using realisation weights specific to each constraint in the cross-covariance calculation. If false, all realisations are weighted equally. |
+| *sqp_debug_hessian(false)* | Boolean | Debugging flag. Record the Hessian approximation, including after regularisation, in the run record file. |
+| *sqp_debug_stosag_grad(false)* | Boolean | Debugging flag. Record the gradient calculated from the ensemble (StoSAG) in the run record file. |
+| *sqp_dv_en* | text | Initial decision-variable ensemble file (CSV, JCO or JCB). If not supplied, realisations are drawn from the prior parameter covariance. |
+| *sqp_enforce_bounds(true)* | Boolean | Clamp line-search candidate decision variables to their bounds before they are run. |
+| *sqp_filter_tol(0.001)* | real | Tolerance for objective function and violation dominance in the filter acceptance criterion. |
+| *sqp_hess_max_cond_num(1e8)* | real | Maximum condition number allowed for the Hessian before regularisation is applied. |
+| *sqp_hessian_update_method(bfgs)* | text | Hessian update formula: “bfgs” (with Powell damping), “sr1” or “stosag” (ensemble-approximated curvature). |
 | *sqp_max_consec_infeas_ies(3)* | integer | Number of consecutive infeasible iterations after which PESTPP-SQP switches to PESTPP-IES-based feasibility recovery. |
-| *sqp_seek_feas_max_iter(3)* | integer | Maximum number of PESTPP-IES iterations during feasibility recovery. |
-| *sqp_use_ies_infeas(false)* | Boolean | If the initial solution violates the constraints, use the PESTPP-IES-based feasibility search to find a feasible point before the optimisation begins. See also *sqp_max_consec_infeas_ies* and *sqp_seek_feas_max_iter*. |
+| *sqp_max_reinflation_cond_num(500.0)* | real | Maximum condition number of the covariance matrix permitted before reinflation is triggered. |
+| *sqp_num_reals(50)* | integer | Number of decision-variable realisations used to estimate the stochastic gradient. Must be positive: PESTPP-SQP uses only the ensemble gradient, so a value of zero or less leaves it with no way to compute a search direction and the run is refused. Ignored when *sqp_dv_en* supplies an ensemble, which brings its own size. |
+| *sqp_num_refined_search_pts(1)* | integer | Number of intermediate (adaptively refined) candidate points added around the best line-search scale factor. |
+| *sqp_powell_damping_factor(0.2)* | real | Damping factor used in Powell’s modification of the BFGS update to maintain positive definiteness. |
+| *sqp_rescale_search_dir(true)* | Boolean | Rescale the KKT search direction by parameter ranges before the line search. |
+| *sqp_reset_hessian_every(-1)* | integer | Reset the Hessian to the identity matrix every N iterations. -1 disables periodic resets. |
+| *sqp_restart_obs_en* | text | Observation ensemble file (CSV, JCO or JCB) with which to hot-start. Must correspond to the decision-variable ensemble. |
+| *sqp_risk* | n/a | Deprecated. PESTPP-SQP stops with an error message if it is supplied. Use *opt_risk* for chance constraints, or *opt_use_robust* for robust optimisation. |
+| *sqp_save_cov_every(-1)* | integer | Save the adaptive covariance matrix every N iterations. -1 disables saving. |
 | *sqp_scale_down_factor(1.0)* | real | Factor by which the base search-direction scale is reduced when the previous step was rejected. |
 | *sqp_search_method(line)* | text | How the step length along the search direction is chosen. “line”, “line_search” or “ls” performs a line search over *sqp_alpha_mults*. “trust_region”, “trust” or “tr” uses a trust region instead. |
-| *sqp_cma_parent_num(-1)* | integer | Number of parent members used in the adaptive covariance update. -1 uses one quarter of the ensemble size. |
-| *sqp_cma_c1(-1)* | real | Rank-one learning rate for the covariance update. -1 uses the automatically computed CMA default. |
-| *sqp_cma_cmu(-1)* | real | Rank-mu learning rate for the covariance update. -1 uses the automatically computed CMA default. |
-| *sqp_cma_cc(-1)* | real | Cumulation time scale for the rank-one evolution path. -1 uses the automatically computed CMA default. |
-| *sqp_cma_reinflation_factor(-1)* | real | Multiplicative reinflation applied to the covariance matrix when the base realisation is infeasible. -1 disables explicit reinflation. |
-| *sqp_max_reinflation_cond_num(500.0)* | real | Maximum condition number of the covariance matrix permitted before reinflation is triggered. |
-| *sqp_save_cov_every(-1)* | integer | Save the adaptive covariance matrix every N iterations. -1 disables saving. |
-| *sqp_cma_stepsize_control(false)* | Boolean | Enable experimental step-size adaptation through a sigma evolution path. |
-| *sqp_cma_bound_handling(reject)* | text | How to treat an adaptive covariance draw that falls outside the decision-variable bounds. “reject” redraws the whole vector, up to a maximum number of attempts; “reflect” folds the offending decision variable back inside its bounds; “clip” pins it to the bound. On problems with many decision variables, whole-vector rejection can dominate the run time, and “reflect” or “clip” is then a better choice. |
-| *sqp_debug_hessian(false)* | Boolean | Debugging flag. Record the Hessian approximation, including after regularisation, in the run record file. |
-| *sqp_debug_cma(false)* | Boolean | Debugging flag. Record the CMA-approximated covariance matrix and update metrics. |
-| *sqp_debug_stosag_grad(false)* | Boolean | Debugging flag. Record the gradient calculated from the ensemble (StoSAG) in the run record file. |
-| *sqp_debug_enable_constraint_weighted_jco(true)* | Boolean | If true, the constraint gradients are estimated using realisation weights specific to each constraint in the cross-covariance calculation. If false, all realisations are weighted equally. |
-| *random_seed(358183147)* | unsigned integer | Seed for the random number generator. Used for drawing the decision-variable ensemble, for the adaptive covariance draws and for any chance-constraint stack. Also accepted as *rand_seed*. |
+| *sqp_seek_feas_max_iter(3)* | integer | Maximum number of PESTPP-IES iterations during feasibility recovery. |
+| *sqp_solve_method(null)* | text | KKT subproblem solver: “null” (null-space method) or “direct” (direct KKT solution). |
+| *sqp_subset_size(-10)* | integer | Number of ensemble members used in the line search. Negative values are interpreted as a percentage of the current ensemble size. |
+| *sqp_update_hessian(true)* | Boolean | Update the Hessian every iteration. If false, the identity matrix is used throughout. |
+| *sqp_use_ensemble_approx_hessian(true)* | Boolean | Use the ensemble-approximated (StoSAG-based) curvature to initialise the Hessian at the first iteration. |
+| *sqp_use_ies_infeas(false)* | Boolean | If the initial solution violates the constraints, use the PESTPP-IES-based feasibility search to find a feasible point before the optimisation begins. See also *sqp_max_consec_infeas_ies* and *sqp_seek_feas_max_iter*. |
+| *sqp_viol_pad(1e-4)* | real | Feasibility tolerance used by the filter. Individual constraint violations smaller than this value are ignored, and a solution whose total constraint violation is smaller than this value is treated as feasible. |
+| *sqp_working_set_tol(0.10)* | real | Relative tolerance used to classify an inequality constraint as active (in the working set). |
 
 Table 14.2. PESTPP-SQP control variables. PESTPP-SQP shares many other control variables with PESTPP-OPT.
 
