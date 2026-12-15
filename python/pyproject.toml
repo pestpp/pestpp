@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68", "wheel"]
+requires = ["setuptools>=77", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,7 +7,7 @@ name = "pestpp"
 description = "Python interface to the PEST++ suite of parameter estimation and uncertainty analysis tools"
 readme = "README.md"
 requires-python = ">=3.9"
-license = "MIT"
+license = "CC0-1.0"
 authors = [{ name = "PEST++ Development Team" }]
 keywords = ["pest", "pest++", "parameter estimation", "uncertainty", "data assimilation"]
 classifiers = [

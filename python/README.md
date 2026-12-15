@@ -7,17 +7,28 @@ this is a 0.x preview - see [stability](#stability) before you build anything on
 
 ## two layers
 
-| module | what it is | needs |
-|---|---|---|
-| `pestpp_lib.py` | thin binding - one method per c function, same names | numpy |
-| `pestpp.py` | the friendly layer - pandas/pyemu objects, tool classes | numpy, pandas, pyemu |
+| module | what it is |
+|---|---|
+| `pestpp` | the friendly layer - pandas/pyemu objects, tool classes (`from pestpp import Ies`) |
+| `pestpp.pestpp_lib` | thin binding - one method per c function, same names |
 
-use `pestpp.py` unless you have a reason not to. `pestpp_lib.py` doesnt import pyemu, so if you
-are building something directly on the c api you dont have to drag pyemu along with it.
+both live in the `pestpp` package (`python/pestpp/`). use `pestpp` unless you have a reason not
+to. the package needs numpy, pandas and pyemu, and importing `pestpp.pestpp_lib` goes through the
+package, so it loads them too.
 
 ## install
 
-there is no pip package yet - see [stability](#stability). two ways to set it up:
+### with pip
+
+```bash
+pip install pestpp
+```
+
+this installs the `pestpp` package with the library inside it, and puts the command line programs
+(`pestpp-ies`, `pestpp-glm`, ... and `pestpp-appl`) on your path. numpy, pandas and pyemu come with
+it. wheels are built for windows (64-bit), linux (x86_64, glibc 2.28 or newer) and mac (apple
+silicon, macos 14 or newer). nothing else to set - `find_library()` uses the library in the
+package.
 
 ### from a release bundle (no build)
 
@@ -27,13 +38,14 @@ the release tarball has everything - the library, the header and these python fi
 bin/pestpp-api.dylib   (or .so / .dll)
 bin/pestpp-ies, -da, -glm, ...
 include/pestpp-api.h
-python/pestpp.py, pestpp_lib.py, README.md
+python/pestpp/         (the package)
+python/README.md
 ```
 
 so just extract it and put the python directory on your path:
 
 ```bash
-tar xzf pestpp-5.2.x-mac.tar.gz          # or unzip the windows bundle
+tar xzf pestpp-6.x.x-mac.tar.gz          # or unzip the windows bundle
 ```
 
 ```python
@@ -42,8 +54,8 @@ sys.path.insert(0, "/path/to/pestpp/python")
 from pestpp import Ies
 ```
 
-nothing else to set. `find_library()` looks in `../bin` relative to itself, which is where the
-library is in this layout.
+nothing else to set. `find_library()` looks in the `bin` directory at the top of the bundle (two
+levels up from `python/pestpp/`), which is where the library is in this layout.
 
 dont mix and match a python directory from one version with a library from another - they move
 together right now, and if they dont match you get a ctypes error about a missing symbol, which
@@ -66,7 +78,7 @@ modification time, so an installed copy next to the exes and a fresh build tree 
 ## checking what you have
 
 ```bash
-python python/pestpp_lib.py
+python -m pestpp.pestpp_lib
 ```
 
 ```
@@ -194,4 +206,4 @@ change its shape. until 1.0:
 if you need something that wont move on you, run the exes.
 
 if something surprises you, or you had to write a workaround, please say so - and include the
-`python pestpp_lib.py` block.
+`python -m pestpp.pestpp_lib` block.
