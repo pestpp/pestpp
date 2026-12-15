@@ -169,6 +169,7 @@ private:
 
 	void drop_missing_realizations(ParameterEnsemble& cycle_pe);
 	void drop_missing_realizations(ObservationEnsemble& cycle_oe);
+	void align_cycle_rows(Ensemble& cycle_en, const Ensemble& global_en, const std::string& tag);
 };
 
 #endif /* DA_CYCLE_DRIVER_H_ */

@@ -613,6 +613,8 @@ PestppOptions::ARG_STATUS PestppOptions::assign_value_by_key_legacy(string key, 
 			glm_normal_form = GLMNormalForm::PRIOR;
 		else if (value == "HP")
 			glm_normal_form = GLMNormalForm::HP;
+		else if (value == "JACOBI")
+			glm_normal_form = GLMNormalForm::JACOBI;
 	}
 
 	else if (key == "GLM_DEBUG_DER_FAIL")
@@ -765,6 +767,10 @@ PestppOptions::ARG_STATUS PestppOptions::assign_value_by_key_legacy(string key, 
 	else if (key == "OPT_RISK")
 	{
 		convert_ip(value, opt_risk);
+	}
+	else if (key == "OPT_CHANCE_SHARE_DV_WEIGHT")
+	{
+		convert_ip(value, opt_chance_share_dv_weight);
 	}
 
 	else if (key == "OPT_ITER_DERINC_FAC")
@@ -1504,6 +1510,13 @@ bool PestppOptions::assign_value_by_key_continued(const string& key, const strin
 		return true;
 	}
 
+	if (key == "PANTHER_SECRET")
+	{
+		// org_value, not value: the secret must keep its case
+		panther_secret = org_value;
+		return true;
+	}
+
 	if (key == "PANTHER_AGENT_NO_PING_TIMEOUT_SECS")
 	{
 		convert_ip(value, panther_agent_no_ping_timeout_secs);
@@ -1722,11 +1735,6 @@ bool PestppOptions::assign_mou_value_by_key(const string& key, const string& val
 		convert_ip(value, mou_save_population_every);
 		return true;
 	}
-	else if (key == "MOU_PSO_OMEGA")
-	{
-		convert_ip(value, mou_pso_omega);
-		return true;
-	}
 	else if (key == "MOU_PSO_SOCIAL_CONST")
 	{
 		mou_pso_social_const.clear();
@@ -1791,34 +1799,9 @@ bool PestppOptions::assign_mou_value_by_key(const string& key, const string& val
 		mou_pso_dv_bound_handling = upper_cp(strip_cp(value));
 		return true;
 	}
-	else if (key == "MOU_OUTER_REPO_OBS_FILE")
-	{
-		mou_outer_repo_obs_file = org_value;
-		return true;
-		}
 	else if (key == "MOU_MAX_NN_SEARCH")
 	{
 		convert_ip(value, mou_max_nn_search);
-		return true;
-		}
-	else if (key == "MOU_HYPERVOLUME_EXTREME")
-	{
-		convert_ip(value, mou_hypervolume_extreme);
-		return true;
-		}
-	else if (key == "MOU_INFILL_SIZE")
-	{
-		convert_ip(value, mou_infill_size);
-		return true;
-		}
-	else if (key == "MOU_RESAMPLE_EVERY")
-	{
-		convert_ip(value, mou_resample_every);
-		return true;
-		}
-	else if (key == "MOU_RESAMPLE_COMMAND")
-	{
-		mou_resample_command = value;
 		return true;
 		}
 	else if (key == "MOU_PPD_BETA")
@@ -2146,6 +2129,8 @@ void PestppOptions::summary_legacy(ostream& os) const
 	os << "panther_agent_restart_on_error: " << panther_agent_restart_on_error << endl;
 	os << "panther_worker_partial_obs_command: " << panther_worker_partial_obs_command << endl;
 	os << "panther_worker_status_file: " << panther_worker_status_file << endl;
+	// never echo the secret itself
+	os << "panther_secret: " << (panther_secret.empty() ? "" : "<set>") << endl;
 	os << "reg_use_achievable_target: " << reg_use_achievable_target << endl;
 	os << "panther_agent_no_ping_timeout_secs: " << panther_agent_no_ping_timeout_secs << endl;
 	os << "panther_debug_loop: " << panther_debug_loop << endl;
@@ -2188,6 +2173,8 @@ void PestppOptions::summary_legacy(ostream& os) const
 		norm_str = "PRIOR";
 	else if (glm_normal_form == GLMNormalForm::HP)
 		norm_str = "HP";
+	else if (glm_normal_form == GLMNormalForm::JACOBI)
+		norm_str = "JACOBI";
 	os << "glm_normal_form: " << norm_str << endl;
 	os << "glm_hp_lambdas:" << glm_hp_lambdas << endl;
 	os << "glm_panther_lambdas" << glm_panther_lambdas << endl;
@@ -2230,6 +2217,7 @@ os << endl << "...pestpp-swp options:" << endl;
 		os << v << ",";
 	os << endl;
 	os << "opt_risk: " << opt_risk << endl;
+	os << "opt_chance_share_dv_weight: " << opt_chance_share_dv_weight << endl;
 	os << "opt_use_robust: " << opt_use_robust << endl;
 	os << "opt_iter_derinc_fac: " << opt_iter_derinc_fac << endl;
 	os << "opt_direction: " << opt_direction << endl;
@@ -2298,7 +2286,6 @@ os << endl << "...pestpp-swp options:" << endl;
 	os << "mou_mutation_prob: " << mou_mutation_prob << endl;
 	os << "mou_de_f: " << mou_de_f << endl;
 	os << "mou_save_population_every: " << mou_save_population_every << endl;
-	os << "mou_pso_omega: " << mou_pso_omega << endl;
 	os << "mou_pso_inertia (IINER, FINERT, INITER): " << endl;
 	for (auto& f : mou_pso_inertia)
 	{
@@ -2516,6 +2503,7 @@ void PestppOptions::set_defaults_legacy()
 	set_opt_ext_var_groups(vector<string>());
 	set_opt_constraint_groups(vector<string>());
 	set_opt_risk(0.5);
+	set_opt_chance_share_dv_weight(0.5);
 	set_opt_use_robust(false);
 	set_opt_direction(1.0);
 	set_opt_iter_tol(0.001);
@@ -2583,7 +2571,6 @@ void PestppOptions::set_defaults_legacy()
 	set_mou_mutation_probability(-999);
 	set_mou_de_f(0.8);
 	set_mou_save_population_every(-1);
-	set_mou_pso_omega(0.7);
 	set_mou_pso_cognitive_const(vector<double>{2.0});
 	set_mou_pso_social_const(vector<double>{2.0});
 	set_mou_pso_alpha(1.0);
@@ -2592,15 +2579,10 @@ void PestppOptions::set_defaults_legacy()
 	set_mou_pso_inertia(vector<double>{0.7, 0.4, 0});
 	set_mou_pso_vmax_factor(0.8);
 	set_mou_pso_dv_bound_handling("CLAMP");
-	set_mou_outer_repo_obs_file("");
 	set_mou_max_nn_search(get_mou_population_size());
-	set_mou_hypervolume_extreme(1e+10);
-	set_mou_infill_size(100);
 	set_mou_ppd_beta(0.5);
 	set_mou_fit_epsilon(0.05);
 	set_mou_fit_gamma(0.25);
-	set_mou_resample_every(-1);
-	set_mou_resample_command("");
 	set_mou_population_schedule("");
 	set_mou_simplex_reflections(10);
 	set_mou_simplex_factors(vector<double>{0.5, 0.6, 0.7, 0.8});
@@ -2733,6 +2715,7 @@ void PestppOptions::set_defaults_legacy()
 	set_panther_agent_restart_on_error(false);
 	set_panther_worker_partial_obs_command("");
 	set_panther_worker_status_file("");
+	set_panther_secret("");
 	set_reg_use_achievable_target(true);
 	set_panther_agent_no_ping_timeout_secs(-1);
 	set_panther_agent_max_failed_run_delta(0);

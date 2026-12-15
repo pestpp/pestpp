@@ -645,9 +645,12 @@ def run_mou(risk_obj=False,chance_points="single",risk=0.5,stack_size=10,
     m_d = t_d.replace("template","master")
     if len(tag) > 0:
         m_d += "_" + tag
-    pyemu.os_utils.start_workers(t_d,"pestpp-mou","henry.pst",
+    # the built exe and the module port, not a bare "pestpp-mou" - that runs whatever
+    # pestpp-mou is first on PATH rather than the one just built
+    pyemu.os_utils.start_workers(t_d,exe_path,"henry.pst",
                                  num_workers=num_workers,master_dir=m_d,
-                                 verbose=True, worker_root="henry")
+                                 verbose=True, worker_root="henry", port=port)
+    return m_d
 
 
 
@@ -760,7 +763,8 @@ def plot_domain(cwd,include_pred=False):
     
 
     plt.tight_layout()
-    plt.savefig("henry_domain.pdf")
+    # into the run dir, not the repo root - henry_domain.pdf at the root is a tracked file
+    plt.savefig(os.path.join(cwd,"henry_domain.pdf"))
     plt.close(fig)
 
 
@@ -793,7 +797,28 @@ def simple_henry_test():
 
     plot_domain(os.path.join("henry", "henry_temp"))
     setup_pst()
-    run_mou(risk=0.65,tag="65_single_once",num_workers=10,noptmax=10,pop_size=10,stack_size=10)
+    noptmax = 3
+    risk = 0.65
+    # pop 50 / stack 30 are the original sizes - at pop 10 / stack 10 the search never
+    # reaches the feasible region
+    m_d = run_mou(risk=risk,tag="65_single_once",num_workers=10,noptmax=noptmax,
+                  pop_size=50,stack_size=30)
+
+    # the risk that was asked for is the one that was used
+    with open(os.path.join(m_d,"henry.rec"),'r') as f:
+        rec = f.read().lower()
+    assert "opt_risk: {0}".format(risk) in rec
+
+    # every generation was run and the last one has feasible members on the first front
+    sum_file = os.path.join(m_d,"henry.pareto.summary.csv")
+    assert os.path.exists(sum_file),sum_file
+    df = pd.read_csv(sum_file)
+    assert df.generation.max() == noptmax,df.generation.max()
+    final = df.loc[df.generation==noptmax,:]
+    print(final)
+    assert final.shape[0] > 0
+    assert final.is_feasible.sum() > 0,"no feasible members in the final generation"
+    assert final.loc[final.is_feasible==1,"nsga2_front"].min() == 1
 
 
 

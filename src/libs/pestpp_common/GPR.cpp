@@ -384,13 +384,25 @@ double GPutils::gamma_quantile(double a, double p)
 	return mid;
 }
 
-GPPrior GPutils::darg(double d_start, const Eigen::MatrixXd& X, int samp_size)
+GPPrior GPutils::darg(double d_start, const Eigen::MatrixXd& X, GPKernel kernel, int samp_size)
 {
 	GPPrior p;
 	Eigen::MatrixXd Xs = X;
 	if (X.rows() > samp_size)
-		Xs = X.topRows(samp_size);
+	{
+		//every k-th row rather than the first samp_size rows, so ordered designs (grids,
+		//sorted samples) still give the full spread of distances
+		Xs.resize(samp_size, X.cols());
+		double stride = (double)X.rows() / (double)samp_size;
+		for (int i = 0; i < samp_size; i++)
+			Xs.row(i) = X.row((int)(i * stride));
+	}
 	Eigen::MatrixXd D = distance(Xs, Xs);
+	//distance() gives squared distances, which is what d scales for the squared exponential
+	//kernel (exp(-r^2/d)).  the other kernels scale plain distance (exp(-r/d)), so the start,
+	//bounds and prior for d have to come from r, not r^2
+	if (kernel != GPKernel::SquaredExponential)
+		D = D.cwiseSqrt();
 	vector<double> dvals;
 	double dmin = numeric_limits<double>::max();
 	double dmax = 0.0;
@@ -529,7 +541,9 @@ Eigen::VectorXd GPutils::alc(const GP& gp, const Eigen::MatrixXd& Xcand, const E
 	}
 
 	Eigen::VectorXd scores = Eigen::VectorXd::Constant(ncand, -numeric_limits<double>::infinity());
-	double dfrat = df / (df - 2.0);
+	//only the ranking of the scores matters, and n/(n-2) is negative (n=1) or infinite (n=2)
+	//for a tiny design, which would flip or flatten the ranking
+	double dfrat = (df > 2.0) ? df / (df - 2.0) : 1.0;
 	for (int c = 0; c < ncand; c++)
 	{
 		if (mui[c] <= dbl_eps())
@@ -575,6 +589,7 @@ void GP::build(const Eigen::MatrixXd& X_, const Eigen::VectorXd& Z_, double d_, 
 	has_dK_ = false;
 	dK.resize(0, 0);
 	d2K.resize(0, 0);
+	dK_d = -1.0;
 	refresh();
 }
 
@@ -589,25 +604,29 @@ void GP::refresh()
 		throw runtime_error("GP::refresh(): covariance not positive definite");
 	Eigen::MatrixXd L = llt.matrixL();
 	ldetK = 2.0 * L.diagonal().array().log().sum();
-	Ki = llt.solve(Eigen::MatrixXd::Identity(n, n));
+	//the likelihood only needs the cholesky - the explicit inverse is most of the cost and
+	//brent never uses it
+	if (!lik_only)
+		Ki = llt.solve(Eigen::MatrixXd::Identity(n, n));
 	KiZ = llt.solve(Z);
 	phi = Z.dot(KiZ);
 	if (phi <= 0.0)
 		phi = numeric_limits<double>::min();
-	if (has_dK_)
+	if (has_dK_ && (dK_d != d))
 		refresh_dK();
 }
 
 void GP::refresh_dK()
 {
 	GPutils::diff_covar_symm(X, d, kernel, dK, d2K);
+	dK_d = d;
 }
 
 void GP::new_dK()
 {
 	if (has_dK_)
 		return;
-	GPutils::diff_covar_symm(X, d, kernel, dK, d2K);
+	refresh_dK();
 	has_dK_ = true;
 }
 
@@ -625,6 +644,46 @@ void GP::update_params(double d_, double g_)
 	refresh();
 }
 
+void GP::add_point(const Eigen::RowVectorXd& x, double z)
+{
+	//add one design point by updating Ki, phi and log det K directly (block inverse) instead
+	//of a fresh cholesky.  K itself is not kept up to date - the next refresh rebuilds it
+	int n = (int)X.rows();
+	Eigen::MatrixXd xm = x;
+	Eigen::VectorXd kstar = GPutils::covar(X, xm, d, kernel).col(0);
+	Eigen::VectorXd Kik = Ki * kstar;
+	double mu = 1.0 + g - kstar.dot(Kik);
+	if (mu <= 0.0)
+	{
+		//numerically singular - fall back to a full rebuild, which throws if K really isn't pd
+		Eigen::MatrixXd Xn = x;
+		Eigen::VectorXd Zn(1);
+		Zn[0] = z;
+		update(Xn, Zn);
+		return;
+	}
+	Eigen::VectorXd gv = -Kik / mu;
+	Eigen::MatrixXd Kin(n + 1, n + 1);
+	Kin.topLeftCorner(n, n) = Ki + mu * gv * gv.transpose();
+	Kin.col(n).head(n) = gv;
+	Kin.row(n).head(n) = gv.transpose();
+	Kin(n, n) = 1.0 / mu;
+	Ki.swap(Kin);
+	X.conservativeResize(n + 1, Eigen::NoChange);
+	X.row(n) = x;
+	Z.conservativeResize(n + 1);
+	Z[n] = z;
+	KiZ = Ki * Z;
+	phi = Z.dot(KiZ);
+	if (phi <= 0.0)
+		phi = numeric_limits<double>::min();
+	ldetK += log(mu);
+	K.resize(0, 0);
+	if (has_dK_)
+		delete_dK();
+	dK_d = -1.0;
+}
+
 void GP::update(const Eigen::MatrixXd& X_new, const Eigen::VectorXd& Z_new)
 {
 	Eigen::MatrixXd Xn(X.rows() + X_new.rows(), X.cols());
@@ -633,6 +692,7 @@ void GP::update(const Eigen::MatrixXd& X_new, const Eigen::VectorXd& Z_new)
 	Zn << Z, Z_new;
 	X = Xn;
 	Z = Zn;
+	dK_d = -1.0;
 	refresh();
 }
 
@@ -649,7 +709,7 @@ double GP::log_likelihood(const double* dab, const double* gab) const
 
 pair<double, double> GP::derivatives(bool lengthscale, const double* ab) const
 {
-	if (!has_dK_)
+	if (lengthscale && !has_dK_)
 		throw runtime_error("GP::derivatives(): derivative matrices not initialized");
 	int n = (int)X.rows();
 	double th = lengthscale ? d : g;
@@ -664,17 +724,36 @@ pair<double, double> GP::derivatives(bool lengthscale, const double* ab) const
 	double dllik = dlp;
 	double d2llik = d2lp;
 
-	Eigen::MatrixXd dKKi = dK * Ki;
-	Eigen::MatrixXd dKKidK = dKKi * dK;
-	dllik -= 0.5 * (Ki * dK).trace();
-	d2llik -= 0.5 * (Ki * (d2K - dKKidK)).trace();
+	if (!lengthscale)
+	{
+		//nugget: dK/dg is the identity and d2K/dg2 is zero (laGP's dllikGP_nug)
+		double tr_Ki = Ki.trace();
+		double tr_KiKi = Ki.squaredNorm(); //Ki is symmetric, so trace(Ki Ki) = sum of squares
+		Eigen::VectorXd KiKiZ = Ki * KiZ;
+		dllik -= 0.5 * tr_Ki;
+		d2llik += 0.5 * tr_KiKi;
+		d2llik -= (double)n * KiZ.dot(KiKiZ) / phi;
+		double phirat = KiZ.squaredNorm() / phi;
+		d2llik += 0.5 * (double)n * phirat * phirat;
+		dllik += 0.5 * (double)n * phirat;
+		return { dllik, d2llik };
+	}
 
-	Eigen::MatrixXd two = 2.0 * dKKidK - d2K;
-	Eigen::VectorXd KiZtwo = two * KiZ;
+	//Ki, dK and d2K are symmetric, so trace(A B) is the elementwise sum of A and B, and only one
+	//n x n product (A = Ki dK) is needed
+	Eigen::MatrixXd A = Ki * dK;
+	double tr_KidK = (Ki.array() * dK.array()).sum();
+	double tr_Kid2K = (Ki.array() * d2K.array()).sum();
+	double tr_AA = (A.array() * A.transpose().array()).sum();
+	dllik -= 0.5 * tr_KidK;
+	d2llik -= 0.5 * (tr_Kid2K - tr_AA);
+
+	//(2 dK Ki dK - d2K) KiZ, as matrix-vector products
+	Eigen::VectorXd v1 = dK * KiZ;
+	Eigen::VectorXd KiZtwo = 2.0 * (dK * (Ki * v1)) - d2K * KiZ;
 	d2llik -= 0.5 * (double)n * KiZ.dot(KiZtwo) / phi;
 
-	KiZtwo = dK * KiZ;
-	double phirat = KiZ.dot(KiZtwo) / phi;
+	double phirat = KiZ.dot(v1) / phi;
 	d2llik += 0.5 * (double)n * phirat * phirat;
 	dllik += 0.5 * (double)n * phirat;
 
@@ -697,14 +776,17 @@ double GP::optimize(bool lengthscale, double tmin, double tmax, const double* ab
 		auto objective = [&](double xval) -> double {
 			try
 			{
+				lik_only = true;
 				if (lengthscale)
 					update_params(xval, g);
 				else
 					update_params(d, xval);
+				lik_only = false;
 				return -log_likelihood(dab, gab);
 			}
 			catch (...)
 			{
+				lik_only = false;
 				return numeric_limits<double>::max();
 			}
 		};
@@ -763,11 +845,7 @@ double GP::mle(bool lengthscale, double tmin, double tmax, const double* ab, int
 					tie(dllik, d2llik) = derivatives(true, dab);
 				}
 				else
-				{
-					if (!has_dK_)
-						throw runtime_error("GP::mle(): dK required for nugget Newton MLE");
 					tie(dllik, d2llik) = derivatives(false, gab);
-				}
 
 				if (fabs(dllik) < GPutils::dbl_eps())
 				{
@@ -819,16 +897,11 @@ double GP::mle(bool lengthscale, double tmin, double tmax, const double* ab, int
 				if (lengthscale)
 					update_params(tnew, g);
 				else
-				{
-					if (has_dK_ && !restored_dK)
-					{
-						delete_dK();
-						restored_dK = true;
-					}
 					update_params(d, tnew);
-				}
 
-				if (fabs(tnew - th) < GPutils::dbl_eps())
+				//relative step test - an absolute machine-eps step is rarely reached once newton
+				//is at the answer, so it used to run to the iteration limit
+				if (fabs(tnew - th) < sqrt(GPutils::dbl_eps()) * max(1.0, fabs(th)))
 					break;
 				th = tnew;
 
@@ -951,7 +1024,7 @@ void GPR::full_gp_predict(const Eigen::MatrixXd& Xtrain, const Eigen::VectorXd& 
 	double& d_used, double& g_used,
 	Eigen::MatrixXd* dmean, Eigen::MatrixXd* ds2)
 {
-	GPPrior dp = GPutils::darg(d_in, Xtrain);
+	GPPrior dp = GPutils::darg(d_in, Xtrain, kernel);
 	GPPrior gp_ = GPutils::garg(g_in, Ztrain);
 
 	GP gp;
@@ -983,12 +1056,13 @@ void GPR::local_gp_predict(const Eigen::MatrixXd& Xtrain, const Eigen::VectorXd&
 	bool is_nn = (m == "nn");
 
 	if (end > n) end = n;
-	if (start >= end) start = max(1, end - 1);
+	//start >= end means no alc steps - the local design is just the end nearest points
+	if (start > end) start = end;
 	if (start < 1) start = 1;
 
 	int close = min(1000 + end, n);
 
-	GPPrior dp = GPutils::darg(d_in, Xtrain);
+	GPPrior dp = GPutils::darg(d_in, Xtrain, kernel);
 	GPPrior gp_ = GPutils::garg(g_in, Ztrain);
 
 	auto predict_row = [&](int r)
@@ -1021,30 +1095,74 @@ void GPR::local_gp_predict(const Eigen::MatrixXd& Xtrain, const Eigen::VectorXd&
 			}
 			gp.build(Xinit, Zinit, dp.start, gp_.start, kernel);
 
-			for (int i = start; i < end && !cand.empty(); i++)
+			//grow the design one point at a time by alc.  rather than recomputing the covariance
+			//between every candidate and the design (and its product with Ki) at each step, keep
+			//them and extend them by one column per added point, as laGP does
+			int nc = (int)cand.size();
+			int mdim = (int)Xtrain.cols();
+			Eigen::MatrixXd Xc(nc, mdim);
+			for (int c = 0; c < nc; c++)
+				Xc.row(c) = Xtrain.row(cand[c]);
+			double dd = gp.get_d();
+			double gg = gp.get_g();
+			Eigen::MatrixXd xr0 = xref;
+			Eigen::MatrixXd kx(nc, end), G(nc, end); //k(cand, design) and k(cand, design) Ki
+			kx.leftCols(start) = GPutils::covar(Xc, Xinit, dd, kernel);
+			G.leftCols(start) = kx.leftCols(start) * gp.get_Ki();
+			//k(cand, design) Ki k(design, cand), per candidate
+			Eigen::VectorXd q = (G.leftCols(start).array() * kx.leftCols(start).array()).rowwise().sum();
+			Eigen::VectorXd kxy = GPutils::covar(Xc, xr0, dd, kernel).col(0);
+			Eigen::VectorXd kvec(end);
+			kvec.head(start) = GPutils::covar(xr0, Xinit, dd, kernel).row(0).transpose();
+			int nl = start;
+			for (int i = start; (i < end) && (nc > 0); i++)
 			{
-				Eigen::MatrixXd Xcand(cand.size(), Xtrain.cols());
-				for (size_t c = 0; c < cand.size(); c++)
-					Xcand.row(c) = Xtrain.row(cand[c]);
-				Eigen::VectorXd scores = GPutils::alc(gp, Xcand, xref);
-				int w = 0;
-				double best = scores[0];
-				for (int c = 1; c < scores.size(); c++)
+				double df = (double)nl;
+				double phi = gp.get_phi();
+				//see alc(): only the ranking matters and n/(n-2) misbehaves for n <= 2
+				double dfrat = (df > 2.0) ? df / (df - 2.0) : 1.0;
+				int w = -1;
+				double best = -numeric_limits<double>::infinity();
+				for (int c = 0; c < nc; c++)
 				{
-					if (scores[c] > best)
+					double mui = 1.0 + gg - q[c];
+					if (mui <= GPutils::dbl_eps())
+						continue;
+					double dotp = -G.row(c).head(nl).dot(kvec.head(nl)) / mui;
+					double kxyc = kxy[c];
+					double sc = phi * (dotp * dotp * mui + 2.0 * dotp * kxyc + kxyc * kxyc / mui) / df * dfrat;
+					if ((w < 0) || (sc > best))
 					{
-						best = scores[c];
+						best = sc;
 						w = c;
 					}
 				}
-
-				Eigen::MatrixXd Xnew = Xtrain.row(cand[w]);
-				Eigen::VectorXd Znew(1);
-				Znew[0] = Ztrain[cand[w]];
-				gp.update(Xnew, Znew);
-
-				cand[w] = cand.back();
-				cand.pop_back();
+				if (w < 0)
+					w = 0;
+				//rank-one update of the kept candidate quantities for the chosen point
+				double mu = 1.0 + gg - q[w];
+				Eigen::VectorXd kstar = kx.row(w).head(nl).transpose();
+				Eigen::VectorXd ggv = -G.row(w).head(nl).transpose() / mu;
+				Eigen::MatrixXd xs = Xc.row(w);
+				Eigen::VectorXd kcs = GPutils::covar(Xc.topRows(nc), xs, dd, kernel).col(0);
+				Eigen::VectorXd a = -(G.topLeftCorner(nc, nl) * kstar) / mu;
+				Eigen::ArrayXd coef = a.array() * mu + kcs.array();
+				G.topLeftCorner(nc, nl).noalias() += coef.matrix() * ggv.transpose();
+				G.col(nl).head(nc) = a.array() + kcs.array() / mu;
+				q.head(nc).array() += mu * a.array().square() + 2.0 * kcs.array() * a.array() + kcs.array().square() / mu;
+				kx.col(nl).head(nc) = kcs;
+				kvec[nl] = GPutils::covar(xr0, xs, dd, kernel)(0, 0);
+				gp.add_point(Xc.row(w), Ztrain[cand[w]]);
+				nl++;
+				//drop the chosen candidate by moving the last one into its slot
+				int last = nc - 1;
+				Xc.row(w) = Xc.row(last);
+				kx.row(w) = kx.row(last);
+				G.row(w) = G.row(last);
+				q[w] = q[last];
+				kxy[w] = kxy[last];
+				cand[w] = cand[last];
+				nc--;
 			}
 		}
 
@@ -1071,6 +1189,9 @@ void GPR::local_gp_predict(const Eigen::MatrixXd& Xtrain, const Eigen::VectorXd&
 		return;
 	}
 
+	//one eigen thread per worker.  eigen keeps this in a process-wide setting, so put it back
+	//afterwards or later eigen work in the same process (an ies solve, say) stays single threaded
+	int eigen_threads = Eigen::nbThreads();
 	Eigen::setNbThreads(1);
 	int nthreads = min(num_threads, nref);
 	vector<thread> threads;
@@ -1105,6 +1226,7 @@ void GPR::local_gp_predict(const Eigen::MatrixXd& Xtrain, const Eigen::VectorXd&
 		threads.push_back(thread(queue_work, t));
 	for (int t = 0; t < nthreads; t++)
 		threads[t].join();
+	Eigen::setNbThreads(eigen_threads);
 	for (int t = 0; t < nthreads; t++)
 		if (eptrs[t])
 			rethrow_exception(eptrs[t]);

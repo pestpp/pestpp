@@ -506,10 +506,12 @@ void DaCycleDriver::end_cycle()
 	cycle_curr_pe = da->get_pe();
 	drop_missing_realizations(cycle_curr_pe);
 	cycle_curr_pe.transform_ip(curr_pe.get_trans_status());
+	align_cycle_rows(cycle_curr_pe, curr_pe, "parameter");
 	curr_pe.replace_col_vals(cycle_curr_pe.get_var_names(), *cycle_curr_pe.get_eigen_ptr());
 
 	cycle_curr_oe = da->get_oe();
 	drop_missing_realizations(cycle_curr_oe);
+	align_cycle_rows(cycle_curr_oe, curr_oe, "observation");
 	curr_oe.replace_col_vals(cycle_curr_oe.get_var_names(), *cycle_curr_oe.get_eigen_ptr());
 
 	ss.str("");
@@ -572,6 +574,28 @@ void DaCycleDriver::end_cycle()
 
 	stop_requested = stop_now;
 	cycle_index++;
+}
+
+/// replace_col_vals() copies rows by position, so the cycle ensemble has to be in the same row
+/// order as the global one first. a cycle with lambda testing hands its ensemble back in subset
+/// order (base, 13, 3, 5, ...), and copying that by position put every realization under
+/// someone else's name in the global ensemble.
+void DaCycleDriver::align_cycle_rows(Ensemble& cycle_en, const Ensemble& global_en, const string& tag)
+{
+	vector<string> gnames = global_en.get_real_names();
+	vector<string> cnames = cycle_en.get_real_names();
+	if (gnames == cnames)
+		return;
+	set<string> gset(gnames.begin(), gnames.end());
+	set<string> cset(cnames.begin(), cnames.end());
+	if ((gnames.size() != cnames.size()) || (gset != cset))
+	{
+		ofstream& frec = file_manager.rec_ofstream();
+		frec << "...WARNING: cycle " << tag << " ensemble realization names dont match the global " << tag
+			<< " ensemble, global rows are being replaced by position" << endl;
+		return;
+	}
+	cycle_en.reorder(gnames, vector<string>());
 }
 
 /// any realizations a cycle lost have to come out of the global ensemble too, otherwise the

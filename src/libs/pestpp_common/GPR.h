@@ -5,7 +5,7 @@
 	Gaussian Process Regression (GPR) utilities for the PEST++ suite.
 
 	This is a C++/Eigen port of the core math in the laGPy library
-	(https://github.com/, see the laGPy package).  It provides:
+	(the python port of the laGP R package).  It provides:
 		- selectable isotropic covariance kernels: squared-exponential
 		  (default), exponential, Matern 3/2 and Matern 5/2
 		- a full Gaussian Process with predictive mean and variance
@@ -18,7 +18,15 @@
 
 	The implementation is intentionally self contained and depends only on
 	Eigen and the C++ standard library so that it can be reused by any tool in
-	the suite (it is currently used by pestpp-sm).
+	the suite.  no tool uses it yet - it is reached through the C API
+	(pestpp_gp_* in pestpp-api.h) and the python bindings.
+
+	what the lengthscale d means depends on the kernel (r is the distance
+	between two points):
+		squared exponential: k = exp(-r^2 / d), so d is a SQUARED lengthscale
+		exponential:         k = exp(-r / d)
+		matern 3/2, 5/2:     k(r / d), so d is a plain lengthscale
+	the bounds and prior used when d is estimated follow the same units.
 */
 
 #include <vector>
@@ -65,8 +73,12 @@ public:
 	// update the hyper-parameters and refresh all derived quantities
 	void update_params(double d_, double g_);
 
-	// append new design point(s) and refresh (used by local GP design)
+	// append new design point(s) and refresh
 	void update(const Eigen::MatrixXd& X_new, const Eigen::VectorXd& Z_new);
+
+	// append one design point with a block-inverse update of Ki rather than a fresh
+	// cholesky (used by the local GP design)
+	void add_point(const Eigen::RowVectorXd& x, double z);
 
 	// log-likelihood (proportional), optionally including gamma priors on
 	// the lengthscale (dab) and/or nugget (gab); pass nullptr to skip a prior
@@ -117,6 +129,8 @@ private:
 	Eigen::MatrixXd dK;  // dK/dd (optional, for Newton MLE)
 	Eigen::MatrixXd d2K; // d2K/dd2 (optional)
 	bool has_dK_ = false;
+	double dK_d = -1.0; // the d that dK/d2K were built for - they only depend on d and the design
+	bool lik_only = false; // refresh() skips the explicit inverse (likelihood-only evaluations)
 	double ldetK = 0.0;
 	double phi = 0.0;
 	double d = 1.0;
@@ -140,7 +154,9 @@ public:
 	// dimension 'dim' of the (single) reference point xref; returns a length-n vector
 	static Eigen::VectorXd dk_dx(const Eigen::RowVectorXd& xref, const Eigen::MatrixXd& X, int dim, double d, GPKernel kernel);
 
-	static GPPrior darg(double d_start, const Eigen::MatrixXd& X, int samp_size = 1000);
+	// start, bounds and prior for d, in the units of the kernel (squared distance for the
+	// squared exponential kernel, distance for the others)
+	static GPPrior darg(double d_start, const Eigen::MatrixXd& X, GPKernel kernel, int samp_size = 1000);
 	static GPPrior garg(double g_start, const Eigen::VectorXd& Z);
 
 	static vector<int> closest_indices(int start, const Eigen::RowVectorXd& xref, const Eigen::MatrixXd& X, int close, bool sorted_flag);

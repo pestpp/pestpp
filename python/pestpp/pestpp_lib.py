@@ -1747,6 +1747,12 @@ def _gp_lib(lib_path: str | None = None):
     if lib is not None:
         return lib
     lib = CDLL(path)
+    if not hasattr(lib, "pestpp_gp_create"):
+        major, minor, patch = c_int(), c_int(), c_int()
+        lib.pestpp_get_api_version(byref(major), byref(minor), byref(patch))
+        raise PestppError("the pestpp library at '{0}' (api {1}.{2}.{3}) has no gaussian process "
+                          "calls - they need api 0.7 or later".format(
+                              path, major.value, minor.value, patch.value))
     dp = POINTER(c_double)
     lib.pestpp_gp_create.argtypes = (dp, c_int, c_int, dp, c_int, c_double, c_double, c_int,
                                      POINTER(c_void_p))
@@ -1770,8 +1776,21 @@ def _gp_lib(lib_path: str | None = None):
     return lib
 
 
+#: other spellings, the same ones the c++ side (gpr_kernel_from_string) accepts. matched after
+#: lower-casing and dropping spaces, '-', '_' and '/'
+_GP_KERNEL_ALIAS = {
+    "squaredexponential": GP_SQUARED_EXPONENTIAL, "gaussian": GP_SQUARED_EXPONENTIAL,
+    "se": GP_SQUARED_EXPONENTIAL, "sqexp": GP_SQUARED_EXPONENTIAL, "rbf": GP_SQUARED_EXPONENTIAL,
+    "exponential": GP_EXPONENTIAL, "exp": GP_EXPONENTIAL, "matern12": GP_EXPONENTIAL,
+    "matern32": GP_MATERN32, "matern52": GP_MATERN52,
+}
+
+
 def _gp_kernel(kernel) -> int:
     if isinstance(kernel, str):
+        key = "".join(ch for ch in kernel.lower() if ch not in " -_/")
+        if key in _GP_KERNEL_ALIAS:
+            return _GP_KERNEL_ALIAS[key]
         key = kernel.lower()
         if key not in GP_KERNEL:
             raise ValueError("unknown GP kernel '{0}'; expected one of {1}".format(
@@ -1783,7 +1802,8 @@ def _gp_kernel(kernel) -> int:
 
 
 def _gp_hyper(value) -> float:
-    """laGPy spells "estimate this" as None; the C ABI spells it as <= 0."""
+    """laGPy spells "estimate this" as None; the C ABI spells it as <= 0, so 0 or a negative
+    value also means estimate."""
     return 0.0 if value is None else float(value)
 
 
@@ -1853,9 +1873,14 @@ class GaussianProcess:
 
     X and Z are copied, so they can be changed or freed afterwards.
 
-    ``d`` and ``g`` follow laGPy: None estimates the hyper-parameter by maximum likelihood, a
-    number holds it fixed. The defaults (d=None, g=1e-4) are laGPy's. ``kernel`` is one of
-    "squared_exponential", "exponential", "matern32", "matern52" (or 0-3).
+    ``d`` and ``g`` follow laGPy: None (or a value <= 0) estimates the hyper-parameter by
+    maximum likelihood, a positive number holds it fixed. The defaults (d=None, g=1e-4) are
+    laGPy's. ``kernel`` is one of "squared_exponential", "exponential", "matern32", "matern52"
+    (or 0-3; "se", "rbf", "gaussian", "exp" and "matern12" are also accepted).
+
+    What ``d`` means depends on the kernel (r is the distance between two points): the
+    squared exponential kernel is exp(-r**2 / d), so d is a SQUARED lengthscale; the
+    exponential and matern kernels use r / d, so d is a plain lengthscale.
     """
 
     def __init__(self, X, Z, kernel="squared_exponential", d=None, g=1.0e-4, verb: int = 0,
@@ -1877,6 +1902,10 @@ class GaussianProcess:
         # same reasoning as PestppLib: a finalizer, not __del__, holding the handle rather than self
         self._finalizer = weakref.finalize(self, _destroy_gp, self.lib, self.handle)
         self._info = self._get_info()
+
+    def _alive(self, what: str) -> None:
+        if not self.handle:
+            raise PestppError("{0}: this GaussianProcess has been destroyed".format(what))
 
     def _check(self, status: int, what: str) -> None:
         if status <= PESTPP_OK:
@@ -1947,6 +1976,7 @@ class GaussianProcess:
         """
         Xr = _gp_matrix(Xref, "Xref", ncol=self.m)
         nref, m = Xr.shape
+        self._alive("GaussianProcess.predict")
         mean, s2, dmean, ds2 = _gp_outputs(nref, m, gradients)
         self._check(self.lib.pestpp_gp_predict(
             self.handle, _dptr(Xr), c_int(nref), c_int(m), _dptr(mean), _dptr(s2),
@@ -1956,6 +1986,9 @@ class GaussianProcess:
     def destroy(self) -> None:
         """Free the model now rather than at garbage collection. Safe to call twice."""
         self._finalizer()
+        # the freed handle must never reach the library again - it could point at a new model
+        # that reused the memory
+        self.handle = None
 
     def __enter__(self):
         return self
@@ -1985,8 +2018,14 @@ def gp_local_predict(X, Z, Xref, start: int = 6, end: int = 50, method: str = "a
         Xref   (nref, m)   ALL prediction points in one call, unlike laGPy's laGP(), which
                            takes one point per call. A single point may be (m,).
 
+    `end` is lowered to n if the training set is smaller, and `start` to `end`; with
+    start == end there are no alc steps and the design is just the end nearest points.
+    ``d``, ``g`` and ``kernel`` work as in GaussianProcess.
+
     Returns the same dict as GaussianProcess.predict(), with df = end (capped at n).
     """
+    if not isinstance(method, str) or method.lower() not in ("alc", "nn"):
+        raise ValueError("method must be 'alc' or 'nn', got {0!r}".format(method))
     lib = _gp_lib(lib_path)
     Xa = _gp_matrix(X, "X")
     Za = _gp_vector(Z, "Z")

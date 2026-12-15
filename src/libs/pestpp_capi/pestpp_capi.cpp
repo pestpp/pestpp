@@ -222,6 +222,8 @@ struct ToolAdapter
     /// any. Absent (null) both before the batch is processed and for tools that have no such
     /// thing; see PESTPP_CANDIDATE_OBS_EN.
     virtual Ensemble* candidate_obs(int idx) { (void)idx; return nullptr; }
+    /// whether this tool has candidate observation ensembles at all (only mou does)
+    virtual bool has_candidate_obs() const { return false; }
     virtual void candidate_info(int idx, double& inflation, double& backtrack)
     { (void)idx; inflation = 0.0; backtrack = 0.0; }
 
@@ -884,11 +886,12 @@ struct MouAdapter : public ToolAdapter
     Ensemble* candidate(int idx) override
     { return (gctx && (idx == 0)) ? &gctx->new_dp : nullptr; }
     // valid from process_solve_runs() (which fills new_op) through solve_finish() (which
-    // consumes it) - the same window candidate(0) is writable in, so a caller can read the
-    // just-run results here and edit the decision variables in response before they are
-    // evaluated
+    // consumes it).  before the runs are processed new_op is only an empty shell, so it is
+    // reported as absent.  the runs are already done at this point: editing candidate(0) now
+    // does not re-run anything, so edited members keep the results of their old values
     Ensemble* candidate_obs(int idx) override
-    { return (gctx && (idx == 0)) ? &gctx->new_op : nullptr; }
+    { return (gctx && (idx == 0) && (gphase == GPhase::POP_RUN)) ? &gctx->new_op : nullptr; }
+    bool has_candidate_obs() const override { return true; }
     void finalize() override { tool.finalize(); }
     int  iteration() override { return iter; }
     // mou has no convergence test - it runs the generations it was asked for
@@ -1227,7 +1230,9 @@ struct GlmAdapter : public ToolAdapter
 };
 
 /// The message for the handle-less entry points, which have nowhere else to put one.
-string g_create_error;
+//per thread, so two threads making handle-less calls at once (pestpp_gp_local_predict, say)
+//can't overwrite each other's message
+thread_local string g_create_error;
 
 /** Outstanding output redirects, innermost last.
  *
@@ -1597,6 +1602,8 @@ pestpp_status pestpp_create(const pestpp_create_options* opts, pestpp_handle* ou
                 opt.get_panther_echo_interval_milliseconds(),
                 opt.get_panther_persistent_workers(),
                 opt.get_panther_ping_interval_secs()));
+            // hmac signing of panther messages - a no-op when panther_secret is not set
+            dynamic_cast<RunManagerPanther*>(s->run_manager.get())->set_panther_secret(opt.get_panther_secret());
             // not a constructor argument, so it needs the setter - the same call all seven
             // executables make. without it the option is read and reported but never reaches
             // the run manager, which then screens on its own default no matter what the control
@@ -2087,6 +2094,12 @@ Ensemble* pick_ensemble(PestppSession* s, int id)
             if (!s->adapter->solve_is_open())
                 bad_state("candidate ensembles exist only during a deferred solve; call "
                           "pestpp_solve_prepare() first");
+            if (!s->adapter->has_candidate_obs())
+                unsupported(string("tool '") + s->adapter->name() + "' has no candidate observation "
+                            "ensembles (only mou does)");
+            if ((idx >= 0) && (idx < s->adapter->candidate_count()))
+                bad_state("candidate observation ensemble " + std::to_string(idx) + " has no results "
+                          "yet; they exist from pestpp_process_solve_runs() until pestpp_solve_finish()");
             bad_arg("no such candidate observation ensemble; there are " +
                     std::to_string(s->adapter->candidate_count()));
         }
@@ -4282,7 +4295,7 @@ pestpp_status pestpp_gp_create(const double* X, int n, int m, const double* Z, i
 
         // exactly laGPy's buildGP(): priors and bounds from the data, start there, then
         // estimate whichever hyper-parameters were asked for
-        GPPrior dp = GPutils::darg(d, Xm);
+        GPPrior dp = GPutils::darg(d, Xm, k);
         GPPrior gp_ = GPutils::garg(g, Zv);
         unique_ptr<PestppGp> h(new PestppGp());
         h->gp.build(Xm, Zv, dp.start, gp_.start, k);

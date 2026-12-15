@@ -530,7 +530,7 @@ void EnsembleSolver::update_multimodal_components(const double mm_alpha) {
     ofstream csv;
     if (pest_scenario.get_pestpp_options().get_ies_verbose_level() > 1) {
         ss.str("");
-        ss << file_manager.get_base_filename() << "." << iter << "." << ".mm.info.csv";
+        ss << file_manager.get_base_filename() << "." << iter << ".mm.info.csv";
         csv.open(ss.str());
         csv << "pe_real_name,oe_real_name";
         for (int j = 0; j < subset_size; j++) {
@@ -1086,7 +1086,11 @@ void EnsembleSolver::nonlocalized_solve(double cur_lam,bool use_glm_form, Parame
         oe_real_names.push_back(names[i]);
     vector<string> pe_real_names = pe_upgrade.get_real_names();
     string obs_center_on;
-    if ((center_on.size() > 0) && (center_on != MEDIAN_CENTER_ON_NAME)) {
+    //the median has to center the obs anomalies too - left mean-centered, they cancel the
+    //median shift in the par anomalies and the upgrade comes out the same as the mean-centered one
+    if (center_on == MEDIAN_CENTER_ON_NAME)
+        obs_center_on = MEDIAN_CENTER_ON_NAME;
+    else if (center_on.size() > 0) {
         for (int i = 0; i < pe_real_names.size(); i++) {
             if (pe_real_names[i] == center_on) {
                 obs_center_on = oe_real_names[i];
@@ -5485,10 +5489,10 @@ void EnsembleMethod::sanity_checks()
     //}
 
     string how = pest_scenario.get_pestpp_options().get_ies_subset_how();
-    if ((how != "FIRST") && (how != "LAST") && (how != "RANDOM") && (how != "PHI_BASED"))
+    if ((how != "FIRST") && (how != "LAST") && (how != "RANDOM") && (how != "PHI_BASED") && (how != "STRAT_RANDOM"))
     {
         ss.str("");
-        ss << "'subset_how' is '" << how << "' but should be 'FIRST','LAST','RANDOM','PHI_BASED'";
+        ss << "'subset_how' is '" << how << "' but should be 'FIRST','LAST','RANDOM','PHI_BASED','STRAT_RANDOM'";
         errors.push_back(ss.str());
     }
 
@@ -6448,7 +6452,8 @@ int EnsembleMethod::initialize_prepare(int cycle, bool run, bool use_existing)
     if (pest_scenario.get_pestpp_options().get_ies_reg_factor() < 0)
     {
         message(1, "using reg_factor in upgrade calculations with full solution: ", get_reg_factor());
-        if (!pest_scenario.get_pestpp_options().get_ies_use_approx())
+        //only reset it when it is on - the test used to be the other way round, so it never fired
+        if (pest_scenario.get_pestpp_options().get_ies_use_approx())
         {
             message(1, "WARNING: negative reg_factor passed, implying a full solution, resetting 'ies_use_approx' to false ");
             pest_scenario.get_pestpp_options_ptr()->set_ies_use_approx(false);
@@ -11901,61 +11906,52 @@ vector<int> EnsembleMethod::get_subset_idxs(int size, int nreal_subset)
 			throw_em_error("max iterations exceeded when trying to find random subset idxs");
 
 	}
-	else if (how == "PHI_BASED")
+	else if ((how == "PHI_BASED") || (how == "STRAT_RANDOM"))
 	{
-		//sidx needs to be index of realization, not realization number
-		vector<pair<double, int>> phis;
-		//vector<int> sidx;
-		int step;
-		int idx;
+		//stratified selection over the composite phi ranking: rank all realizations by phi,
+		//split the ranking into nreal_subset strata of (nearly) equal count, and take one
+		//realization from each stratum: the middle one for PHI_BASED, a random one for
+		//STRAT_RANDOM. If the base realization is present (added above), it stands for its
+		//own stratum, so the stratum that contains it is skipped.
+		//The phi map is keyed by obs ensemble realization name, so phi is looked up by name
+		//for each row: iterating the map gives name order, not row order. pe and oe rows are
+		//aligned by position, so the row index is valid for both.
 		L2PhiHandler::phiType pt = L2PhiHandler::phiType::COMPOSITE;
 		map<string, double>* phi_map = ph.get_phi_map_ptr(pt);
-		map<string, double>::iterator pi = phi_map->begin(), end = phi_map->end();
-
-		int i = 0;
-		for (; pi != end; ++pi)
-		{
-			phis.push_back(make_pair(pi->second, i)); //phival,idx?
-			++i;
-		}
+		vector<string> oe_names = oe.get_real_names();
+		vector<pair<double, int>> phis; //(phi, row index)
+		for (int i = 0; i < size; i++)
+			phis.push_back(make_pair(phi_map->at(oe_names.at(i)), i));
+		//sort by phi; equal phi values keep row order
 		sort(phis.begin(), phis.end());
 
-		//include idx for lowest and highest phi reals
-		if (subset_idxs.size() < nreal_subset)
+		int base_idx = -1;
+		if (bidx != pe_names.end())
+			base_idx = bidx - pe_names.begin();
+		int lo, hi, pos;
+		bool has_base;
+		for (int s = 0; s < nreal_subset; s++)
 		{
-			for (const auto& phi : phis)
+			//stratum s holds the ranking positions lo to hi-1
+			lo = (s * size) / nreal_subset;
+			hi = ((s + 1) * size) / nreal_subset;
+			has_base = false;
+			for (int j = lo; j < hi; j++)
 			{
-				if (find(subset_idxs.begin(), subset_idxs.end(), phi.second) == subset_idxs.end())
-				{
-					subset_idxs.push_back(phi.second);
-					break;
-				}
+				if (phis[j].second == base_idx)
+					has_base = true;
 			}
-		}
-		if (subset_idxs.size() < nreal_subset)
-		{
-			for (int i = phis.size() - 1; i >= 0; i--)
-			{
-				if (find(subset_idxs.begin(), subset_idxs.end(), phis[i].second) == subset_idxs.end())
-				{
-					subset_idxs.push_back(phis[i].second);
-					break;
-				}
-			}
-		}
-
-
-		step = (phis.size() - 1) / nreal_subset;
-
-		for (i = 1; i < nreal_subset; ++i)
-		{
-			//add higher phis first
-			idx = phis.size() - (i * step);
-			if ((subset_idxs.size() < nreal_subset) && (find(subset_idxs.begin(), subset_idxs.end(), phis[idx].second) == subset_idxs.end()))
-			{
-				subset_idxs.push_back(phis[idx].second);
-
-			}
+			if (has_base)
+				continue;
+			//PHI_BASED: the middle of the stratum. STRAT_RANDOM: one draw from the subset
+			//stream per stratum, low phi to high phi. uniform_int_draws uses integer
+			//arithmetic only (no std:: distribution), so the same random_seed gives the
+			//same subset on every platform.
+			if (how == "PHI_BASED")
+				pos = lo + (hi - lo - 1) / 2;
+			else
+				pos = lo + uniform_int_draws(1, 0, hi - lo - 1, subset_rand_gen)[0];
+			subset_idxs.push_back(phis[pos].second);
 		}
 	}
 	else

@@ -188,7 +188,7 @@ def run_suite(model_d,silent_master=False):
     df.fillna('', inplace=True)
     print(df)
     #model_d = "ies_10par_xsec"
-    template_d = os.path.join(model_d, "test_template")
+    template_d = scratch_template(os.path.join(model_d, "test_template"))
 
     pst = pyemu.Pst(os.path.join(template_d, "pest.pst"))
     errors = []
@@ -325,7 +325,7 @@ def tenpar_localize_with_drop_test():
     """
     model_d = "ies_10par_xsec"
     
-    template_d = os.path.join(model_d, "test_template")
+    template_d = scratch_template(os.path.join(model_d, "test_template"))
     if not os.path.exists(template_d):
         raise Exception("template_d {0} not found".format(template_d))
     # shutil.copytree(template_d, test_d)
@@ -475,7 +475,7 @@ def tenpar_localize_with_drop_test():
 
 def tenpar_binary_nz_test():
     model_d = "ies_10par_xsec" 
-    template_d = os.path.join(model_d, "test_template")
+    template_d = scratch_template(os.path.join(model_d, "test_template"))
     if not os.path.exists(template_d):
         raise Exception("template_d {0} not found".format(template_d))
     # shutil.copytree(template_d, test_d)

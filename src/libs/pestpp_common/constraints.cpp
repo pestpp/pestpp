@@ -10,6 +10,7 @@
 #include <vector>
 #include <random>
 #include <iterator>
+#include <unordered_map>
 #include <Eigen/Dense>
 #include <Eigen/SparseCholesky>
 
@@ -421,14 +422,22 @@ void Constraints::initialize(vector<string>& ctl_ord_dec_var_names, double _dbl_
 		if (nobszw > 0)
 			cout << "Warning: " << nobszw << " of the observation constraints/objectives (see rec file for list) have 0.0 weight, skipping" << endl;
 
-		//look for prior information constraints
+		//look for prior information constraints. like the obs constraints, a zero weighted
+		//prior info eq is skipped
 		const PriorInformation* pinfo = pest_scenario.get_prior_info_ptr();
 		PriorInformationRec pi_rec;
+		int npizw = 0;
 		for (auto& pi_name : pest_scenario.get_ctl_ordered_pi_names())
 		{
 			group = pinfo->get_pi_rec(pi_name).get_group();
 			if (find(start, end, group) != end)
 			{
+				if (pinfo->get_pi_rec(pi_name).get_weight() == 0.0)
+				{
+					npizw++;
+					f_rec << "Warning: prior information constraint/objective " << pi_name << " has 0.0 weight, skipping" << endl;
+					continue;
+				}
 				ctl_ord_pi_constraint_names.push_back(pi_name);
 				pi_rec = pinfo->get_pi_rec(pi_name);
 				//pi_constraint_factors[pi_name] = pi_rec.get_atom_factors();
@@ -436,6 +445,8 @@ void Constraints::initialize(vector<string>& ctl_ord_dec_var_names, double _dbl_
 				constraints_pi.AddRecord(pi_name, &pi_rec);
 			}
 		}
+		if (npizw > 0)
+			cout << "Warning: " << npizw << " of the prior information constraints/objectives (see rec file for list) have 0.0 weight, skipping" << endl;
 
 		//check the pi constraint factors for compatibility with available
 		start = ctl_ord_dec_var_names.begin();
@@ -745,6 +756,8 @@ void Constraints::initialize(vector<string>& ctl_ord_dec_var_names, double _dbl_
 								Parameters ctl_pars = pest_scenario.get_ctl_parameters();
 								Eigen::VectorXd real = stack_pe.get_real_vector(n);
 								ctl_pars.update_without_clear(var_names, real);
+								//store in numeric (transformed) space, the same as add_runs() does
+								pest_scenario.get_base_par_tran_seq().ctl2numeric_ip(ctl_pars);
 								stack_pe_map[member_name] = ctl_pars;
 								last_member_name = member_name;
 								keep_org_names.clear();
@@ -937,6 +950,14 @@ void Constraints::initialize(vector<string>& ctl_ord_dec_var_names, double _dbl_
 						drop_rows.push_back(i);
 					f_rec << "droppping " << drop_rows.size() << "realizations from obs stack b/c of ++opt_stack_size req" << endl;
 					stack_oe.drop_rows(drop_rows);
+				}
+				if (stack_oe_map.size() > 0)
+					check_stack_outliers(stack_oe_map, 0);
+				else
+				{
+					map<string, ObservationEnsemble> single_stack;
+					single_stack[""] = stack_oe;
+					check_stack_outliers(single_stack, 0);
 				}
 				stack_runs_processed = true;
 			}
@@ -1207,7 +1228,8 @@ vector<double> Constraints::get_sum_of_violations(ParameterEnsemble& pe, Observa
  *
  * @return Description.
  */
-ObservationEnsemble Constraints::get_chance_shifted_constraints(ParameterEnsemble& pe, ObservationEnsemble& oe, int gen, string risk_obj, string opt_member)
+ObservationEnsemble Constraints::get_chance_shifted_constraints(ParameterEnsemble& pe, ObservationEnsemble& oe, int gen, string risk_obj, string opt_member,
+	const vector<string>& obs_obj_names)
 {
     stringstream ss;
     ss.str("");
@@ -1297,6 +1319,9 @@ ObservationEnsemble Constraints::get_chance_shifted_constraints(ParameterEnsembl
 			{
 				real_vec = shifted_oe.get_real_vector(real_name);
 				sim.update_without_clear(onames, real_vec);
+				//keep this member's own run so members that aren't in the stack can be placed
+				//against it in constraint/objective space
+				stack_member_sim_map[real_name] = sim;
 				sim_shifted = get_stack_shifted_chance_constraints(sim, stack_oe_map[real_name], risk_map[real_name],true, false);
                 stack_oe_map[real_name].fill_moment_maps(stack_mean,stack_std);
 				shifted_oe.replace(real_map[real_name], sim_shifted);
@@ -1311,145 +1336,255 @@ ObservationEnsemble Constraints::get_chance_shifted_constraints(ParameterEnsembl
 
 		if (missing.size() > 0)
 		{
-			frec << missing.size() << " members not in current oe stack runs, mapping to nearest point in decision variable space" << endl;
-			cout << missing.size() << " members not in current oe stack runs, mapping to nearest point in decision variable space" << endl;
-
-
-
-
-			//so the idea here is to figure out which pe in the pe stack map is closest to the missing solutions in dec var space. 
+			frec << missing.size() << " members not in current oe stack runs, sharing stacks from nearby stacked members" << endl;
+			cout << missing.size() << " members not in current oe stack runs, sharing stacks from nearby stacked members" << endl;
 			if (stack_pe_map.size() != stack_oe_map.size())
 				throw_constraints_error("stack_pe_map size != stack_oe_map size");
-			//remove the risk dv name if found
+
+			//how near a member is to each stacked member is a blend of two parts, each put on a 0-1
+			//footing by dividing by its largest value over the stacked members:
+			//  dec var part: mean squared dec var difference, each dec var scaled by its bound range
+			//  output part: mean squared constraint/objective difference.  constraints are scaled by
+			//    their average stack stdev, outputs with no stack spread by their spread across members
+			//opt_chance_share_dv_weight is the weight on the dec var part
+			double dv_weight = pest_scenario.get_pestpp_options().get_opt_chance_share_dv_weight();
+			if ((dv_weight < 0.0) || (dv_weight > 1.0))
+				throw_constraints_error("opt_chance_share_dv_weight must be between 0.0 and 1.0");
+
+			vector<string> stack_names;
+			for (auto& p : stack_pe_map)
+				stack_names.push_back(p.first);
+			int nstack = stack_names.size();
+
+			//dec var part - in numeric (transformed) space, which is how stack_pe_map holds them
 			vector<string> dvnames = dec_var_names;
-			vector<string>::iterator rit = find(dvnames.begin(),dvnames.end(),RISK_NAME);
+			vector<string>::iterator rit = find(dvnames.begin(), dvnames.end(), RISK_NAME);
 			if (rit != dvnames.end())
-            {
-                dvnames.erase(rit);
-            }
-			Eigen::MatrixXd missing_dv_mat = pe.get_eigen(missing, dvnames);
-			Eigen::VectorXd missing_dv_vec, stack_dv_vec;
-			double dist, min_dist, max_dist,cutoff;
-			string min_real_name,missing_real_name;
-			vector<double> distances;
-			vector<double> factors,temp, temp2;
-			vector<string> dreal_names;
-
-            Eigen::MatrixXd shifts;
-            double factor_sum, factor, factor_sum2;
-			for (int i=0;i<missing.size();i++)
+				dvnames.erase(rit);
+			int ndv = dvnames.size();
+			ParameterEnsemble pe_num(pe);
+			pe_num.transform_ip(ParameterEnsemble::transStatus::NUM);
+			Eigen::MatrixXd missing_dv_mat = pe_num.get_eigen(missing, dvnames);
+			Eigen::MatrixXd stack_dv_mat(nstack, ndv);
+			for (int j = 0; j < nstack; j++)
+				stack_dv_mat.row(j) = stack_pe_map[stack_names[j]].get_data_eigen_vec(dvnames);
+			ParameterInfo pinfo = pest_scenario.get_ctl_parameter_info();
+			vector<string> all_par_names = pest_scenario.get_ctl_ordered_par_names();
+			Parameters lbnd = pinfo.get_low_bnd(all_par_names);
+			Parameters ubnd = pinfo.get_up_bnd(all_par_names);
+			pest_scenario.get_base_par_tran_seq().ctl2numeric_ip(lbnd);
+			pest_scenario.get_base_par_tran_seq().ctl2numeric_ip(ubnd);
+			Eigen::VectorXd dv_inv_range = Eigen::VectorXd::Zero(ndv);
+			int ndv_used = 0;
+			for (int k = 0; k < ndv; k++)
 			{
-                missing_real_name = missing[i];
-				missing_dv_vec = missing_dv_mat.row(i);
-				min_dist = numeric_limits<double>::max();
-				min_real_name = "";
-				distances.clear();
-                double _risk = get_risk();
-
-                if (risk_obj.size() > 0)
-                {
-                    //_risk = stack_pe_map[min_real_name][risk_obj];
-                    _risk = risk_map[missing_real_name];
-                }
-
-				for (auto& p : stack_pe_map)
+				double r = abs(ubnd.get_rec(dvnames[k]) - lbnd.get_rec(dvnames[k]));
+				if (r > 0.0)
 				{
-					stack_dv_vec = p.second.get_data_eigen_vec(dvnames);
-					dist = (stack_dv_vec - missing_dv_vec).squaredNorm();
-					distances.push_back(dist);
-					dreal_names.push_back(p.first);
-					if (dist < min_dist)
+					dv_inv_range[k] = 1.0 / r;
+					ndv_used++;
+				}
+			}
+
+			//output part - the obs constraints plus any obs objectives that aren't constraints
+			vector<string> out_names = ctl_ord_obs_constraint_names;
+			set<string> s_con(ctl_ord_obs_constraint_names.begin(), ctl_ord_obs_constraint_names.end());
+			set<string> s_out(out_names.begin(), out_names.end());
+			for (auto& name : obs_obj_names)
+				if (s_out.find(name) == s_out.end())
+				{
+					out_names.push_back(name);
+					s_out.insert(name);
+				}
+			int nout = out_names.size();
+			//where each stacked member sits: its own run if it has been recorded, otherwise its stack
+			//mean for the constraints and nothing (nan, left out) for the other outputs
+			Eigen::MatrixXd stack_out_mat(nstack, nout);
+			stack_out_mat.setConstant(numeric_limits<double>::quiet_NaN());
+			Eigen::VectorXd stack_std_sum = Eigen::VectorXd::Zero(nout);
+			for (int j = 0; j < nstack; j++)
+			{
+				map<string, double> smean, sstd;
+				stack_oe_map[stack_names[j]].fill_moment_maps(smean, sstd);
+				map<string, Observations>::iterator sit = stack_member_sim_map.find(stack_names[j]);
+				for (int k = 0; k < nout; k++)
+				{
+					if (s_con.find(out_names[k]) != s_con.end())
 					{
-						min_dist = dist;
-						min_real_name = p.first;
+						stack_std_sum[k] += sstd.at(out_names[k]);
+						stack_out_mat(j, k) = smean.at(out_names[k]);
+					}
+					if (sit != stack_member_sim_map.end())
+						stack_out_mat(j, k) = sit->second.get_rec(out_names[k]);
+				}
+			}
+			Eigen::MatrixXd missing_out_mat = oe.get_eigen(missing, out_names);
+			Eigen::VectorXd out_inv_scale = Eigen::VectorXd::Zero(nout);
+			for (int k = 0; k < nout; k++)
+			{
+				//the spread across the stacked and missing members, and their mean
+				vector<double> vals;
+				for (int j = 0; j < nstack; j++)
+					if (!std::isnan(stack_out_mat(j, k)))
+						vals.push_back(stack_out_mat(j, k));
+				for (int i = 0; i < missing.size(); i++)
+					vals.push_back(missing_out_mat(i, k));
+				double mean = 0.0;
+				for (auto v : vals)
+					mean += v;
+				mean /= (double)vals.size();
+				double ss = 0.0;
+				for (auto v : vals)
+					ss += (v - mean) * (v - mean);
+				double member_spread = (vals.size() > 1) ? sqrt(ss / (double)(vals.size() - 1)) : 0.0;
+				//spreads this small are round-off (an output the stack doesn't change, like an
+				//objective that only depends on dec vars), not real spread
+				double tiny = 1.0e-10 * (1.0 + abs(mean));
+				double s = stack_std_sum[k] / (double)nstack;
+				if (s <= tiny)
+					s = member_spread;
+				//an output that's (nearly) the same for every member says nothing about nearness
+				if (s <= tiny)
+					s = 0.0;
+				if (s > 0.0)
+					out_inv_scale[k] = 1.0 / s;
+			}
+
+			map<string, int> oname_idx;
+			for (int k = 0; k < onames.size(); k++)
+				oname_idx[onames[k]] = k;
+			vector<double> dv_part(nstack), out_part(nstack), dists(nstack), factors(nstack);
+			vector<int> order(nstack);
+			Eigen::VectorXd blended;
+			Observations blended_obs;
+			//how many members share each stack that has flagged outlier runs
+			map<string, int> outlier_share_count;
+			for (int i = 0; i < missing.size(); i++)
+			{
+				string missing_real_name = missing[i];
+				double _risk = get_risk();
+				if (risk_obj.size() > 0)
+					_risk = risk_map[missing_real_name];
+
+				for (int j = 0; j < nstack; j++)
+				{
+					if (ndv_used > 0)
+					{
+						Eigen::VectorXd d = (stack_dv_mat.row(j) - missing_dv_mat.row(i)).transpose().cwiseProduct(dv_inv_range);
+						dv_part[j] = d.squaredNorm() / (double)ndv_used;
+					}
+					else
+						dv_part[j] = 0.0;
+					double osum = 0.0;
+					int ocount = 0;
+					for (int k = 0; k < nout; k++)
+					{
+						if ((out_inv_scale[k] == 0.0) || (std::isnan(stack_out_mat(j, k))))
+							continue;
+						double diff = (stack_out_mat(j, k) - missing_out_mat(i, k)) * out_inv_scale[k];
+						osum += diff * diff;
+						ocount++;
+					}
+					out_part[j] = (ocount > 0) ? osum / (double)ocount : 0.0;
+				}
+				double dv_max = *max_element(dv_part.begin(), dv_part.end());
+				double out_max = *max_element(out_part.begin(), out_part.end());
+				for (int j = 0; j < nstack; j++)
+				{
+					double dvp = (dv_max > 0.0) ? dv_part[j] / dv_max : 0.0;
+					double outp = (out_max > 0.0) ? out_part[j] / out_max : 0.0;
+					dists[j] = (dv_weight * dvp) + ((1.0 - dv_weight) * outp);
+				}
+
+				//the five nearest stacked members share by inverse distance. an exact match (zero
+				//distance) takes all the weight
+				for (int j = 0; j < nstack; j++)
+					order[j] = j;
+				sort(order.begin(), order.end(), [&dists](int a, int b) { return dists[a] < dists[b]; });
+				int nuse = min(5, nstack);
+				for (int j = 0; j < nstack; j++)
+					factors[j] = 0.0;
+				double fsum = 0.0;
+				if (dists[order[0]] <= 0.0)
+				{
+					for (int j = 0; j < nstack; j++)
+						if (dists[j] <= 0.0)
+						{
+							factors[j] = 1.0;
+							fsum += 1.0;
+						}
+				}
+				else
+				{
+					for (int jj = 0; jj < nuse; jj++)
+					{
+						factors[order[jj]] = 1.0 / dists[order[jj]];
+						fsum += factors[order[jj]];
 					}
 				}
-                temp.clear();
-				max_dist = *max_element(distances.begin(),distances.end());
-                for (auto& d : distances)
-                    temp.push_back(d / max_dist);
-                max_dist = *max_element(temp.begin(),temp.end());
-                temp2 = temp;
-                sort(temp2.begin(),temp2.end());
-                cutoff = temp2[temp2.size()-1];
-                if (temp2.size() > 5)
-                {
-                    cutoff = temp2[4];
-                }
-                factors.clear();
-                factor_sum = 0.0;
-                for (auto& t : temp)
-                {
+				for (int j = 0; j < nstack; j++)
+					factors[j] /= fsum;
+				for (int j = 0; j < nstack; j++)
+					if ((!stack_outlier_share_reported) && (factors[j] > 0.0) && (stack_outlier_members.find(stack_names[j]) != stack_outlier_members.end()))
+						outlier_share_count[stack_names[j]]++;
 
-                    if (t == 0)
-                        factor = 10000.0;
-                    else if (t > cutoff)
-                    {
-                        factor = 0.0;
-                    }
-                    else
-                        factor = 1.0/t;
-                    factor_sum += factor;
-                    factors.push_back(factor);
-
-                }
-                temp = factors;
-                factors.clear();
-                factor_sum2 = 0.0;
-                for (auto& t : temp)
-                {
-                    factor = t / factor_sum;
-                    factors.push_back(factor);
-                    factor_sum2 += factor;
-
-                }
-
-                shifts.resize(factors.size(),shifted_oe.shape().second);
-                shifts.setZero();
-                real_vec = shifted_oe.get_real_vector(missing[i]);
-                sim.update_without_clear(onames, real_vec);
-                for (int ii=0;ii<factors.size();ii++)
-                {
-                    if (factors[ii] == 0.0)
-                    {
-                        continue;
-                    }
-                    //this call uses the class stack_oe attribute;
-                    sim_shifted = get_stack_shifted_chance_constraints(sim, stack_oe_map[dreal_names[ii]], _risk, true, false);
-                    shifts.row(ii) = sim_shifted.get_data_eigen_vec(shifted_oe.get_var_names()) * factors[ii];
-                }
-                real_vec = shifts.colwise().sum();
-                shifted_oe.get_eigen_ptr_4_mod()->row(real_map.at(missing[i])) = real_vec;
-
-				if (min_real_name.size() == 0)
-					//do something here
-					throw_constraints_error("couldn't find a nearest dv real for stack mapping");
-				if (stack_oe_map.find(min_real_name) == stack_oe_map.end())
-					throw_constraints_error("nearest dv real '" + min_real_name +"' not in stack oe map");
-				if (min_dist > 0.0) min_dist = sqrt(min_dist);
-
-
-                if (pest_scenario.get_pestpp_options().get_mou_verbose_level() > 3) {
-                    for (int ii = 0; ii < factors.size(); ii++) {
-                        frec << "member '" << missing[i] << "' mapped to '" << dreal_names[ii] << "' at a distance of "
-                             << distances[ii] << " with a IDW factor of " << factors[ii] << " for stack-based chances"
-                             << endl;
-                    }
-
-                }
-
-				real_vec = shifted_oe.get_real_vector(missing[i]);
+				//each sharing stacked member's spread (its quantile minus its stack mean) is applied to
+				//this member's own run, then blended by the weights
+				real_vec = shifted_oe.get_real_vector(missing_real_name);
 				sim.update_without_clear(onames, real_vec);
-				//this call uses the class stack_oe attribute;
-				sim_shifted = get_stack_shifted_chance_constraints(sim, stack_oe_map[min_real_name], _risk, true, false);
-				//shifted_oe.replace(real_map.at(missing[i]), sim_shifted);
-                stack_oe_map[min_real_name].fill_moment_maps(stack_mean,stack_std);
-                for (auto& constraint : ctl_ord_obs_constraint_names) {
-                    csv << missing[i] << "," << min_real_name << "," << constraint << ",";
-                    csv << _risk << "," << stack_mean.at(constraint) << "," << stack_std.at(constraint)
-                        << ",";
-                    csv << sim.get_rec(constraint) << "," << sim_shifted.get_rec(constraint) << endl;
-                }
+				blended = Eigen::VectorXd::Zero(onames.size());
+				for (int j = 0; j < nstack; j++)
+				{
+					if (factors[j] == 0.0)
+						continue;
+					sim_shifted = get_stack_shifted_chance_constraints(sim, stack_oe_map[stack_names[j]], _risk, true, true);
+					blended += sim_shifted.get_data_eigen_vec(onames) * factors[j];
+				}
+				shifted_oe.get_eigen_ptr_4_mod()->row(real_map.at(missing_real_name)) = blended;
+				blended_obs.update_without_clear(onames, blended);
+
+				if (pest_scenario.get_pestpp_options().get_mou_verbose_level() > 3)
+				{
+					for (int j = 0; j < nstack; j++)
+					{
+						if (factors[j] == 0.0)
+							continue;
+						frec << "member '" << missing_real_name << "' shares stack of '" << stack_names[j]
+							<< "': dec var part " << dv_part[j] << ", output part " << out_part[j]
+							<< ", blended distance " << dists[j] << ", weight " << factors[j] << endl;
+					}
+				}
+
+				string nearest = stack_names[order[0]];
+				map<string, double> nmean, nstd;
+				stack_oe_map[nearest].fill_moment_maps(nmean, nstd);
+				for (auto& constraint : ctl_ord_obs_constraint_names) {
+					csv << missing_real_name << "," << nearest << "," << constraint << ",";
+					csv << _risk << "," << nmean.at(constraint) << "," << nstd.at(constraint)
+						<< ",";
+					csv << sim.get_rec(constraint) << "," << blended[oname_idx.at(constraint)] << endl;
+				}
+			}
+			if (outlier_share_count.size() > 0)
+			{
+				stringstream ss;
+				ss << "WARNING: stacks with flagged outlier runs are shared with members not in the stack:" << endl;
+				for (auto& oc : outlier_share_count)
+				{
+					ss << "  stack of '" << oc.first << "' shared with " << oc.second << " member(s), flagged stack run(s): ";
+					int k = 0;
+					for (auto& r : stack_outlier_members.at(oc.first))
+					{
+						if (k > 0)
+							ss << ", ";
+						ss << r;
+						k++;
+					}
+					ss << endl;
+				}
+				cout << ss.str();
+				frec << ss.str();
+				stack_outlier_share_reported = true;
 			}
 		}
 	}
@@ -3094,28 +3229,6 @@ void Constraints::process_stack_runs(RunManagerAbstract* run_mgr_ptr, int iter)
 	if (population_stack_pe_run_map.size() > 0)
 	{
 		cout << "...processing nested stack runs" << endl;
-		{   // TEMP DEBUG: nested-chance run-id integrity (cross-check maps vs run manager n_runs)
-			int nr = run_mgr_ptr->get_nruns();
-			std::set<int> all_ids; int oor = 0, dups = 0;
-			cout << "...NESTED-CHANCE-DBG[process]: run_mgr n_runs=" << nr
-			     << "  members=" << population_stack_pe_run_map.size() << endl;
-			for (auto &mi : population_stack_pe_run_map)
-			{
-				int mn = -1, mx = -1; bool first = true;
-				for (auto &kv : mi.second)
-				{
-					int rid = kv.second;
-					if (first) { mn = mx = rid; first = false; }
-					else { if (rid < mn) mn = rid; if (rid > mx) mx = rid; }
-					if (rid < 0 || rid >= nr) oor++;
-					if (!all_ids.insert(rid).second) dups++;
-				}
-				cout << "   member '" << mi.first << "' nrun=" << mi.second.size()
-				     << " run_ids[" << mn << ".." << mx << "]" << ((mx >= nr || mn < 0) ? "  <<< OUT-OF-RANGE" : "") << endl;
-			}
-			cout << "...NESTED-CHANCE-DBG[process]: unique_ids=" << all_ids.size() << " out_of_range="
-			     << oor << " duplicates=" << dups << ((oor || dups) ? "  <<<<< CORRUPT RUN-ID TRACKING" : "  (ok)") << endl;
-		}
 		ObservationEnsemble nested_oe;
 		vector<string> keep_nested_names;
 		stack_oe_map.clear();
@@ -3144,12 +3257,6 @@ void Constraints::process_stack_runs(RunManagerAbstract* run_mgr_ptr, int iter)
 			{
 				should_fail = true;
 				test_failed = true;
-			}
-			{   // TEMP DEBUG: which member + run-ids are about to be read (last line before a crash = culprit)
-				int mn = -1, mx = -1; bool f = true;
-				for (auto &kv : real_info.second) { int r = kv.second; if (f) { mn = mx = r; f = false; } else { if (r < mn) mn = r; if (r > mx) mx = r; } }
-				cout << "   ...reading nested stack for member '" << real_info.first << "' run_ids["
-				     << mn << ".." << mx << "] (" << real_info.second.size() << " runs)" << endl << flush;
 			}
 			stack_info = process_stack_runs(real_info.first, iter, real_info.second, run_mgr_ptr, true, should_fail);
 
@@ -3262,6 +3369,7 @@ void Constraints::process_stack_runs(RunManagerAbstract* run_mgr_ptr, int iter)
 		nested_oe = ObservationEnsemble(&pest_scenario);
 		nested_pe = ParameterEnsemble(&pest_scenario);
 		nested_stack_stdev_summary(stack_oe_map);
+		check_stack_outliers(stack_oe_map, iter);
 		
 
 	}
@@ -3283,6 +3391,9 @@ void Constraints::process_stack_runs(RunManagerAbstract* run_mgr_ptr, int iter)
 		save_oe_stack(iter, "", stack_info.second);
 		save_pe_stack(iter, "", stack_pe);
 		stack_oe = stack_info.second;
+		map<string, ObservationEnsemble> single_stack;
+		single_stack[""] = stack_oe;
+		check_stack_outliers(single_stack, iter);
 	}
 }
 
@@ -3346,6 +3457,166 @@ void Constraints::nested_stack_stdev_summary(map<string, ObservationEnsemble>& _
 	cout << ss.str() << endl;
 	file_mgr_ptr->rec_ofstream() << ss.str() << endl;
  	
+}
+
+/**
+ * @brief flag stack runs that sit far from the rest of their stack.
+ *
+ * for each stack and each constraint, a run is flagged when its distance from the stack median is
+ * more than 10 robust standard deviations (1.4826 * median absolute deviation).
+ * this only warns - flagged runs are still used.  the flagged runs are written to
+ * <case>.<iter>.stack_outliers.csv and the members they belong to are kept in
+ * stack_outlier_members so sharing these stacks can be reported.
+ *
+ * @param _stack_oe_map member name to stack.  a single (not nested) stack uses an empty member name
+ * @param iter the generation/iteration, used in the csv file name
+ */
+void Constraints::check_stack_outliers(map<string, ObservationEnsemble>& _stack_oe_map, int iter)
+{
+	stack_outlier_members.clear();
+	stack_outlier_share_reported = false;
+	//a run is flagged when it sits more than this many robust stdevs from its stack median
+	double fac = 10.0;
+
+	struct flagged_run
+	{
+		string member, real, constraint;
+		double value, median, rsd, score;
+	};
+	vector<flagged_run> flagged;
+	set<string> flagged_constraints;
+
+	//median of a vector, averaging the two middle values for an even count
+	auto get_median = [](vector<double> v)
+	{
+		size_t n = v.size();
+		sort(v.begin(), v.end());
+		if (n % 2 == 0)
+			return 0.5 * (v[n / 2 - 1] + v[n / 2]);
+		return v[n / 2];
+	};
+
+	//the column of each constraint in a stack.  found by one pass over the stack's names against
+	//the (few) constraint names, rather than building a lookup over every obs - and reused when
+	//the next stack shares the same name list, which they normally do
+	std::unordered_map<string, int> want;
+	for (auto& cname : ctl_ord_obs_constraint_names)
+		want.emplace(cname, -1);
+	SharedNames last_names;
+	bool have_last = false;
+	vector<pair<string, int>> ccols;
+	for (auto& m : _stack_oe_map)
+	{
+		ObservationEnsemble& soe = m.second;
+		if (soe.shape().first < MIN_STACK_REALS)
+			continue;
+		const SharedNames& snames = soe.get_shared_var_names();
+		if ((!have_last) || (!snames.same_as(last_names)))
+		{
+			ccols.clear();
+			int j = 0;
+			for (auto& name : snames)
+			{
+				auto w = want.find(name);
+				if (w != want.end())
+					ccols.push_back(make_pair(name, j));
+				j++;
+			}
+			last_names = snames;
+			have_last = true;
+		}
+		const vector<string>& rnames = soe.get_real_names();
+		const Eigen::MatrixXd* mat = soe.get_eigen_ptr();
+		for (auto& cc : ccols)
+		{
+			const string& cname = cc.first;
+			int cidx = cc.second;
+			vector<double> vals;
+			for (int i = 0; i < mat->rows(); i++)
+				if (!std::isnan((*mat)(i, cidx)))
+					vals.push_back((*mat)(i, cidx));
+			if (vals.size() < MIN_STACK_REALS)
+				continue;
+			double med = get_median(vals);
+			vector<double> absdev;
+			for (auto v : vals)
+				absdev.push_back(abs(v - med));
+			double rsd = 1.4826 * get_median(absdev);
+			//most of the stack sits on one value (an output the stack pars don't change) - any
+			//difference would score as infinite, so skip it
+			if (rsd <= 1.0e-10 * (1.0 + abs(med)))
+				continue;
+			for (int i = 0; i < mat->rows(); i++)
+			{
+				double v = (*mat)(i, cidx);
+				if (std::isnan(v))
+					continue;
+				double score = abs(v - med) / rsd;
+				if (score > fac)
+				{
+					flagged.push_back(flagged_run{ m.first, rnames[i], cname, v, med, rsd, score });
+					flagged_constraints.insert(cname);
+				}
+			}
+		}
+	}
+	if (flagged.size() == 0)
+		return;
+
+	sort(flagged.begin(), flagged.end(), [](const flagged_run& a, const flagged_run& b) { return a.score > b.score; });
+	//unique flagged runs, worst first
+	vector<pair<string, string>> flagged_runs;
+	for (auto& f : flagged)
+	{
+		if (stack_outlier_members[f.member].insert(f.real).second)
+			flagged_runs.push_back(make_pair(f.member, f.real));
+	}
+
+	stringstream ss;
+	ss << file_mgr_ptr->get_base_filename() << "." << iter << ".stack_outliers.csv";
+	string csv_name = ss.str();
+	ofstream csv(csv_name);
+	if (!csv.good())
+		throw_constraints_error("error opening '" + csv_name + "' for writing");
+	csv << "member,stack_real,constraint,value,stack_median,robust_stdev,score" << endl;
+	csv << setprecision(12);
+	for (auto& f : flagged)
+		csv << f.member << "," << f.real << "," << f.constraint << "," << f.value << "," << f.median << ","
+			<< f.rsd << "," << f.score << endl;
+	csv.close();
+
+	ss.str("");
+	ss << "WARNING: " << flagged_runs.size() << " stack run(s)";
+	if ((_stack_oe_map.size() > 1) || (_stack_oe_map.begin()->first.size() > 0))
+		ss << " in " << stack_outlier_members.size() << " member stack(s)";
+	ss << " flagged as outliers for " << flagged_constraints.size() << " constraint(s): ";
+	ss << "|value - stack median| > " << fac << " robust stdevs. ";
+	ss << "these runs are still used. see " << csv_name << endl;
+	int nruns = min((int)flagged_runs.size(), 10);
+	ss << "  flagged stack runs (member : stack_real), worst first:" << endl;
+	for (int i = 0; i < nruns; i++)
+	{
+		ss << "    ";
+		if (flagged_runs[i].first.size() > 0)
+			ss << flagged_runs[i].first << " : ";
+		ss << flagged_runs[i].second << endl;
+	}
+	if (nruns < flagged_runs.size())
+		ss << "    ... and " << flagged_runs.size() - nruns << " more, see " << csv_name << endl;
+	cout << ss.str();
+	ofstream& frec = file_mgr_ptr->rec_ofstream();
+	frec << ss.str();
+	int nshow = min((int)flagged.size(), 10);
+	frec << "  worst " << nshow << " flagged stack runs:" << endl;
+	frec << "    " << left << setw(30) << "member" << " " << setw(30) << "stack_real" << " " << setw(25) << "constraint"
+		<< " " << setw(14) << "value" << " " << setw(14) << "stack_median" << " " << setw(14) << "score" << endl;
+	for (int i = 0; i < nshow; i++)
+	{
+		flagged_run& f = flagged[i];
+		frec << "    " << left << setw(30) << f.member << " " << setw(30) << f.real << " " << setw(25) << f.constraint
+			<< " " << setw(14) << f.value << " " << setw(14) << f.median << " " << setw(14) << f.score << endl;
+	}
+	frec << right;
 }
 
 
@@ -3459,6 +3730,7 @@ void Constraints::add_runs(int iter, ParameterEnsemble& current_pe, Observations
 	}
 	population_stack_pe_run_map.clear();
 	stack_pe_map.clear();
+	stack_member_sim_map.clear();
 	pfm.log_event("queuing up nested-sets of chance runs for decision-variable ensemble ");
 	
 	Eigen::VectorXd par_vec;
@@ -3529,28 +3801,6 @@ void Constraints::add_runs(int iter, ParameterEnsemble& current_pe, Observations
     }
 
 	cout << "...adding " << count << " runs nested stack-based chance constraints" << endl;
-	{   // TEMP DEBUG: nested-chance run-id integrity at QUEUE time (compare to [process] later)
-		int nr = run_mgr_ptr->get_nruns();
-		std::set<int> all_ids; int oor = 0, dups = 0;
-		cout << "...NESTED-CHANCE-DBG[queue]: run_mgr n_runs=" << nr
-		     << "  members=" << population_stack_pe_run_map.size() << endl;
-		for (auto &mi : population_stack_pe_run_map)
-		{
-			int mn = -1, mx = -1; bool first = true;
-			for (auto &kv : mi.second)
-			{
-				int rid = kv.second;
-				if (first) { mn = mx = rid; first = false; }
-				else { if (rid < mn) mn = rid; if (rid > mx) mx = rid; }
-				if (rid < 0 || rid >= nr) oor++;
-				if (!all_ids.insert(rid).second) dups++;
-			}
-			cout << "   member '" << mi.first << "' nrun=" << mi.second.size()
-			     << " run_ids[" << mn << ".." << mx << "]" << ((mx >= nr || mn < 0) ? "  <<< OUT-OF-RANGE" : "") << endl;
-		}
-		cout << "...NESTED-CHANCE-DBG[queue]: unique_ids=" << all_ids.size() << " out_of_range="
-		     << oor << " duplicates=" << dups << ((oor || dups) ? "  <<<<< CORRUPT RUN-ID TRACKING" : "  (ok)") << endl << flush;
-	}
 	stack_runs_processed = false;
 	//reset stack_oe to use the same real names as stack_pe
 	stack_oe.reserve(names1, stack_oe.get_var_names());
