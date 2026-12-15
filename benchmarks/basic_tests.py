@@ -776,6 +776,8 @@ def sen_basic_test():
 
     pst.pestpp_options["gsa_method"] = "sobol"
     pst.pestpp_options["gsa_sobol_samples"] = 5
+    # the stored si/sti values in sen_invest/verf were made with seed 1, sen's old default
+    pst.pestpp_options["random_seed"] = 1
     pst.write(os.path.join(t_d, "pest.pst"))
     #pyemu.os_utils.run("{0} pest.pst".format(exe_path.replace("-ies", "-sen")), cwd=t_d)
     m_d = os.path.join(model_d,"master_sobol")
@@ -2768,6 +2770,41 @@ def _load_par_file(path):
             if len(t) >= 2:
                 rows[t[0].lower()] = float(t[1])
     return pd.DataFrame({"value": pd.Series(rows)}).sort_index()
+
+
+def sen_random_seed_test():
+    """pestpp-sen uses the random_seed option (rand_seed is an alias) and its default, like every
+    other tool. it used to look up only the raw name rand_seed, so random_seed was ignored and the
+    default was 1
+    """
+    model_d = "ies_10par_xsec"
+    t_d = scratch_template(os.path.join(model_d, "template"))
+    raws = {}
+    for tag, opt in [("rand", "rand_seed"), ("random", "random_seed"), ("none", None)]:
+        m_d = os.path.join(model_d, "master_sen_seed_" + tag)
+        if os.path.exists(m_d):
+            shutil.rmtree(m_d)
+        pst = pyemu.Pst(os.path.join(t_d, "pest.pst"))
+        pst.pestpp_options = {}
+        pst.pestpp_options["gsa_method"] = "sobol"
+        pst.pestpp_options["gsa_sobol_samples"] = 5
+        pst.pestpp_options["gsa_sobol_par_dist"] = "unif"
+        if opt is not None:
+            pst.pestpp_options[opt] = 7
+        pst.write(os.path.join(t_d, "pest_sen.pst"))
+        pyemu.os_utils.start_workers(t_d, exe_path.replace("-ies", "-sen"), "pest_sen.pst", 5, master_dir=m_d,
+                                     worker_root=model_d, port=port)
+        with open(os.path.join(m_d, "pest_sen.rec"), "r") as f:
+            rec = f.read()
+        seed_line = [l for l in rec.split("\n") if "gsa random seed" in l]
+        assert len(seed_line) == 1, seed_line
+        expected = "358183147" if opt is None else "7"
+        assert seed_line[0].split()[-1] == expected, (tag, seed_line)
+        raws[tag] = pd.read_csv(os.path.join(m_d, "pest_sen.sobol.par.csv"), index_col=0)
+    # same seed under either name gives the same sobol samples, and not the default seed's samples
+    assert raws["rand"].shape == raws["random"].shape
+    assert np.allclose(raws["rand"].select_dtypes("number").values, raws["random"].select_dtypes("number").values)
+    assert not np.allclose(raws["rand"].select_dtypes("number").values, raws["none"].select_dtypes("number").values)
 
 
 if __name__ == "__main__":

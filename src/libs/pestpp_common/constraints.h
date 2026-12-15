@@ -248,6 +248,11 @@ private:
 	//to place stacked members in constraint/objective space when sharing stacks with members
 	//that aren't in the stack
 	map<string, Observations> stack_member_sim_map;
+	//members whose stacks have runs flagged by check_stack_outliers(), with the names of the flagged
+	//stack runs.  used to warn when those stacks are shared with members that aren't in the stack
+	map<string, set<string>> stack_outlier_members;
+	//the sharing warning is printed once after each stack check, not every generation
+	bool stack_outlier_share_reported = false;
 
 	Observations get_stack_shifted_chance_constraints(Observations& current_obs, ObservationEnsemble& _stack_oe, double _risk, bool full_obs, bool use_stack_anomalies);
 
@@ -303,6 +308,7 @@ private:
 		RunManagerAbstract* run_mgr_ptr, bool drop_fails=true, bool debug_fail=false);
 
 	void nested_stack_stdev_summary(map<string, ObservationEnsemble>& _stack_oe_map);
+	void check_stack_outliers(map<string, ObservationEnsemble>& _stack_oe_map, int iter);
 
 	void save_oe_stack(int iter, string real_name, ObservationEnsemble& _stack_oe);
 	void save_pe_stack(int iter, string real_name, ParameterEnsemble& _stack_pe);

@@ -508,8 +508,6 @@ public:
 	void set_mou_de_f(double _val) { mou_de_f = _val; }
 	int get_mou_save_population_every() const { return mou_save_population_every; }
 	void set_mou_save_population_every(int every) { mou_save_population_every = every; }
-	double get_mou_pso_omega() const { return mou_pso_omega; }
-	void set_mou_pso_omega(double val) { mou_pso_omega = val; }
 	vector<double> get_mou_pso_social_const() const { return mou_pso_social_const; }
 	void set_mou_pso_social_const(vector<double> _vals) { mou_pso_social_const = _vals; }
 	vector<double> get_mou_pso_cognitive_const() const { return mou_pso_cognitive_const; }
@@ -528,22 +526,12 @@ public:
 	void set_mou_pso_dv_bound_handling(string name) { mou_pso_dv_bound_handling = name; }
 	int get_mou_max_nn_search() const { return mou_max_nn_search;}
 	void set_mou_max_nn_search(int val) { mou_max_nn_search = val; }
-	string get_mou_outer_repo_obs_file() const { return mou_outer_repo_obs_file; }
-	void set_mou_outer_repo_obs_file(string name) { mou_outer_repo_obs_file = name; }
-	double get_mou_hypervolume_extreme() const { return mou_hypervolume_extreme; }
-	void set_mou_hypervolume_extreme(double val) { mou_hypervolume_extreme = val; }
-	int get_mou_infill_size() const { return mou_infill_size; }
-	void set_mou_infill_size(int size) { mou_infill_size = size; }
 	double get_mou_ppd_beta() const { return mou_ppd_beta; }
 	void set_mou_ppd_beta(double val) { mou_ppd_beta = val; }
 	double get_mou_fit_epsilon() const { return mou_fit_epsilon; }
 	void set_mou_fit_epsilon(double val) { mou_fit_epsilon = val; }
 	double get_mou_fit_gamma() const { return mou_fit_gamma; }
 	void set_mou_fit_gamma(double val) { mou_fit_gamma = val; }
-	int get_mou_resample_every()const { return mou_resample_every; }
-	void set_mou_resample_every(int _every) { mou_resample_every = _every; }
-	string get_mou_resample_command()const { return mou_resample_command; }
-	void set_mou_resample_command(string _rescmd) { mou_resample_command = _rescmd; }
 	string get_mou_population_schedule() const {return mou_population_schedule;}
     void set_mou_population_schedule(string fname) {mou_population_schedule = fname;}
 	int get_mou_simplex_reflections() const { return mou_simplex_reflections; }
@@ -1034,7 +1022,6 @@ private:
 	string mou_mating_selector;
 	double mou_de_f;
 	int mou_save_population_every;
-	double mou_pso_omega;
 	vector<double> mou_pso_social_const;
 	vector<double> mou_pso_cognitive_const;
 	double mou_pso_alpha;
@@ -1046,12 +1033,7 @@ private:
 	double mou_ppd_beta;
 	double mou_fit_gamma;
 	double mou_fit_epsilon;
-	string mou_outer_repo_obs_file;
 	int mou_max_nn_search;
-	int mou_infill_size;
-	double mou_hypervolume_extreme;
-	int mou_resample_every;
-	string mou_resample_command;
 	string mou_population_schedule;
 	int mou_simplex_reflections;
 	vector<double> mou_simplex_factors;

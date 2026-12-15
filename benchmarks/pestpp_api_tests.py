@@ -23,7 +23,7 @@ from fixture_utils import scratch_template
 _BENCH = os.path.dirname(os.path.abspath(__file__))
 _REPO = os.path.dirname(_BENCH)
 sys.path.insert(0, os.path.join(_REPO, "python"))
-from pestpp.pestpp_lib import NOISE_EN, PestppLib, TOOL_MODEL, RM_PANTHER  # noqa: E402
+from pestpp.pestpp_lib import NOISE_EN, PestppLib, TOOL_MODEL, RM_PANTHER, CANDIDATE_OBS_EN  # noqa: E402
 from pestpp import (  # noqa: E402
     Ies, Da, Mou, Sqp, Glm, Opt, Model, IterationStep, PestppError, ExpiredViewError, find_library,
     run_ies, PHI_ACTUAL,
@@ -1096,6 +1096,13 @@ def api_deferred_solve_drives_the_runs_test():
         assert list(cands[0].par_df().index) == list(ies.par_df().index)
         # every candidate carries the factors it was generated with
         assert all(c.inflation > 0 for c in cands), [c.inflation for c in cands]
+        # candidate results are mou only - ies says so rather than "no such candidate"
+        try:
+            cands[0].obs_df()
+        except PestppError as e:
+            assert "only mou" in str(e), str(e)
+        else:
+            raise AssertionError("ies candidate results should be refused")
 
         assert ies.queue_runs() == n
         ies.run()
@@ -1227,11 +1234,40 @@ def api_deferred_solve_mou_test():
         cands = mou.candidates()
         assert len(cands) == 1, "mou generates one candidate population: {0}".format(len(cands))
         assert n == cands[0].par_df().shape[0], (n, cands[0].par_df().shape)
+        # the candidate results don't exist until the runs are processed
+        try:
+            cands[0].obs_df()
+        except PestppError as e:
+            assert "no results yet" in str(e), str(e)
+        else:
+            raise AssertionError("candidate results before process_runs should raise")
         mou.queue_runs()
         mou.run()
         mou.process_runs()
+        # now they do, row for row with the candidate decision variables
+        cpar, cobs = cands[0].par_df(), cands[0].obs_df()
+        assert cobs.index.tolist() == cpar.index.tolist(), "candidate results don't line up with the dvs"
+        assert np.all(np.isfinite(cobs.values)), "candidate results should be filled after process_runs"
+        try:
+            mou._lib.get_ensemble_view(CANDIDATE_OBS_EN + 1)
+        except PestppError as e:
+            assert "no such candidate observation" in str(e), str(e)
+        else:
+            raise AssertionError("a second candidate observation ensemble should not exist")
         step = mou.finish_solve(defer_runs=True)
         assert step.pending_runs == 0, "mou never needs a second batch"
+        # the archive ids hand back what mou writes as the archive population files
+        for df, fname in [(mou.archive_dv(), "g07.archive.dv_pop.csv"),
+                          (mou.archive_obs(), "g07.archive.obs_pop.csv")]:
+            ondisk = pd.read_csv(os.path.join(d, fname), index_col=0)
+            ondisk.index = ondisk.index.map(str).str.lower()
+            ondisk.columns = ondisk.columns.str.lower()
+            df = df.copy()
+            df.index = df.index.map(str).str.lower()
+            df.columns = df.columns.str.lower()
+            assert sorted(df.index) == sorted(ondisk.index), (fname, df.shape, ondisk.shape)
+            ondisk = ondisk.loc[df.index, df.columns]
+            assert np.allclose(df.values, ondisk.values, rtol=1.0e-5, atol=1.0e-8), fname
         # the generation counter has to advance, or every generation overwrites the same files
         assert step.iter == 1, step.iter
         assert mou.solve().iter == 2, "the composed path should carry on from the deferred one"

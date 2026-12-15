@@ -624,6 +624,32 @@ def basic_sqp_hessian_test():
             assert off_diag_diff.max() > 1e-10 or diag_diff.max() > 1e-10, "the BFGS update path may not be exercised"
 
 
+def sqp_zero_weight_pi_constraint_test():
+    """a zero weighted prior info eq in a constraint group is skipped, like a zero weighted obs
+    constraint. par1 <= -2.1 is far from the start (0.1), so if it were enforced sqp would head
+    for it - the run must match the one without it
+    """
+    w_d, pst_name = _setup_rosenbrock_workdir("zwpi", noptmax=1, num_reals=10)
+    base = os.path.splitext(pst_name)[0]
+    res = {}
+    for tag, add_zw in [("master_zw_base", False), ("master_zw_pi", True)]:
+        pst = pyemu.Pst(os.path.join(w_d, pst_name))
+        if add_zw:
+            pst.add_pi_equation(["par1"], pilbl="pi_zw", rhs=-2.1, weight=0.0, obs_group="less_pi")
+        pst.write(os.path.join(w_d, pst_name))
+        m_d = _reset_master_dir("rosenbrock", tag)
+        _run_sqp_master(w_d, pst_name, m_d)
+        with open(os.path.join(m_d, base + ".rec"), "r") as f:
+            rec = f.read().lower()
+        if add_zw:
+            assert "prior information constraint/objective pi_zw has 0.0 weight, skipping" in rec
+        par = pd.read_csv(os.path.join(m_d, "{0}.1.par.csv".format(base)), index_col=0)
+        res[tag] = (_read_base_obj(m_d, base, 1), par)
+    print(res["master_zw_base"][0], res["master_zw_pi"][0])
+    assert abs(res["master_zw_pi"][0] - res["master_zw_base"][0]) < 1.0e-10
+    assert np.allclose(res["master_zw_pi"][1].values, res["master_zw_base"][1].values)
+
+
 if __name__ == "__main__":
     # basic_sqp_init_test()
     # basic_sqp_iter_test()

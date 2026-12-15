@@ -2684,7 +2684,7 @@ def _share_con_spread(con, q):
 
 
 def _chance_share_run(name, n_extra_dv=0, dv_weight=None, concern=False, _exe_path=None, _port=None, _root=None,
-                      extra_options=None):
+                      extra_options=None, outlier=False, noptmax=1):
     """runs the chance stack-sharing test problem and returns what the checks need.
 
     two dec vars: q (0 to 25) and big (0 to 900), plus n_extra_dv more do-nothing dec vars (0 to
@@ -2699,6 +2699,10 @@ def _chance_share_run(name, n_extra_dv=0, dv_weight=None, concern=False, _exe_pa
     concern=True: the only constraint is con_c = 20 - 0.8q - 0.03(big - 450) + (0.5 + 0.2q)u, and
     the only objective is its mean. members with the same outputs can have very different q,
     and so very different spread - the outputs can't tell them apart, only the dec vars can.
+
+    outlier=True: adds an uncertain par "bad" (parval1 0) that is 1 in one stack realization
+    (stack_3) only. the model takes 1e5 * bad off every constraint, so stack_3 is a wild run in
+    every member's stack, like a model run that went bad.
     """
     _exe_path = exe_path if _exe_path is None else _exe_path
     _port = port if _port is None else _port
@@ -2719,18 +2723,20 @@ def _chance_share_run(name, n_extra_dv=0, dv_weight=None, concern=False, _exe_pa
     with open(os.path.join(t_d, "forward_run.py"), "w") as f:
         f.write("v = dict((l.split()[0], float(l.split()[1])) for l in open('in.dat'))\n")
         f.write("q, big, u = v['q'], v['big'], v['u']\n")
+        f.write("bad = 1.0e5 * v.get('bad', 0.0)\n")
         f.write("with open('out.dat', 'w') as f:\n")
         if concern:
             f.write("    f.write('obj_mix {0:.15e}\\n'.format(0.8 * q + 0.03 * (big - 450.0)))\n")
-            f.write("    f.write('con_c {0:.15e}\\n'.format(20.0 - 0.8 * q - 0.03 * (big - 450.0) + (0.5 + 0.2 * q) * u))\n")
+            f.write("    f.write('con_c {0:.15e}\\n'.format(20.0 - 0.8 * q - 0.03 * (big - 450.0) + (0.5 + 0.2 * q) * u - bad))\n")
         else:
             f.write("    f.write('obj_q {0:.15e}\\n'.format(q))\n")
             f.write("    f.write('obj_big {0:.15e}\\n'.format(abs(big - 450.0)))\n")
-            f.write("    f.write('con_a {0:.15e}\\n'.format(20.0 - 0.8 * q + u))\n")
-            f.write("    f.write('con_b {0:.15e}\\n'.format(20.0 - 0.8 * q + (0.5 + 0.2 * q) * u))\n")
+            f.write("    f.write('con_a {0:.15e}\\n'.format(20.0 - 0.8 * q + u - bad))\n")
+            f.write("    f.write('con_b {0:.15e}\\n'.format(20.0 - 0.8 * q + (0.5 + 0.2 * q) * u - bad))\n")
+    unc = ["u", "bad"] if outlier else ["u"]
     with open(os.path.join(t_d, "in.dat.tpl"), "w") as f:
         f.write("ptf ~\n")
-        for pname in dvs + ["u"]:
+        for pname in dvs + unc:
             f.write("{0} ~{0:<20s}~\n".format(pname))
     onames = list(objs.keys()) + cons
     with open(os.path.join(t_d, "out.dat.ins"), "w") as f:
@@ -2738,10 +2744,12 @@ def _chance_share_run(name, n_extra_dv=0, dv_weight=None, concern=False, _exe_pa
         for oname in onames:
             f.write("l1 w !{0}!\n".format(oname))
     bounds = {"q": (0.0, 25.0, 12.5), "big": (0.0, 900.0, 450.0), "u": (-5.0, 5.0, 0.0)}
+    if outlier:
+        bounds["bad"] = (0.0, 1.0, 0.0)
     for x in extra:
         bounds[x] = (0.0, 100.0, 50.0)
     with open(os.path.join(t_d, "in.dat"), "w") as f:
-        for pname in dvs + ["u"]:
+        for pname in dvs + unc:
             f.write("{0} {1}\n".format(pname, bounds[pname][2]))
     pyemu.os_utils.run("python forward_run.py", cwd=t_d)
 
@@ -2756,7 +2764,7 @@ def _chance_share_run(name, n_extra_dv=0, dv_weight=None, concern=False, _exe_pa
         par.loc[pname, "parubnd"] = ub
         par.loc[pname, "parval1"] = val
     par.loc[dvs, "pargp"] = "decvars"
-    par.loc["u", "pargp"] = "unc"
+    par.loc[unc, "pargp"] = "unc"
     pst.rectify_pgroups()
     obs = pst.observation_data
     obs.loc[:, "weight"] = 1.0
@@ -2771,6 +2779,9 @@ def _chance_share_run(name, n_extra_dv=0, dv_weight=None, concern=False, _exe_pa
     u_stack -= u_stack.mean()
     stack = pd.DataFrame({p: bounds[p][2] for p in dvs}, index=["stack_{0}".format(i) for i in range(nstack)])
     stack.loc[:, "u"] = u_stack
+    if outlier:
+        stack.loc[:, "bad"] = 0.0
+        stack.loc["stack_3", "bad"] = 1.0
     stack.to_csv(os.path.join(t_d, "stack.csv"))
 
     pst.model_command = "python forward_run.py"
@@ -2790,7 +2801,7 @@ def _chance_share_run(name, n_extra_dv=0, dv_weight=None, concern=False, _exe_pa
         pst.pestpp_options["opt_chance_share_dv_weight"] = dv_weight
     if extra_options is not None:
         pst.pestpp_options.update(extra_options)
-    pst.control_data.noptmax = 1
+    pst.control_data.noptmax = noptmax
     pst.write(os.path.join(t_d, name + ".pst"), version=2)
 
     m_d = os.path.join(_root, name + "_master")
@@ -2809,6 +2820,10 @@ def _chance_share_run(name, n_extra_dv=0, dv_weight=None, concern=False, _exe_pa
     # generation 0 is the stacked population. the generation 1 chance values only go to the
     # unnumbered file, which holds the last generation (noptmax is 1)
     dv0, op0 = load(name + ".0.dv_pop.csv", name + ".0.chance.obs_pop.csv")
+    if noptmax != 1:
+        # only the generation 0 results are loaded for longer runs
+        return dict(dvs=dvs, bounds=bounds, u_stack=u_stack, risk=risk, dv0=dv0, op0=op0, cons=cons,
+                    objs=list(objs.keys()))
     dv1, op1 = load(name + ".1.chance.dv_pop.csv", name + ".chance.obs_pop.csv")
     assert dv1.index.tolist() == op1.index.tolist(), "generation 1 dv and chance obs populations don't line up"
     summ = pd.read_csv(os.path.join(m_d, "{0}.1.population_stack_summary.csv".format(name)))
@@ -2953,6 +2968,69 @@ def chance_all_missing_member_concern_test(_exe_path=None, _port=None, _root=Non
     print("con_c mean |error|: outputs only {0:.3f}, default blend {1:.3f}".format(m0, m))
     assert m < 0.9 * m0, "the default blend (mean |error| {0:.3f}) should beat picking by outputs only " \
                          "({1:.3f})".format(m, m0)
+
+
+def chance_stack_outlier_warning_test(_exe_path=None, _port=None, _root=None):
+    """one stack realization (stack_3) gives a wild value for every constraint in every member's
+    stack (see outlier=True in _chance_share_run). mou should flag that run in each member's stack
+    as an outlier (more than 10 robust stdevs from the stack median), write
+    <case>.0.stack_outliers.csv, warn in the rec file, and warn once (not every generation) when later
+    members share those stacks, naming the flagged stack run. a clean stack should flag nothing. the
+    check always runs - there is no option to turn it off.
+    """
+    _root = test_root if _root is None else _root
+
+    def rec_text(name):
+        with open(os.path.join(_root, name + "_master", name + ".rec")) as f:
+            return f.read()
+
+    def outlier_csvs(name):
+        m_d = os.path.join(_root, name + "_master")
+        return [f for f in os.listdir(m_d) if f.endswith(".stack_outliers.csv")]
+
+    name = "chance_outlier"
+    r = _chance_share_run(name, outlier=True, _exe_path=_exe_path, _port=_port, _root=_root, noptmax=3)
+    csv = os.path.join(_root, name + "_master", name + ".0.stack_outliers.csv")
+    assert os.path.exists(csv), "no stack outlier csv written for a stack with a wild run"
+    df = pd.read_csv(csv)
+    df.columns = df.columns.str.lower()
+    df["member"] = df["member"].map(str).str.lower()
+    df["stack_real"] = df["stack_real"].map(str).str.lower()
+    stacked = set(r["dv0"].index.tolist())
+    print(df.head())
+    # only stack_3 flagged, for every constraint in every stacked member's stack
+    assert set(df.stack_real.unique()) == {"stack_3"}, "flagged runs other than stack_3: {0}".format(
+        set(df.stack_real.unique()))
+    assert set(df.member.unique()) == stacked, "flagged members {0} != stacked members {1}".format(
+        set(df.member.unique()), stacked)
+    assert df.shape[0] == len(stacked) * len(r["cons"]), "expected one row per member per constraint"
+    assert df.score.min() > 1000.0, "stack_3 should score far above the factor"
+    rec = rec_text(name)
+    assert "flagged as outliers" in rec, "no outlier warning in the rec file"
+    assert "shared with" in rec, "no warning about generation 1 members sharing flagged stacks"
+    # the stack is only run at generation 0, so generations 1-3 all share it - warn once only
+    nwarn = rec.count("stacks with flagged outlier runs")
+    assert nwarn == 1, "sharing warning printed {0} times, should be once".format(nwarn)
+    # both warnings name the offending stack run
+    share_lines = [l for l in rec.lower().split("\n") if l.strip().startswith("stack of")]
+    assert len(share_lines) > 0 and all("stack_3" in l for l in share_lines), share_lines
+    assert "member : stack_real" in rec, "flagged runs not listed in the outlier warning"
+    # warn only: the stacked members' own chance values still use every run. the wild run is the
+    # lowest of 20 and the quantile index is 1, so the value is the lowest of the clean runs
+    idx = int((1.0 - r["risk"]) * len(r["u_stack"])) - 1
+    for m in stacked:
+        q, big = r["dv0"].loc[m, "q"], r["dv0"].loc[m, "big"]
+        for con in r["cons"]:
+            own = np.sort(_share_con_mean(con, q, big) + _share_con_spread(con, q) * r["u_stack"])[idx]
+            assert abs(r["op0"].loc[m, con] - own) < 1.0e-6, "stacked member {0} {1}: {2} vs {3}".format(
+                m, con, r["op0"].loc[m, con], own)
+
+    # clean stack - nothing flagged
+    name = "chance_outlier_clean"
+    _chance_share_run(name, _exe_path=_exe_path, _port=_port, _root=_root)
+    assert len(outlier_csvs(name)) == 0, "stack outlier csv written for a clean stack: {0}".format(
+        outlier_csvs(name))
+    assert "flagged as outliers" not in rec_text(name), "outlier warning for a clean stack"
 
 
 if __name__ == "__main__":
@@ -3363,3 +3441,154 @@ def mou_preemption_screening_test():
     print("RESULT mou preemption screening PASS ({0} population file(s) compared, "
           "{1} runs vs {2}, {3} abandoned)".format(checked, n_runs["on"], n_runs["off"],
                                                    n_abandoned))
+
+
+def _pso_order_run(name, par_order, _exe_path=None, _port=None, _root=None):
+    """runs a small pso + risk objective problem with the parameters in par_order in the control file.
+
+    dec vars x1 (0 to 0.7) and x2 (0 to 2), plus _risk_ (0.5 to 0.95). one non-decision
+    adjustable par a_nd (0 to 10, parval1 5) that is the only uncertain par in the stack.
+    objective is x1 + x2 (min), constraint is x1 + x2 + 0.1(a_nd - 5) >= 0.3, so more risk
+    costs a bigger x1 + x2. returns the dv populations for generations 1 on (the pso children).
+    """
+    _exe_path = exe_path if _exe_path is None else _exe_path
+    _port = port if _port is None else _port
+    _root = test_root if _root is None else _root
+    t_d = os.path.join(_root, name + "_template")
+    if os.path.exists(t_d):
+        shutil.rmtree(t_d)
+    os.makedirs(t_d)
+
+    bounds = {"x1": (0.0, 0.7, 0.35), "x2": (0.0, 2.0, 1.0), "_risk_": (0.5, 0.95, 0.75),
+              "a_nd": (0.0, 10.0, 5.0)}
+    with open(os.path.join(t_d, "forward_run.py"), "w") as f:
+        f.write("v = dict((l.split()[0], float(l.split()[1])) for l in open('in.dat'))\n")
+        f.write("x1, x2, a = v['x1'], v['x2'], v['a_nd']\n")
+        f.write("with open('out.dat', 'w') as f:\n")
+        f.write("    f.write('obj {0:.15e}\\n'.format(x1 + x2))\n")
+        f.write("    f.write('con {0:.15e}\\n'.format(x1 + x2 + 0.1 * (a - 5.0)))\n")
+    with open(os.path.join(t_d, "in.dat.tpl"), "w") as f:
+        f.write("ptf ~\n")
+        for pname in bounds:
+            f.write("{0} ~{0:<20s}~\n".format(pname))
+    with open(os.path.join(t_d, "out.dat.ins"), "w") as f:
+        f.write("pif ~\nl1 w !obj!\nl1 w !con!\n")
+    with open(os.path.join(t_d, "in.dat"), "w") as f:
+        for pname, b in bounds.items():
+            f.write("{0} {1}\n".format(pname, b[2]))
+    pyemu.os_utils.run("python forward_run.py", cwd=t_d)
+
+    pst = pyemu.Pst.from_io_files([os.path.join(t_d, "in.dat.tpl")], [os.path.join(t_d, "in.dat")],
+                                  [os.path.join(t_d, "out.dat.ins")], [os.path.join(t_d, "out.dat")],
+                                  pst_path=".")
+    par = pst.parameter_data
+    par.loc[:, "partrans"] = "none"
+    par.loc[:, "parchglim"] = "relative"
+    for pname, (lb, ub, val) in bounds.items():
+        par.loc[pname, "parlbnd"] = lb
+        par.loc[pname, "parubnd"] = ub
+        par.loc[pname, "parval1"] = val
+    par.loc[["x1", "x2"], "pargp"] = "decvars"
+    par.loc["_risk_", "pargp"] = "risk"
+    par.loc["a_nd", "pargp"] = "nondec"
+    pst.parameter_data = par.loc[par_order, :]
+    pst.rectify_pgroups()
+    obs = pst.observation_data
+    obs.loc[:, "weight"] = 1.0
+    obs.loc["obj", "obgnme"] = "less_than_obj"
+    obs.loc["con", "obgnme"] = "greater_than"
+    obs.loc["con", "obsval"] = 0.3
+
+    # the initial population is supplied with every par as a column, in par_order. a drawn
+    # population only holds the dec vars (in dec var order), so the positions always line up and
+    # the bug can't show - it takes a supplied population (e.g. a restart) carrying the other pars
+    npop = 20
+    rng = np.random.default_rng(3)
+    pop = pd.DataFrame(index=["m{0}".format(i) for i in range(npop)])
+    for pname in par_order:
+        lb, ub, val = bounds[pname]
+        pop.loc[:, pname] = val if pname == "a_nd" else rng.uniform(lb, ub, npop)
+    pop.to_csv(os.path.join(t_d, "init_pop.csv"))
+
+    pst.model_command = "python forward_run.py"
+    pst.pestpp_options["mou_dv_population_file"] = "init_pop.csv"
+    pst.pestpp_options["opt_dec_var_groups"] = "decvars"
+    pst.pestpp_options["mou_objectives"] = "obj"
+    pst.pestpp_options["mou_risk_objective"] = True
+    pst.pestpp_options["opt_chance_points"] = "single"
+    pst.pestpp_options["opt_stack_size"] = 20
+    pst.pestpp_options["opt_recalc_chance_every"] = 1000
+    pst.pestpp_options["mou_generator"] = "pso"
+    pst.pestpp_options["mou_pso_dv_bound_handling"] = "clamp"
+    pst.pestpp_options["mou_population_size"] = 20
+    pst.pestpp_options["mou_save_population_every"] = 1
+    pst.pestpp_options["overdue_giveup_fac"] = 1.0e10
+    pst.control_data.noptmax = 5
+    pst.write(os.path.join(t_d, name + ".pst"), version=2)
+
+    m_d = os.path.join(_root, name + "_master")
+    pyemu.os_utils.start_workers(t_d, _exe_path, name + ".pst", 5, worker_root=_root,
+                                 master_dir=m_d, verbose=True, port=_port)
+
+    # the control file order is what the test is about, so make sure pyemu wrote it as asked
+    written = pd.read_csv(os.path.join(t_d, name + ".par_data.csv")).parnme.str.lower().tolist()
+    assert written == par_order, "control file par order {0} != {1}".format(written, par_order)
+    pops = []
+    for gen in range(1, pst.control_data.noptmax + 1):
+        f = os.path.join(m_d, "{0}.{1}.dv_pop.csv".format(name, gen))
+        assert os.path.exists(f), "missing dv population file " + f
+        df = pd.read_csv(f, index_col=0)
+        df.columns = [c.lower() for c in df.columns]
+        pops.append(df)
+    return pd.concat(pops)
+
+
+def _pso_order_check(children, label):
+    """the pso children must leave a_nd alone and keep each dec var in its own bounds"""
+    errs = []
+    if "a_nd" in children.columns:
+        moved = (children.a_nd - 5.0).abs() > 1.0e-10
+        if moved.any():
+            errs.append("{0}: non-decision par a_nd moved off 5.0 in {1} of {2} children (values {3:.4g} to {4:.4g})".format(
+                label, moved.sum(), children.shape[0], children.a_nd.min(), children.a_nd.max()))
+    # a value sitting exactly on another var's bound means that bound was applied to it. this is
+    # checked by count rather than by min/max because when the archive is smaller than the
+    # population, mou tops the pso population up with a few de children (also named _pso), and
+    # de doesn't have the problem, so those can land anywhere
+    # x1 is 0 to 0.7; sitting at 0.5 means it got _risk_'s lower bound
+    n = int(((children.x1 - 0.5).abs() < 1.0e-10).sum())
+    if n > 0:
+        errs.append("{0}: x1 exactly 0.5 (_risk_'s lower bound) in {1} of {2} children, x1 min {3:.4g}".format(
+            label, n, children.shape[0], children.x1.min()))
+    # _risk_ is 0.5 to 0.95; sitting at 0.7 means it got x1's upper bound
+    n = int(((children._risk_ - 0.7).abs() < 1.0e-10).sum())
+    if n > 0:
+        errs.append("{0}: _risk_ exactly 0.7 (x1's upper bound) in {1} of {2} children, _risk_ max {3:.4g}".format(
+            label, n, children.shape[0], children._risk_.max()))
+    return errs
+
+
+def pso_dv_par_order_test(_exe_path=None, _port=None, _root=None):
+    """pso must apply dec var bounds by name, not by position in the parameter vector.
+
+    the initial population is supplied as a csv holding every par, as a restart would be. the
+    same problem is run twice, only the parameter order (control file and population file)
+    changes:
+      "sorted": _risk_, a_nd, x1, x2 - what pyemu writes when it sorts by name. with the bounds
+        applied by position, _risk_ gets x1's bounds (capped at 0.7), a_nd gets x2's bounds and
+        x1 gets _risk_'s bounds (floored at 0.5).
+      "dv_first": x1, x2, _risk_, a_nd - dec vars first in the order mou builds its dec var list,
+        _risk_ right after, so the positions happen to line up.
+    both orders must give pso children with a_nd untouched and x1 and _risk_ free to use their own
+    bounds.
+    """
+    errs = []
+    for label, order in [("dv_first", ["x1", "x2", "_risk_", "a_nd"]),
+                         ("sorted", ["_risk_", "a_nd", "x1", "x2"])]:
+        children = _pso_order_run("pso_order_" + label, order, _exe_path=_exe_path, _port=_port, _root=_root)
+        print("{0}: {1} children, a_nd {2:.4g} to {3:.4g}, x1 {4:.4g} to {5:.4g}, _risk_ {6:.4g} to {7:.4g}".format(
+            label, children.shape[0], children.a_nd.min() if "a_nd" in children.columns else np.nan,
+            children.a_nd.max() if "a_nd" in children.columns else np.nan,
+            children.x1.min(), children.x1.max(), children._risk_.min(), children._risk_.max()))
+        errs.extend(_pso_order_check(children, label))
+    assert len(errs) == 0, "\n".join(errs)

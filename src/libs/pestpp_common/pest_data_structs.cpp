@@ -1735,11 +1735,6 @@ bool PestppOptions::assign_mou_value_by_key(const string& key, const string& val
 		convert_ip(value, mou_save_population_every);
 		return true;
 	}
-	else if (key == "MOU_PSO_OMEGA")
-	{
-		convert_ip(value, mou_pso_omega);
-		return true;
-	}
 	else if (key == "MOU_PSO_SOCIAL_CONST")
 	{
 		mou_pso_social_const.clear();
@@ -1804,34 +1799,9 @@ bool PestppOptions::assign_mou_value_by_key(const string& key, const string& val
 		mou_pso_dv_bound_handling = upper_cp(strip_cp(value));
 		return true;
 	}
-	else if (key == "MOU_OUTER_REPO_OBS_FILE")
-	{
-		mou_outer_repo_obs_file = org_value;
-		return true;
-		}
 	else if (key == "MOU_MAX_NN_SEARCH")
 	{
 		convert_ip(value, mou_max_nn_search);
-		return true;
-		}
-	else if (key == "MOU_HYPERVOLUME_EXTREME")
-	{
-		convert_ip(value, mou_hypervolume_extreme);
-		return true;
-		}
-	else if (key == "MOU_INFILL_SIZE")
-	{
-		convert_ip(value, mou_infill_size);
-		return true;
-		}
-	else if (key == "MOU_RESAMPLE_EVERY")
-	{
-		convert_ip(value, mou_resample_every);
-		return true;
-		}
-	else if (key == "MOU_RESAMPLE_COMMAND")
-	{
-		mou_resample_command = value;
 		return true;
 		}
 	else if (key == "MOU_PPD_BETA")
@@ -2316,7 +2286,6 @@ os << endl << "...pestpp-swp options:" << endl;
 	os << "mou_mutation_prob: " << mou_mutation_prob << endl;
 	os << "mou_de_f: " << mou_de_f << endl;
 	os << "mou_save_population_every: " << mou_save_population_every << endl;
-	os << "mou_pso_omega: " << mou_pso_omega << endl;
 	os << "mou_pso_inertia (IINER, FINERT, INITER): " << endl;
 	for (auto& f : mou_pso_inertia)
 	{
@@ -2602,7 +2571,6 @@ void PestppOptions::set_defaults_legacy()
 	set_mou_mutation_probability(-999);
 	set_mou_de_f(0.8);
 	set_mou_save_population_every(-1);
-	set_mou_pso_omega(0.7);
 	set_mou_pso_cognitive_const(vector<double>{2.0});
 	set_mou_pso_social_const(vector<double>{2.0});
 	set_mou_pso_alpha(1.0);
@@ -2611,15 +2579,10 @@ void PestppOptions::set_defaults_legacy()
 	set_mou_pso_inertia(vector<double>{0.7, 0.4, 0});
 	set_mou_pso_vmax_factor(0.8);
 	set_mou_pso_dv_bound_handling("CLAMP");
-	set_mou_outer_repo_obs_file("");
 	set_mou_max_nn_search(get_mou_population_size());
-	set_mou_hypervolume_extreme(1e+10);
-	set_mou_infill_size(100);
 	set_mou_ppd_beta(0.5);
 	set_mou_fit_epsilon(0.05);
 	set_mou_fit_gamma(0.25);
-	set_mou_resample_every(-1);
-	set_mou_resample_command("");
 	set_mou_population_schedule("");
 	set_mou_simplex_reflections(10);
 	set_mou_simplex_factors(vector<double>{0.5, 0.6, 0.7, 0.8});

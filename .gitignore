@@ -92,6 +92,7 @@ benchmarks/capi_*/
 benchmarks/api_*/
 examples/nb_*/
 examples/structnoise_*/
+examples/fonseca_samoo/
 examples/dsd26/notebooks/models/
 examples/dsd26/notebooks/__pycache__/
 examples/dsd26/notebooks_enif/models/

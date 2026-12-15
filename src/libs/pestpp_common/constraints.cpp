@@ -10,6 +10,7 @@
 #include <vector>
 #include <random>
 #include <iterator>
+#include <unordered_map>
 #include <Eigen/Dense>
 #include <Eigen/SparseCholesky>
 
@@ -421,14 +422,22 @@ void Constraints::initialize(vector<string>& ctl_ord_dec_var_names, double _dbl_
 		if (nobszw > 0)
 			cout << "Warning: " << nobszw << " of the observation constraints/objectives (see rec file for list) have 0.0 weight, skipping" << endl;
 
-		//look for prior information constraints
+		//look for prior information constraints. like the obs constraints, a zero weighted
+		//prior info eq is skipped
 		const PriorInformation* pinfo = pest_scenario.get_prior_info_ptr();
 		PriorInformationRec pi_rec;
+		int npizw = 0;
 		for (auto& pi_name : pest_scenario.get_ctl_ordered_pi_names())
 		{
 			group = pinfo->get_pi_rec(pi_name).get_group();
 			if (find(start, end, group) != end)
 			{
+				if (pinfo->get_pi_rec(pi_name).get_weight() == 0.0)
+				{
+					npizw++;
+					f_rec << "Warning: prior information constraint/objective " << pi_name << " has 0.0 weight, skipping" << endl;
+					continue;
+				}
 				ctl_ord_pi_constraint_names.push_back(pi_name);
 				pi_rec = pinfo->get_pi_rec(pi_name);
 				//pi_constraint_factors[pi_name] = pi_rec.get_atom_factors();
@@ -436,6 +445,8 @@ void Constraints::initialize(vector<string>& ctl_ord_dec_var_names, double _dbl_
 				constraints_pi.AddRecord(pi_name, &pi_rec);
 			}
 		}
+		if (npizw > 0)
+			cout << "Warning: " << npizw << " of the prior information constraints/objectives (see rec file for list) have 0.0 weight, skipping" << endl;
 
 		//check the pi constraint factors for compatibility with available
 		start = ctl_ord_dec_var_names.begin();
@@ -940,6 +951,14 @@ void Constraints::initialize(vector<string>& ctl_ord_dec_var_names, double _dbl_
 					f_rec << "droppping " << drop_rows.size() << "realizations from obs stack b/c of ++opt_stack_size req" << endl;
 					stack_oe.drop_rows(drop_rows);
 				}
+				if (stack_oe_map.size() > 0)
+					check_stack_outliers(stack_oe_map, 0);
+				else
+				{
+					map<string, ObservationEnsemble> single_stack;
+					single_stack[""] = stack_oe;
+					check_stack_outliers(single_stack, 0);
+				}
 				stack_runs_processed = true;
 			}
 		}
@@ -1438,6 +1457,8 @@ ObservationEnsemble Constraints::get_chance_shifted_constraints(ParameterEnsembl
 			vector<int> order(nstack);
 			Eigen::VectorXd blended;
 			Observations blended_obs;
+			//how many members share each stack that has flagged outlier runs
+			map<string, int> outlier_share_count;
 			for (int i = 0; i < missing.size(); i++)
 			{
 				string missing_real_name = missing[i];
@@ -1503,6 +1524,9 @@ ObservationEnsemble Constraints::get_chance_shifted_constraints(ParameterEnsembl
 				}
 				for (int j = 0; j < nstack; j++)
 					factors[j] /= fsum;
+				for (int j = 0; j < nstack; j++)
+					if ((!stack_outlier_share_reported) && (factors[j] > 0.0) && (stack_outlier_members.find(stack_names[j]) != stack_outlier_members.end()))
+						outlier_share_count[stack_names[j]]++;
 
 				//each sharing stacked member's spread (its quantile minus its stack mean) is applied to
 				//this member's own run, then blended by the weights
@@ -1540,6 +1564,27 @@ ObservationEnsemble Constraints::get_chance_shifted_constraints(ParameterEnsembl
 						<< ",";
 					csv << sim.get_rec(constraint) << "," << blended[oname_idx.at(constraint)] << endl;
 				}
+			}
+			if (outlier_share_count.size() > 0)
+			{
+				stringstream ss;
+				ss << "WARNING: stacks with flagged outlier runs are shared with members not in the stack:" << endl;
+				for (auto& oc : outlier_share_count)
+				{
+					ss << "  stack of '" << oc.first << "' shared with " << oc.second << " member(s), flagged stack run(s): ";
+					int k = 0;
+					for (auto& r : stack_outlier_members.at(oc.first))
+					{
+						if (k > 0)
+							ss << ", ";
+						ss << r;
+						k++;
+					}
+					ss << endl;
+				}
+				cout << ss.str();
+				frec << ss.str();
+				stack_outlier_share_reported = true;
 			}
 		}
 	}
@@ -3324,6 +3369,7 @@ void Constraints::process_stack_runs(RunManagerAbstract* run_mgr_ptr, int iter)
 		nested_oe = ObservationEnsemble(&pest_scenario);
 		nested_pe = ParameterEnsemble(&pest_scenario);
 		nested_stack_stdev_summary(stack_oe_map);
+		check_stack_outliers(stack_oe_map, iter);
 		
 
 	}
@@ -3345,6 +3391,9 @@ void Constraints::process_stack_runs(RunManagerAbstract* run_mgr_ptr, int iter)
 		save_oe_stack(iter, "", stack_info.second);
 		save_pe_stack(iter, "", stack_pe);
 		stack_oe = stack_info.second;
+		map<string, ObservationEnsemble> single_stack;
+		single_stack[""] = stack_oe;
+		check_stack_outliers(single_stack, iter);
 	}
 }
 
@@ -3408,6 +3457,166 @@ void Constraints::nested_stack_stdev_summary(map<string, ObservationEnsemble>& _
 	cout << ss.str() << endl;
 	file_mgr_ptr->rec_ofstream() << ss.str() << endl;
  	
+}
+
+/**
+ * @brief flag stack runs that sit far from the rest of their stack.
+ *
+ * for each stack and each constraint, a run is flagged when its distance from the stack median is
+ * more than 10 robust standard deviations (1.4826 * median absolute deviation).
+ * this only warns - flagged runs are still used.  the flagged runs are written to
+ * <case>.<iter>.stack_outliers.csv and the members they belong to are kept in
+ * stack_outlier_members so sharing these stacks can be reported.
+ *
+ * @param _stack_oe_map member name to stack.  a single (not nested) stack uses an empty member name
+ * @param iter the generation/iteration, used in the csv file name
+ */
+void Constraints::check_stack_outliers(map<string, ObservationEnsemble>& _stack_oe_map, int iter)
+{
+	stack_outlier_members.clear();
+	stack_outlier_share_reported = false;
+	//a run is flagged when it sits more than this many robust stdevs from its stack median
+	double fac = 10.0;
+
+	struct flagged_run
+	{
+		string member, real, constraint;
+		double value, median, rsd, score;
+	};
+	vector<flagged_run> flagged;
+	set<string> flagged_constraints;
+
+	//median of a vector, averaging the two middle values for an even count
+	auto get_median = [](vector<double> v)
+	{
+		size_t n = v.size();
+		sort(v.begin(), v.end());
+		if (n % 2 == 0)
+			return 0.5 * (v[n / 2 - 1] + v[n / 2]);
+		return v[n / 2];
+	};
+
+	//the column of each constraint in a stack.  found by one pass over the stack's names against
+	//the (few) constraint names, rather than building a lookup over every obs - and reused when
+	//the next stack shares the same name list, which they normally do
+	std::unordered_map<string, int> want;
+	for (auto& cname : ctl_ord_obs_constraint_names)
+		want.emplace(cname, -1);
+	SharedNames last_names;
+	bool have_last = false;
+	vector<pair<string, int>> ccols;
+	for (auto& m : _stack_oe_map)
+	{
+		ObservationEnsemble& soe = m.second;
+		if (soe.shape().first < MIN_STACK_REALS)
+			continue;
+		const SharedNames& snames = soe.get_shared_var_names();
+		if ((!have_last) || (!snames.same_as(last_names)))
+		{
+			ccols.clear();
+			int j = 0;
+			for (auto& name : snames)
+			{
+				auto w = want.find(name);
+				if (w != want.end())
+					ccols.push_back(make_pair(name, j));
+				j++;
+			}
+			last_names = snames;
+			have_last = true;
+		}
+		const vector<string>& rnames = soe.get_real_names();
+		const Eigen::MatrixXd* mat = soe.get_eigen_ptr();
+		for (auto& cc : ccols)
+		{
+			const string& cname = cc.first;
+			int cidx = cc.second;
+			vector<double> vals;
+			for (int i = 0; i < mat->rows(); i++)
+				if (!std::isnan((*mat)(i, cidx)))
+					vals.push_back((*mat)(i, cidx));
+			if (vals.size() < MIN_STACK_REALS)
+				continue;
+			double med = get_median(vals);
+			vector<double> absdev;
+			for (auto v : vals)
+				absdev.push_back(abs(v - med));
+			double rsd = 1.4826 * get_median(absdev);
+			//most of the stack sits on one value (an output the stack pars don't change) - any
+			//difference would score as infinite, so skip it
+			if (rsd <= 1.0e-10 * (1.0 + abs(med)))
+				continue;
+			for (int i = 0; i < mat->rows(); i++)
+			{
+				double v = (*mat)(i, cidx);
+				if (std::isnan(v))
+					continue;
+				double score = abs(v - med) / rsd;
+				if (score > fac)
+				{
+					flagged.push_back(flagged_run{ m.first, rnames[i], cname, v, med, rsd, score });
+					flagged_constraints.insert(cname);
+				}
+			}
+		}
+	}
+	if (flagged.size() == 0)
+		return;
+
+	sort(flagged.begin(), flagged.end(), [](const flagged_run& a, const flagged_run& b) { return a.score > b.score; });
+	//unique flagged runs, worst first
+	vector<pair<string, string>> flagged_runs;
+	for (auto& f : flagged)
+	{
+		if (stack_outlier_members[f.member].insert(f.real).second)
+			flagged_runs.push_back(make_pair(f.member, f.real));
+	}
+
+	stringstream ss;
+	ss << file_mgr_ptr->get_base_filename() << "." << iter << ".stack_outliers.csv";
+	string csv_name = ss.str();
+	ofstream csv(csv_name);
+	if (!csv.good())
+		throw_constraints_error("error opening '" + csv_name + "' for writing");
+	csv << "member,stack_real,constraint,value,stack_median,robust_stdev,score" << endl;
+	csv << setprecision(12);
+	for (auto& f : flagged)
+		csv << f.member << "," << f.real << "," << f.constraint << "," << f.value << "," << f.median << ","
+			<< f.rsd << "," << f.score << endl;
+	csv.close();
+
+	ss.str("");
+	ss << "WARNING: " << flagged_runs.size() << " stack run(s)";
+	if ((_stack_oe_map.size() > 1) || (_stack_oe_map.begin()->first.size() > 0))
+		ss << " in " << stack_outlier_members.size() << " member stack(s)";
+	ss << " flagged as outliers for " << flagged_constraints.size() << " constraint(s): ";
+	ss << "|value - stack median| > " << fac << " robust stdevs. ";
+	ss << "these runs are still used. see " << csv_name << endl;
+	int nruns = min((int)flagged_runs.size(), 10);
+	ss << "  flagged stack runs (member : stack_real), worst first:" << endl;
+	for (int i = 0; i < nruns; i++)
+	{
+		ss << "    ";
+		if (flagged_runs[i].first.size() > 0)
+			ss << flagged_runs[i].first << " : ";
+		ss << flagged_runs[i].second << endl;
+	}
+	if (nruns < flagged_runs.size())
+		ss << "    ... and " << flagged_runs.size() - nruns << " more, see " << csv_name << endl;
+	cout << ss.str();
+	ofstream& frec = file_mgr_ptr->rec_ofstream();
+	frec << ss.str();
+	int nshow = min((int)flagged.size(), 10);
+	frec << "  worst " << nshow << " flagged stack runs:" << endl;
+	frec << "    " << left << setw(30) << "member" << " " << setw(30) << "stack_real" << " " << setw(25) << "constraint"
+		<< " " << setw(14) << "value" << " " << setw(14) << "stack_median" << " " << setw(14) << "score" << endl;
+	for (int i = 0; i < nshow; i++)
+	{
+		flagged_run& f = flagged[i];
+		frec << "    " << left << setw(30) << f.member << " " << setw(30) << f.real << " " << setw(25) << f.constraint
+			<< " " << setw(14) << f.value << " " << setw(14) << f.median << " " << setw(14) << f.score << endl;
+	}
+	frec << right;
 }
 
 

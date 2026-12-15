@@ -11,6 +11,7 @@ add_library(pestpp_com
   EnsembleSmoother.cpp
   FileManager.cpp
   GLM.cpp
+  GPR.cpp
   Jacobian_1to1.cpp
   Jacobian.cpp
   linear_analysis.cpp

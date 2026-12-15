@@ -1026,6 +1026,63 @@ def stack_run_fail_test():
     print("pestpp-opt continued after a stack run failed")
 
 
+def opt_zero_weight_pi_constraint_test():
+    """a zero weighted prior info eq in a constraint group is skipped, like a zero weighted obs
+    constraint. q1 <= -1 can't be met (q1 is bounded below by 0), so if it were enforced the
+    solution would change - it must not
+    """
+    worker_d = os.path.join("opt_supply2_chance")
+    t_d = scratch_template(os.path.join(worker_d, "template"))
+    objs = {}
+    for tag, add_zw in [("zw_base", False), ("zw_pi", True)]:
+        pst = pyemu.Pst(os.path.join(t_d, "supply2_pest.base.pst"))
+        pst.pestpp_options["panther_agent_freeze_on_fail"] = True
+        pst.control_data.noptmax = 1
+        if add_zw:
+            pst.add_pi_equation(["q1"], pilbl="pi_zw", rhs=-1.0, weight=0.0, obs_group="less_pi")
+        pst.write(os.path.join(t_d, "test.pst"))
+        m_d = os.path.join(worker_d, "master_" + tag)
+        pyemu.os_utils.start_workers(t_d, exe_path, "test.pst", master_dir=m_d, worker_root=worker_d,
+                                     num_workers=10, port=_get_free_port())
+        with open(os.path.join(m_d, "test.rec"), "r") as f:
+            rec = f.read().lower()
+        if add_zw:
+            assert "prior information constraint/objective pi_zw has 0.0 weight, skipping" in rec
+        objs[tag] = _read_best_obj(os.path.join(m_d, "test.rec"))
+    print(objs)
+    assert abs(objs["zw_pi"] - objs["zw_base"]) <= 1.0e-6 * max(1.0, abs(objs["zw_base"])), objs
+
+
+def opt_base_jacobian_stack_chance_test():
+    """stack-based chances with a base jacobian and no hotstart res file. the stack has to be run
+    in slp iteration 1: entry 0 of the chance schedule. that branch read entry 1 (the next
+    iteration) instead, so with opt_recalc_chance_every 3 the first iteration skipped its stack
+    runs. the other branches already used the right entry. uses the dewater problem's own base
+    jacobian
+    """
+    t_d = scratch_template(os.path.join("opt_dewater_chance", "template"))
+    d = os.path.join("opt_dewater_chance", "basejac_stack_test")
+    if os.path.exists(d):
+        shutil.rmtree(d)
+    shutil.copytree(t_d, d)
+    pst = pyemu.Pst(os.path.join(d, "dewater_pest.base.pst"))
+    assert pst.pestpp_options.get("base_jacobian", "") != "", "the template should come with a base jacobian"
+    pst.pestpp_options.pop("hotstart_resfile", None)
+    # the stack needs uncertain pars; the constraints stay as they are, since the base
+    # jacobian only has those
+    par = pst.parameter_data
+    par.loc[par.partrans == "fixed", "partrans"] = "log"
+    pst.pestpp_options["opt_risk"] = 0.1
+    pst.pestpp_options["opt_stack_size"] = 10
+    pst.pestpp_options["opt_recalc_chance_every"] = 3
+    pst.control_data.noptmax = 1
+    pst.write(os.path.join(d, "basejac_stack.pst"))
+    pyemu.os_utils.run("{0} basejac_stack.pst".format(exe_path), cwd=d)
+    stacks = [f for f in os.listdir(d) if f.startswith("basejac_stack.1.obs_stack")]
+    assert len(stacks) > 0, "no obs stack run in slp iteration 1: " + str(sorted(os.listdir(d)))
+    _read_best_obj(os.path.join(d, "basejac_stack.rec"))
+
+
 if __name__ == "__main__":
     #fosm_invest()
     #startworker()

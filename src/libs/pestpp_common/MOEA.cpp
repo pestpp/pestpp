@@ -766,15 +766,18 @@ pair<vector<string>, vector<string>> ParetoObjectives::get_nsga2_pareto_dominanc
 			crowd_ordered_front = front.second;
 			crowd_map[front.second[0]] = -999.0;
 			fitness_map[front.second[0]] = -999;
-			if (sort_ppd)
+			
+			if (prob_pareto)
 			{
 				for (auto& obj_name : *obs_obj_names_ptr)
 				{
-					if (member_struct[front.second[0]].at(ppd_obj_to_sd_ptr->at(obj_name)) < min_sd.at(obj_name) - FLOAT_EPSILON)
-						member_struct[front.second[0]][ppd_obj_to_sd_ptr->at(obj_name) + "_SYN"] = min_sd.at(obj_name);
-					else
-						member_struct[front.second[0]][ppd_obj_to_sd_ptr->at(obj_name) + "_SYN"] = member_struct[front.second[0]].at(ppd_obj_to_sd_ptr->at(obj_name));
-					//member_struct[front.second[0]][ppd_obj_to_sd_ptr->at(obj_name) + "_SYN"] = min_sd.at(obj_name);
+					const string& sd_name = ppd_obj_to_sd_ptr->at(obj_name);
+					double sd = member_struct[front.second[0]].at(sd_name);
+					//min_sd is only set once a multi-member front has been through
+					//get_cluster_crowding_fitness() - keep the member's own sd until then
+					if (auto min_it = min_sd.find(obj_name); (min_it != min_sd.end()) && (sd < min_it->second - FLOAT_EPSILON))
+						sd = min_it->second;
+					member_struct[front.second[0]][sd_name + "_SYN"] = sd;
 				}
 			}
 		}
@@ -1204,17 +1207,14 @@ map<string, double> ParetoObjectives::get_cluster_crowding_fitness(vector<string
 	map<string, map<string, double>> obj_member_map;
 	map<string, double> nondomprob_map, fit_map;
 	
-	vector<string> obj_names;
-
-	for (auto obj_map : *obs_obj_names_ptr)
-		obj_names.push_back(obj_map);
-
+	//every objective, prior info ones (and _risk_) included - they have no sd, so they are
+	//not padded below, but they still mark the ends of the front
 	for (auto member : members)
 	{
 		nondomprob_map[member] = 0.0;
 		fit_map[member] = 0.0;
 
-		for (auto obj_map : *obs_obj_names_ptr) //need to make sure the SDs are not included
+		for (auto& obj_map : *obj_names_ptr) //need to make sure the SDs are not included
 			obj_member_map[obj_map][member] = _member_struct[member][obj_map];
 	}
 
@@ -1233,18 +1233,24 @@ map<string, double> ParetoObjectives::get_cluster_crowding_fitness(vector<string
 
 		sortedset::iterator start = crowd_sorted.begin(), last = prev(crowd_sorted.end(), 1);
 
-		if (members.size() <= pest_scenario.get_pestpp_options().get_mou_max_archive_size())
-			min_sd[obj_map.first] = (last->second - start->second) / (members.size());
-		else
-			min_sd[obj_map.first] = (last->second - start->second) / (pest_scenario.get_pestpp_options().get_mou_max_archive_size());
-
-		for (auto m : members)
+		//minimum sd padding, only for objectives that have an sd - one without (prior info,
+		//_risk_) is known exactly and stays that way
+		auto sd_it = ppd_obj_to_sd_ptr->find(obj_map.first);
+		if (sd_it != ppd_obj_to_sd_ptr->end())
 		{
+			const string& sd_name = sd_it->second;
+			if (members.size() <= pest_scenario.get_pestpp_options().get_mou_max_archive_size())
+				min_sd[obj_map.first] = (last->second - start->second) / (members.size());
+			else
+				min_sd[obj_map.first] = (last->second - start->second) / (pest_scenario.get_pestpp_options().get_mou_max_archive_size());
 
-            if (_member_struct.at(m).at(ppd_obj_to_sd_ptr->at(obj_map.first)) < min_sd.at(obj_map.first) - FLOAT_EPSILON)
-                _member_struct[m][ppd_obj_to_sd_ptr->at(obj_map.first)+"_SYN"] = min_sd.at(obj_map.first);
-            else
-                _member_struct[m][ppd_obj_to_sd_ptr->at(obj_map.first)+"_SYN"] = _member_struct.at(m).at(ppd_obj_to_sd_ptr->at(obj_map.first));
+			for (auto m : members)
+			{
+				if (_member_struct.at(m).at(sd_name) < min_sd.at(obj_map.first) - FLOAT_EPSILON)
+					_member_struct[m][sd_name + "_SYN"] = min_sd.at(obj_map.first);
+				else
+					_member_struct[m][sd_name + "_SYN"] = _member_struct.at(m).at(sd_name);
+			}
 		}
 
 		nonuniq_obj.clear();
@@ -1272,89 +1278,8 @@ map<string, double> ParetoObjectives::get_cluster_crowding_fitness(vector<string
 			}
 		}
 
-		if (iter > 0)
-		{
-			map<string, map<string, double>> lower_extreme_candidates, upper_extreme_candidates;
-			map<string, double> curr;
-			vector<string> all_extreme_set;
-
-			for (const auto& m : incumbent_front_extreme)
-				curr[m.first] = incumbent_front_extreme[m.first][obj_map.first];
-
-			sortedset curr_sorted(curr.begin(), curr.end(), compFunctor);
-			double lb = incumbent_front_extreme[curr_sorted.begin()->first][obj_map.first];
-			//double ub = incumbent_front_extreme[prev(curr_sorted.end(), 1)->first][obj_map.first];
-
-			//get the lower and upper objective bounds of the incumbent true front
-			for (auto m : members)
-			{
-				if (_member_struct[m][obj_map.first] < lb)
-					lower_extreme_candidates[m] = _member_struct[m];
-			}
-
-			//assign the lower extreme in current population
-			if (lower_extreme_candidates.size() == 0) //if size is 0, the extreme is an incumbent front member
-				fit_map[start->first] = CROWDING_EXTREME;
-
-			else //use ei to assign the end member
-			{
-				double mx = 0, ei;
-				string endmem;
-				for (const auto& l : lower_extreme_candidates)
-				{
-					ei = get_ei(_member_struct[l.first], obj_map.first, lb);
-					if (ei > mx)
-					{
-						mx = ei;
-						endmem = l.first;
-					}
-				}
-
-				if (mx == 0)
-					fit_map[start->first] = CROWDING_EXTREME;
-				else
-				{
-					if (find(nonuniq_obj.begin(), nonuniq_obj.end(), lower_extreme_candidates[endmem][obj_map.first]) != nonuniq_obj.end())
-					{
-						map<string, double> ext_mems_pd;
-						for (const auto& l : lower_extreme_candidates)
-						{
-							if (lower_extreme_candidates[l.first][obj_map.first] != lower_extreme_candidates[endmem][obj_map.first])
-								continue;
-
-							double pd = 1;
-							for (const auto& m : lower_extreme_candidates)
-							{
-								if (l.first != m.first)
-									pd *= dominance_probability(_member_struct[l.first], _member_struct[m.first]);
-							}
-							ext_mems_pd[l.first] = pd;
-						}
-
-						double mx = 0;
-						string extreme_member_name;
-						for (const auto& em : ext_mems_pd)
-						{
-							if (em.second > mx)
-							{
-								mx = em.second;
-								extreme_member_name = em.first;
-							}
-						}
-						for (const auto& em : ext_mems_pd)
-						{
-							if (em.first == extreme_member_name)
-								fit_map[em.first] = CROWDING_EXTREME;
-
-						}
-					}
-					else
-						fit_map[endmem] = CROWDING_EXTREME;
-				}
-			}
-		}
-		else
-			fit_map[start->first] = CROWDING_EXTREME;
+		//the member with the lowest value of this objective is the end of the front
+		fit_map[start->first] = CROWDING_EXTREME;
 	}
 
 	//crowding distance calculation for non extreme members;
@@ -1632,13 +1557,23 @@ map<int,vector<string>> ParetoObjectives::sort_members_by_dominance_into_fronts(
  *
  * @return Description.
  */
+double ParetoObjectives::get_obj_sd(const map<string, double>& member, const string& obj_name) const
+{
+	//only observation objectives have an sd.  prior info objectives (including _risk_) are
+	//treated as known exactly
+	auto it = ppd_obj_to_sd_ptr->find(obj_name);
+	if (it == ppd_obj_to_sd_ptr->end())
+		return 0.0;
+	return member.at(it->second);
+}
+
 double ParetoObjectives::dominance_probability(const map<string, double>& first, const map<string, double>& second)
 {
 	double prob_dom = 1;
 
 	for (auto obj_name : *obj_names_ptr)
 	{
-		prob_dom *= (std_norm_df(0, first.at(obj_name) - second.at(obj_name), sqrt(pow(first.at(ppd_obj_to_sd_ptr->at(obj_name)),2) + pow(second.at(ppd_obj_to_sd_ptr->at(obj_name)),2)), true));
+		prob_dom *= (std_norm_df(0, first.at(obj_name) - second.at(obj_name), sqrt(pow(get_obj_sd(first, obj_name),2) + pow(get_obj_sd(second, obj_name),2)), true));
 	}
 
 	return prob_dom;
@@ -1657,6 +1592,9 @@ double ParetoObjectives::dominance_prob_adhoc(map<string, double>& first, map<st
 	map<string, double> f = first, s = second;
 	for (auto obj_name : *obj_names_ptr)
 	{
+		//objectives without an sd (prior info objectives, _risk_) have nothing to pad
+		if ((ppd_obj_to_sd_ptr->find(obj_name) == ppd_obj_to_sd_ptr->end()) || (min_sd.find(obj_name) == min_sd.end()))
+			continue;
 
         if (f.at(ppd_obj_to_sd_ptr->at(obj_name)) < min_sd.at(obj_name) - FLOAT_EPSILON)
             f.at(ppd_obj_to_sd_ptr->at(obj_name)) = min_sd.at(obj_name);
@@ -1681,12 +1619,11 @@ double ParetoObjectives::dominance_prob_adhoc(map<string, double>& first, map<st
  */
 bool ParetoObjectives::first_equals_second(const map<string, double>& first, const map<string, double>& second)
 {
-	for (const auto& f : first)
+	// objectives only, as in first_dominates_second() - members with the same objectives but
+	// different sd are duplicates
+	for (const auto& obj_name : *obj_names_ptr)
 	{
-		// see first_dominates_second - find, not [], so a missing objective cant insert
-		auto it = second.find(f.first);
-		double sval = (it == second.end()) ? 0.0 : it->second;
-		if (abs(f.second - sval) >= FLOAT_EPSILON)
+		if (abs(first.at(obj_name) - second.at(obj_name)) >= FLOAT_EPSILON)
 			return false;
 	}
 	return true;
@@ -1715,13 +1652,9 @@ bool ParetoObjectives::first_dominates_second(const map<string, double>& first, 
 	}
 	else
 	{
-		for (const auto& f : first)
+		for (const auto& obj_name : *obj_names_ptr)
 		{
-			// find instead of [] - the maps are const now, and a missing objective used to
-			// insert a zero into the caller's copy. same answer, no insert
-			auto it = second.find(f.first);
-			double sval = (it == second.end()) ? 0.0 : it->second;
-			if (f.second > sval + FLOAT_EPSILON)
+			if (first.at(obj_name) > second.at(obj_name) + FLOAT_EPSILON)
 				return false;
 		}
 		return true;
@@ -1758,220 +1691,6 @@ double ParetoObjectives::std_norm_df(double x, double mu, double sd, bool cumdf)
 	return val;
 }
 
-/**
- * @brief Psi function.
- *
- * @param aa Description.
- * @param bb Description.
- * @param mu Description.
- * @param sd Description.
- *
- * @return Description.
- */
-double ParetoObjectives::psi_function(double aa, double bb, double mu, double sd)
-{
-	double a = std_norm_df(bb, mu, sd, false);
-	double b = std_norm_df(bb, mu, sd, true);
-	double psi = sd * std_norm_df(bb, mu, sd, false) + (aa - mu) * std_norm_df(bb, mu, sd, true);
-	return psi;
-}
-
-//hypervolume works for two-objective problems for now
-/**
- * @brief Set hypervolume partitions.
- *
- * @param _hv_pts Description.
- */
-void ParetoObjectives::set_hypervolume_partitions(map<string, map<string, double>> _hv_pts)
-{
-	stringstream ss;
-	ofstream& frec = file_manager.rec_ofstream();
-	ss << "ParetoObjectives::set_hypervolume_partitions() for outer pareto archive members";
-	performance_log->log_event(ss.str());
-		
-	map<string, map<string, double>> hv_parts;
-	map<int, vector<double>> hypervolume;
-	map<string, double> hv_partition;
-	vector<double> hpv;
-	double hv_extreme = pest_scenario.get_pestpp_options().get_mou_hypervolume_extreme();
-	
-	//initialize reference values
-	int mult = 1;
-	vector <string> ref_tags {"r_0", "rfty"};
-	for (string reftags : ref_tags)
-	{
-		for (auto obj_map : *obj_names_ptr)
-		{
-			hv_parts[reftags][obj_map] = hv_extreme * mult;
-			mult *= -1;
-		}
-		mult *= -1;
-
-		hv_partition[reftags] = hv_parts[reftags][obj_names_ptr->at(1)];
-	}
-	
-	//set partition boundaries: rectangular strips along obj 2
-	for (const auto& member : _hv_pts)
-	{
-		for (auto obj_map : *obj_names_ptr)
-		{
-			hv_parts[member.first][obj_map] = _hv_pts[member.first][obj_map]; //get only objective values, leave SDs, for easy referencing later
-		}
-		hv_partition[member.first] = _hv_pts[member.first][obj_names_ptr->at(1)];
-	}
-
-	//order points by increasing obj 2 values
-	sortedset hv_parts_sorted(hv_partition.begin(), hv_partition.end(), compFunctor); 
-
-	int i = 0;
-	for (const auto& hv : hv_parts_sorted)
-	{
-		hpv.clear();
-		for (auto obj_map : *obj_names_ptr)
-		{
-			hpv.push_back(hv_parts[hv.first][obj_map]);
-		}
-		hypervolume[i] = hpv;
-		i++;
-	}
-	
-	hypervolume_partitions = hypervolume;
-
-	//get the extreme points of the incumbent front to be used for identifying extreme points of pareto cloud thru ehvi
-	map<string, double> obj_map;
-	for (const auto& pts : _hv_pts)
-		obj_map[pts.first] = _hv_pts[pts.first][obj_names_ptr->at(1)];
-
-	sortedset sortedpts(obj_map.begin(), obj_map.end(), compFunctor);
-
-	sortedset::iterator start = sortedpts.begin(), end = prev(sortedpts.end(), 1);
-	incumbent_front_extreme[start->first] = _hv_pts[start->first];
-	incumbent_front_extreme[end->first] = _hv_pts[end->first];
-}
-
-//this works only for two objectives following the method of Yang et al (2019)
-/**
- * @brief Get ehvi.
- *
- * @param op Description.
- * @param dp Description.
- */
-void ParetoObjectives::get_ehvi(ObservationEnsemble& op, ParameterEnsemble& dp)
-{
-	map<string, map<string, double>> _member_struct = get_member_struct(op, dp);
-	string member;
-	double ehvi_m;
-
-	for (const auto& m : _member_struct)
-	{
-		member = m.first;
-		ehvi_m = get_ehvi(member, _member_struct);
-		ehvi_member_map[member] = ehvi_m;
-	}
-	
-}
-
-/**
- * @brief Get ei.
- *
- * @param phi Description.
- * @param obj Description.
- * @param curr_opt Description.
- *
- * @return Description.
- */
-double ParetoObjectives::get_ei(map<string, double> phi, string obj, double curr_opt)
-{
-    double stdnorm = std_norm_df(curr_opt, phi.at(obj), phi.at(ppd_obj_to_sd_ptr->at(obj)),false);
-    double ei = (curr_opt - phi[obj]) * std_norm_df(curr_opt, phi.at(obj), phi.at(ppd_obj_to_sd_ptr->at(obj)), true) + phi.at(ppd_obj_to_sd_ptr->at(obj)) * stdnorm;
-	return ei;
-}
-
-/**
- * @brief Get ehvi.
- *
- * @param members Description.
- *
- * @return Description.
- */
-map<string, double> ParetoObjectives::get_ehvi(vector<string>& members)
-{
-	map<string, double> ehvi_map;
-	double ehvi_mem;
-
-	for (auto m : members)
-	{
-		ehvi_mem = get_ehvi(m, member_struct);
-		ehvi_map[m] = ehvi_mem;
-	}
-
-	return ehvi_map;
-}
-
-/**
- * @brief Get ehvi.
- *
- * @param member Description.
- * @param _member_struct Description.
- *
- * @return Description.
- */
-double ParetoObjectives::get_ehvi(string& member, map<string, map<string, double>>& _member_struct)
-{
-	map<int, vector<double>> hv_i = hypervolume_partitions;
-	stringstream ss;
-	double t1, t2, p1, p2, p3, ehvi=0;
-	vector<double> obj, obj_sd;
-
-	obj.clear();
-	obj_sd.clear();
-	for (auto& obj_map : *obj_names_ptr)
-	{
-		obj.push_back(_member_struct.at(member).at(obj_map));
-		obj_sd.push_back(_member_struct.at(member).at(ppd_obj_to_sd_ptr->at(obj_map)));
-	}
-
-	t1 = 0;
-	t2 = 0;
-	ehvi = 0;
-
-	map<int, vector<double>>::iterator it = next(hv_i.begin(), 1), iprev;
-	for (; it != hv_i.end(); it++)
-	{
-		iprev = prev(it, 1);
-
-		p1 = hv_i[iprev->first][0] - hv_i[it->first][0];
-		p2 = std_norm_df(hv_i[it->first][0], obj.at(0), obj_sd.at(0), true);
-		p3 = psi_function(hv_i[it->first][1], hv_i[it->first][1], obj.at(1), obj_sd.at(1));
-		t1 += p1 * p2 * p3;
-
-		p1 = psi_function(hv_i[iprev->first][0], hv_i[iprev->first][0], obj.at(0), obj_sd.at(0));
-		p2 = psi_function(hv_i[iprev->first][0], hv_i[it->first][0], obj.at(0), obj_sd.at(0));
-		p3 = psi_function(hv_i[it->first][1], hv_i[it->first][1], obj.at(1), obj_sd.at(1));
-		t2 += (p1 - p2) * p3;
-	}
-
-	ehvi = t1 + t2;
-
-	if (ehvi < -FLOAT_EPSILON) //Sometimes the value is only a little bit negative. Perhaps, due to the approximation of std normal. This happened only few times, though, but when it does, temporarily set the value to 0. Will revisit this later.
-	{
-		ss.str("");
-		ss << "WARNING: EHVI of " << member << " is negative = " << ehvi << ". Resetting to 0.0.";
-		performance_log->log_event(ss.str());
-        cout << ss.str() << endl;
-		ehvi = 0;
-	}
-
-	//if (ehvi <= -0.1) //If it is way too negative, something must be really wrong.
-	//{
-	//	ss.str("");
-	//	ss << "EHVI of " << member << " is negative: " << ehvi;
-	//	performance_log->log_event(ss.str());
-	//	throw runtime_error(ss.str());
-	//}
-
-	return ehvi;
-}
 
 
 MOEA::MOEA(Pest &_pest_scenario, FileManager &_file_manager, OutputFileWriter &_output_file_writer, 
@@ -2726,17 +2445,6 @@ void MOEA::update_archive_spea(ObservationEnsemble& _op, ParameterEnsemble& _dp)
 }
 
 /**
- * @brief Queue resample runs.
- *
- * @param _dp Description.
- */
-void MOEA::queue_resample_runs(ParameterEnsemble& _dp)
-{
-	//insert outer iter scripts
-}
-
-
-/**
  * @brief Queue chance runs.
  *
  * @param _dp Description.
@@ -2806,10 +2514,6 @@ map<string, int> MOEA::queue_population(ParameterEnsemble& _dp, bool allow_chanc
 	//queue up any chance related runs
 	if (allow_chance)
 		queue_chance_runs(_dp);
-
-	//queue up outer iter runs
-	/*if (iter % pest_scenario.get_pestpp_options().get_mou_resample_every() == 0)
-		queue_resample_runs(_dp);*/
 
 	message(1, "running population of size ", _dp.shape().first);
 	stringstream ss;
@@ -3296,6 +3000,56 @@ int MOEA::initialize_prepare()
 	map<string, string> obj_sense_map;
 	vector<string> onames = pest_scenario.get_ctl_ordered_nz_obs_names();
 	vector<string> passed_obj_names = ppo->get_mou_objectives();
+
+	//for PPD, find the standard deviation observation of an obs objective: <obj>_SD, or the
+	//obs named in the objective's link_to column.  it has to be zero weighted - it is an
+	//output that describes the objective, not something to fit or a constraint/objective
+	vector<string> all_onames = pest_scenario.get_ctl_ordered_obs_names();
+	set<string> all_oset(all_onames.begin(), all_onames.end());
+	map<string, string> obslink = pest_scenario.get_ext_file_string_map("observation data external", "link_to");
+	auto add_ppd_sd_obs = [&](const string& obj_name, vector<string>& sd_names)
+	{
+		string sdobs = obj_name + "_SD";
+		if (all_oset.find(sdobs) == all_oset.end())
+		{
+			bool found = false;
+			if (auto link_it = obslink.find(obj_name); link_it != obslink.end())
+			{
+				sdobs = link_it->second;
+				found = all_oset.find(sdobs) != all_oset.end();
+			}
+			if (!found)
+			{
+				ss.str("");
+				ss << "PPD is active but objective '" << obj_name
+					<< "' needs the corresponding standard deviation observation: '" << sdobs << "'";
+				throw_moea_error(ss.str());
+			}
+		}
+		if (pest_scenario.get_observation_info_ptr()->get_weight(sdobs) != 0.0)
+		{
+			ss.str("");
+			ss << "PPD standard deviation observation '" << sdobs << "' for objective '" << obj_name
+				<< "' has a nonzero weight - standard deviation observations must have zero weight";
+			throw_moea_error(ss.str());
+		}
+		if (ppd_obj_to_sd.find(obj_name) != ppd_obj_to_sd.end())
+		{
+			ss.str("");
+			ss << "objective '" << obj_name << "' already in ppd_obj_to_sd map";
+			throw_moea_error(ss.str());
+		}
+		message(1, "found PPD standard deviation observation: '" + sdobs + "' for objective: '" + obj_name + "'");
+		sd_names.push_back(sdobs);
+		ppd_obj_to_sd[obj_name] = sdobs;
+	};
+	//prior info objectives have no uncertainty, so no sd observation is needed: the dominance
+	//sort takes their sd as zero (see get_obj_sd())
+	auto report_ppd_pi_obj = [&](const string& obj_name)
+	{
+		message(1, "PPD: prior information objective '" + obj_name + "' has no uncertainty, its standard deviation is taken as zero");
+	};
+
 	if (passed_obj_names.size() == 0)
 	{
 		for (auto oname : onames)
@@ -3337,6 +3091,14 @@ int MOEA::initialize_prepare()
 		}
 
 		message(1, "'mou_objectives' not passed, using all nonzero weighted obs and prior info eqs that use the proper obs group naming convention");
+		//the sd observations are zero weighted, so they are never picked up as objectives above
+		if (prob_pareto)
+		{
+			for (auto& oname : obs_obj_names)
+				add_ppd_sd_obs(oname, obs_obj_sd_names);
+			for (auto& oname : pi_obj_names)
+				report_ppd_pi_obj(oname);
+		}
 	}
 	else
 	{
@@ -3345,10 +3107,22 @@ int MOEA::initialize_prepare()
 		onames = pest_scenario.get_ctl_ordered_pi_names();
 		set<string> pinames(onames.begin(), onames.end());
 		onames.clear();
-		vector<string> missing,keep_obs, keep_pi,err_sense,keep_obs_sd, keep_pi_sd;
-        map<string,string> obslink = pest_scenario.get_ext_file_string_map("observation data external","link_to");
+		vector<string> missing,keep_obs, keep_pi,err_sense,keep_obs_sd, keep_pi_sd, zero_obs, zero_pi;
 		for (auto obj_name : passed_obj_names)
 		{
+			//a zero weighted obs or prior info eq can't be an objective (when mou_objectives is
+			//not passed, zero weighted ones are skipped).  oset only holds the nonzero weighted obs
+			if ((oset.find(obj_name) == oset.end()) && (all_oset.find(obj_name) != all_oset.end()))
+			{
+				zero_obs.push_back(obj_name);
+				continue;
+			}
+			if ((oset.find(obj_name) == oset.end()) && (pinames.find(obj_name) != pinames.end()) &&
+				(pest_scenario.get_prior_info().get_pi_rec(obj_name).get_weight() == 0.0))
+			{
+				zero_pi.push_back(obj_name);
+				continue;
+			}
 			if ((oset.find(obj_name) == oset.end()) && (pinames.find(obj_name) == pinames.end()))
 				missing.push_back(obj_name);
 			else if (oset.find(obj_name) != oset.end())
@@ -3373,38 +3147,7 @@ int MOEA::initialize_prepare()
 					obs_obj_names.push_back(obj_name);
 				}
 				if (prob_pareto)
-                {
-                    string sdobs = obj_name + "_SD";
-                    bool found = true;
-                    if (oset.find(sdobs) == oset.end())
-                    {
-                        found = false;
-                        if (auto link_it = obslink.find(obj_name); link_it != obslink.end())
-                        {
-                            sdobs = link_it->second;
-                            if (oset.find(sdobs) != oset.end())
-                            {
-                                found = true;
-                            }
-                        }
-                        if (!found) {
-                            ss.str("");
-                            ss << "PPD is active but objective '" << obj_name
-                               << "' needs the corresponding standard deviation observation: '" << sdobs << "'";
-                            throw_moea_error(ss.str());
-                        }
-                    }
-                    message(1,"found PPD standard deviation observation: '"+sdobs+"' for objective: '"+obj_name+"'");
-
-                    keep_obs_sd.push_back(sdobs);
-                    if (ppd_obj_to_sd.find(obj_name) != ppd_obj_to_sd.end())
-                    {
-                        ss.str("");
-                        ss << "objective '" << obj_name << "' already in ppd_obj_to_sd map";
-                        throw_moea_error(ss.str());
-                    }
-                    ppd_obj_to_sd[obj_name] = sdobs;
-                }
+					add_ppd_sd_obs(obj_name, keep_obs_sd);
 			}
 			//else if (oset.find(obj_name+"_sd") != oset.end()) //find the corresponding sd observations
 			//{
@@ -3432,10 +3175,24 @@ int MOEA::initialize_prepare()
 					pi_obj_names.push_back(obj_name);
 				}
 				if (prob_pareto)
-                {
-                    keep_pi_sd.push_back(obj_name + "_SD");
-                }
+					report_ppd_pi_obj(obj_name);
 			}
+		}
+		if (zero_obs.size() > 0)
+		{
+			ss.str("");
+			ss << "the following 'mou_objectives' are zero weighted observations, which can't be objectives: ";
+			for (auto& z : zero_obs)
+				ss << z << ",";
+			throw_moea_error(ss.str());
+		}
+		if (zero_pi.size() > 0)
+		{
+			ss.str("");
+			ss << "the following 'mou_objectives' are zero weighted prior information equations, which can't be objectives: ";
+			for (auto& z : zero_pi)
+				ss << z << ",";
+			throw_moea_error(ss.str());
 		}
 		if (err_sense.size() > 0)
 		{
@@ -3465,6 +3222,12 @@ int MOEA::initialize_prepare()
 		obs_obj_sd_names = keep_obs_sd;
 		pi_obj_names = keep_pi;
 		pi_obj_sd_names = keep_pi_sd;
+	}
+	
+	if (obj_names.size() == 0)
+	{
+		obj_names = obs_obj_names;
+		obj_names.insert(obj_names.end(), pi_obj_names.begin(), pi_obj_names.end());
 	}
 
 	ss.str("");
@@ -3510,6 +3273,9 @@ int MOEA::initialize_prepare()
 			pi_ptr->AddRecord(pest_utils::upper_cp(ss.str()));
 			message(1, "added prior information objective for '" + RISK_NAME + "': ", ss.str());
 			pi_obj_names.push_back(RISK_NAME);
+			obj_names.push_back(RISK_NAME);
+			if (prob_pareto)
+				report_ppd_pi_obj(RISK_NAME);
 			obj_dir_mult[RISK_NAME] = -1;
 		}
 		ss.str("");
@@ -4046,7 +3812,7 @@ void MOEA::initialize_finish()
 	if (get_envtype() == MouEnvType::NSGA)
 	{
 
-		DomPair dompair = objectives.get_nsga2_pareto_dominance(iter, op, dp, &constraints, false, true, POP_SUM_TAG);
+		DomPair dompair = objectives.get_nsga2_pareto_dominance(iter, op, dp, &constraints, prob_pareto, true, POP_SUM_TAG);
 
 		//drop any duplicates
 		keep.clear();
@@ -4081,66 +3847,8 @@ void MOEA::initialize_finish()
 
 
 		//this causes the initial archive pareto summary file to be written
-		objectives.get_nsga2_pareto_dominance(iter, op_archive, dp_archive, &constraints, false, true, ARC_SUM_TAG);
-		objectives.get_nsga2_pareto_dominance(iter, op_archive, dp_archive, &constraints, false, true, ARC_TRIM_SUM_TAG);
-
-		//set hypervolume partitions of nondom solutions from previous outer iteration
-		if (prob_pareto)
-		{
-			map<string, map<string, double>> hv_pts;
-			vector<string> tokens;
-
-			string outer_repo_obs_filename = pest_scenario.get_pestpp_options().get_mou_outer_repo_obs_file();
-			if (outer_repo_obs_filename != "")
-			{
-				message(1, "loading outer repository obs from csv file", outer_repo_obs_filename);
-				try
-				{
-					ifstream csv(outer_repo_obs_filename);
-					string line;
-					getline(csv, line);
-
-					while (getline(csv, line))
-					{
-						pest_utils::strip_ip(line);
-						tokens.clear();
-						pest_utils::tokenize(line, tokens, ",", false);
-						map<string, double> vals;
-						int i = 1;
-						for (auto obj : obs_obj_names)
-						{
-							vals[obj] = stod(tokens[i]);
-							i++;
-						}
-						hv_pts[tokens[0]] = vals;
-					}
-
-				}
-				catch (const exception& e)
-				{
-					ss << "error processing outer repository obs file: " << e.what();
-					throw_moea_error(ss.str());
-				}
-				catch (...)
-				{
-					throw_moea_error(string("error processing outer repository obs file"));
-				}
-			}
-			else
-			{
-				message(1, "using the initial population for hypervolume partitioning");
-				stringstream ss;
-				ofstream& frec = file_manager.rec_ofstream();
-				ss << "ParetoObjectives::get_hypervolume() for " << op.shape().first << " archive members";
-				performance_log->log_event(ss.str());
-
-				hv_pts = objectives.get_members(op_archive, dp_archive);
-			}
-			objectives.set_hypervolume_partitions(hv_pts);
-			//objectives.get_ehvi(op, dp);
-		}
-			
-				
+		objectives.get_nsga2_pareto_dominance(iter, op_archive, dp_archive, &constraints, prob_pareto, true, ARC_SUM_TAG);
+		objectives.get_nsga2_pareto_dominance(iter, op_archive, dp_archive, &constraints, prob_pareto, true, ARC_TRIM_SUM_TAG);
 	}
 	else if (get_envtype() == MouEnvType::SPEA)
 	{
@@ -5454,6 +5162,26 @@ pair<ParameterEnsemble, ParameterEnsemble> MOEA::get_updated_pso_velocity(Parame
 	Parameters lb = pest_scenario.get_ctl_parameter_info().get_low_bnd(dv_names);
 	Parameters ub = pest_scenario.get_ctl_parameter_info().get_up_bnd(dv_names);
 
+	// the population can hold more than the dec vars (e.g. a supplied dv population file that
+	// carries every par) and in any order, so find each dec var's column by name. dv_idx[j] is
+	// the column of dv_names[j]; is_dv marks the columns that pso is allowed to move
+	vector<string> dp_var_names = _dp.get_var_names();
+	map<string, int> dp_var_idx;
+	for (int k = 0; k < dp_var_names.size(); k++)
+		dp_var_idx[dp_var_names[k]] = k;
+	vector<int> dv_idx;
+	vector<bool> is_dv(dp_var_names.size(), false);
+	for (auto& dv_name : dv_names)
+	{
+		if (dp_var_idx.find(dv_name) == dp_var_idx.end())
+			throw_moea_error("get_updated_pso_velocity(): decision variable '" + dv_name + "' not found in dv population");
+		dv_idx.push_back(dp_var_idx.at(dv_name));
+		is_dv[dv_idx.back()] = true;
+	}
+	// pbest and the archive should share the population's columns, but get them by name if not
+	bool pbest_aligned = pso_pbest_dp.get_var_names() == dp_var_names;
+	bool archive_aligned = dp_archive.get_var_names() == dp_var_names;
+
 	real_names = _dp.get_real_names();
 	for (int i = 0; i < _dp.shape().first; i++)
 	{
@@ -5471,8 +5199,14 @@ pair<ParameterEnsemble, ParameterEnsemble> MOEA::get_updated_pso_velocity(Parame
 		r = uniform_draws(num_dv, 0.0, 1.0, rand_gen);
 		rand2 = stlvec_2_eigenvec(r);
 		cur_real = _dp.get_real_vector(real_name);
-		p_best = pso_pbest_dp.get_real_vector(real_name);
-		g_best = dp_archive.get_real_vector(gbest_solutions[i]);
+		if (pbest_aligned)
+			p_best = pso_pbest_dp.get_real_vector(real_name);
+		else
+			p_best = pso_pbest_dp.get_eigen(vector<string>{real_name}, dp_var_names).row(0);
+		if (archive_aligned)
+			g_best = dp_archive.get_real_vector(gbest_solutions[i]);
+		else
+			g_best = dp_archive.get_eigen(vector<string>{gbest_solutions[i]}, dp_var_names).row(0);
 
 		inertia_comp = omega * cur_vel.array();
 		cog_comp = cog_const * rand1.array() * (p_best.array() - cur_real.array());
@@ -5480,42 +5214,53 @@ pair<ParameterEnsemble, ParameterEnsemble> MOEA::get_updated_pso_velocity(Parame
 
 		new_par_vel = inertia_comp + cog_comp + social_comp;
 		new_par_dval = cur_real.array() + new_par_vel.array();
+		// non-dec-var columns stay at the member's own values with zero velocity
+		for (int k = 0; k < is_dv.size(); k++)
+		{
+			if (!is_dv[k])
+			{
+				new_par_vel[k] = 0.0;
+				new_par_dval[k] = cur_real[k];
+			}
+		}
 
 		if (pso_dv_bound_handling == "CLAMP") //this replaces the original "reset/basic"
 		{
 			for (int j = 0; j < dv_names.size(); j++)
 			{
+				int k = dv_idx[j];
 				double lb_val = lb[dv_names[j]];
 				double ub_val = ub[dv_names[j]];
-				double new_dv, cur_dv;
-				new_dv = new_par_dval[j];
+				double new_dv;
+				new_dv = new_par_dval[k];
 				new_dv = new_dv < lb_val - FLOAT_EPSILON ? lb_val : new_dv;
 				new_dv = new_dv > ub_val + FLOAT_EPSILON ? ub_val : new_dv;
-				new_par_dval[j] = new_dv;
+				new_par_dval[k] = new_dv;
 			}
 		}
 		else
 		{
 			
-			double new_dv, cur_dv;
+			double new_dv;
 			vector<string> dv_out_of_bounds;
 			for (int j = 0; j < dv_names.size(); j++)
 			{
-				double old_par_vel = new_par_vel[j];
+				int k = dv_idx[j];
+				double old_par_vel = new_par_vel[k];
 				double lb_val = lb[dv_names[j]];
 				double ub_val = ub[dv_names[j]];
 
 				double vmax = pso_vmax[dv_names[j]];
-				if (new_par_vel[j] > vmax + FLOAT_EPSILON) {
-					new_par_vel[j] = vmax;
+				if (new_par_vel[k] > vmax + FLOAT_EPSILON) {
+					new_par_vel[k] = vmax;
 				}
-				else if (new_par_vel[j] < -vmax - FLOAT_EPSILON) {
-					new_par_vel[j] = -vmax;
+				else if (new_par_vel[k] < -vmax - FLOAT_EPSILON) {
+					new_par_vel[k] = -vmax;
 				}
 
-				new_dv = cur_real[j] + new_par_vel[j];
-				new_par_dval[j] = new_dv;
-				double curr_vel = new_par_vel[j];
+				new_dv = cur_real[k] + new_par_vel[k];
+				new_par_dval[k] = new_dv;
+				double curr_vel = new_par_vel[k];
 				int draws = 0, actual_draws, max_draws;
 				if (pest_scenario.get_pestpp_options().get_mou_debug_dv_handling())
 					max_draws = 0;
@@ -5529,9 +5274,9 @@ pair<ParameterEnsemble, ParameterEnsemble> MOEA::get_updated_pso_velocity(Parame
 					{
 						double wiggle_room = 0;
 						if ((new_dv > ub_val + FLOAT_EPSILON))
-							wiggle_room = ub_val - cur_real[j];
+							wiggle_room = ub_val - cur_real[k];
 						else if ((new_dv < lb_val - FLOAT_EPSILON))
-							wiggle_room = lb_val - cur_real[j];
+							wiggle_room = lb_val - cur_real[k];
 						else
 							throw_moea_error("invalid dv value in pso velocity calculation");
 
@@ -5543,28 +5288,28 @@ pair<ParameterEnsemble, ParameterEnsemble> MOEA::get_updated_pso_velocity(Parame
 							ss << "at dv: " << dv_names[j] << endl;
 							ss << setprecision(17) << fixed
 								<< "wiggle room: " << wiggle_room << endl
-								<< "inertia component: " << inertia_comp[j] << endl
-								<< "cognitive component: " << cog_comp[j] << endl
-								<< "social component: " << social_comp[j] << endl
-								<< "current dv: " << cur_real[j] << endl
+								<< "inertia component: " << inertia_comp[k] << endl
+								<< "cognitive component: " << cog_comp[k] << endl
+								<< "social component: " << social_comp[k] << endl
+								<< "current dv: " << cur_real[k] << endl
 								<< "new dv: " << new_dv << endl
-								<< "pbest: " << p_best[j] << endl
-								<< "gbest: " << g_best[j] << endl
+								<< "pbest: " << p_best[k] << endl
+								<< "gbest: " << g_best[k] << endl
 							    << "seems we're stuck in infinite loop in pso velocity calculation" << endl
 								<< "CLAMPING this dv" << endl;
 							ofstream& frec = file_manager.rec_ofstream();
 							frec << ss.str();
 
-							new_dv = new_par_dval[j];
+							new_dv = new_par_dval[k];
 							new_dv = new_dv < lb_val - FLOAT_EPSILON ? lb_val : new_dv;
 							new_dv = new_dv > ub_val + FLOAT_EPSILON ? ub_val : new_dv;
-							new_par_dval[j] = new_dv;
-							new_par_vel[j] = old_par_vel;
+							new_par_dval[k] = new_dv;
+							new_par_vel[k] = old_par_vel;
 							break;
 						}
 
 						//Adam's recursive perturbation algo to seek new feasible dv
-						if (pso_dv_bound_handling == "REPERTURB" || "HYBRID")
+						if ((pso_dv_bound_handling == "REPERTURB") || (pso_dv_bound_handling == "HYBRID"))
 						{
 							double curr_dv = new_dv;
 
@@ -5576,19 +5321,19 @@ pair<ParameterEnsemble, ParameterEnsemble> MOEA::get_updated_pso_velocity(Parame
 							if ((2 * abs(wiggle_room) / (ub_val - lb_val)) < r3[0] - FLOAT_EPSILON &&
 								(pso_dv_bound_handling == "HYBRID"))
 							{
-								new_dv = new_par_dval[j];
+								new_dv = new_par_dval[k];
 								new_dv = new_dv < lb_val - FLOAT_EPSILON ? lb_val : new_dv;
 								new_dv = new_dv > ub_val + FLOAT_EPSILON ? ub_val : new_dv;
-								new_par_dval[j] = new_dv;
-								new_par_dval[j] = new_dv;
+								new_par_dval[k] = new_dv;
+								new_par_dval[k] = new_dv;
 								break;
 							}
 
-							inertia_comp[j] = omega * curr_vel;
-							cog_comp[j] = cog_const * r1[0] * (p_best[j] - curr_dv);
-							social_comp[j] = social_const * r2[0] * (g_best[j] - curr_dv);
+							inertia_comp[k] = omega * curr_vel;
+							cog_comp[k] = cog_const * r1[0] * (p_best[k] - curr_dv);
+							social_comp[k] = social_const * r2[0] * (g_best[k] - curr_dv);
 
-							curr_vel = inertia_comp[j] + cog_comp[j] + social_comp[j];
+							curr_vel = inertia_comp[k] + cog_comp[k] + social_comp[k];
 
 							double vmax = pso_vmax[dv_names[j]];
 							if (curr_vel > vmax + FLOAT_EPSILON) {
@@ -5598,9 +5343,9 @@ pair<ParameterEnsemble, ParameterEnsemble> MOEA::get_updated_pso_velocity(Parame
 								curr_vel = -vmax;
 							}
 							new_dv = curr_dv + curr_vel;
-							new_par_dval[j] = new_dv;
-							//new_par_vel[j] = curr_vel;
-							new_par_vel[j] = new_dv - cur_real[j];
+							new_par_dval[k] = new_dv;
+							//new_par_vel[k] = curr_vel;
+							new_par_vel[k] = new_dv - cur_real[k];
 						}
 						else
 							throw_moea_error("invalid pso_dv_bound_handling option. Choose between REPERTURB, CLAMP, or HYBRID");
