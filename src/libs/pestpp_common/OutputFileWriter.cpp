@@ -544,24 +544,26 @@ void OutputFileWriter::scenario_par_report(std::ostream &os)
  * @param os Description.
  * @param alt_weights Description.
  */
-void OutputFileWriter::scenario_obs_csv(ostream& os, map<string,double> alt_weights)
+void OutputFileWriter::scenario_obs_csv(ostream& os, const map<string,double>& alt_weights)
 {
 	if (os.bad())
 		throw runtime_error("OutputFileWriter::scenario_obs_csv(): os is bad");
 	os << "name,value,group,weight" << endl;
 	const ObservationRec* obs_rec;
 	const Observations& obs = pest_scenario.get_ctl_observations();
+	const ObservationInfo& oi = pest_scenario.get_ctl_observation_info();
     double weight;
 	for (auto& obs_name : pest_scenario.get_ctl_ordered_obs_names())
 	{
-		obs_rec = pest_scenario.get_ctl_observation_info().get_observation_rec_ptr(obs_name);
+		obs_rec = oi.get_observation_rec_ptr(obs_name);
         weight = obs_rec->weight;
         if (auto aw_it = alt_weights.find(obs_name); aw_it != alt_weights.end())
         {
             weight = aw_it->second;
         }
-		os << lower_cp(obs_name) << "," << obs.get_rec(obs_name) << "," << lower_cp(obs_rec->group) << "," << weight << endl;
+		os << lower_cp(obs_name) << "," << obs.get_rec(obs_name) << "," << lower_cp(obs_rec->group) << "," << weight << '\n';
 	}
+	os.flush();
 }
 
 /**
@@ -815,11 +817,12 @@ void OutputFileWriter::phi_report(std::ostream &os, int const iter, int const nr
  * @param oi Description.
  * @param alt_weights Description.
  */
-void OutputFileWriter::obs_report(ostream &os, const Observations &obs, const Observations &sim, ObservationInfo &oi, map<string,double> alt_weights)
+void OutputFileWriter::obs_report(ostream &os, const Observations &obs, const Observations &sim, const ObservationInfo &oi, const map<string,double>& alt_weights)
 {
-	vector<string> obs_name_vec = pest_scenario.get_ctl_ordered_obs_names();
+	//a reference, not a copy - this can be millions of names
+	const vector<string>& obs_name_vec = pest_scenario.get_ctl_ordered_obs_names();
 	int nsize = 20;
-	for (auto o : obs_name_vec)
+	for (auto& o : obs_name_vec)
 	{
 		nsize = max(nsize, int(o.size()));
 	}
@@ -831,46 +834,51 @@ void OutputFileWriter::obs_report(ostream &os, const Observations &obs, const Ob
 	//for(vector<string>::const_iterator b = obs_name_vec.begin(),
 	//	e = obs_name_vec.end(); b!=e; ++b)
     double weight;
+	const ObservationRec* orec;
+	auto aw_end = alt_weights.end();
+	//'\n' not endl - endl flushes the file on every line, which is most of the cost of writing
+	//a rei with millions of obs
 	if (obs_name_vec.size() < 100000)
 	{
 		for (auto& b : obs_name_vec)
 		{
-            weight = oi.get_observation_rec_ptr(b)->weight;
-            if (auto aw_it = alt_weights.find(b); aw_it != alt_weights.end())
+            orec = oi.get_observation_rec_ptr(b);
+            weight = orec->weight;
+            if (auto aw_it = alt_weights.find(b); aw_it != aw_end)
             {
                 weight = aw_it->second;
             }
 			obs_val = obs.get_rec(b);
 			sim_val = sim.get_rec(b);
 			os << " " << setw(nsize) << lower_cp(b)
-				<< " " << setw(12) << lower_cp(oi.get_observation_rec_ptr(b)->group)
+				<< " " << setw(12) << lower_cp(orec->group)
 				<< " " << showpoint << setw(20) << obs_val
 				<< " " << showpoint << setw(20) << sim_val
 				<< " " << showpoint << setw(20) << obs_val - sim_val
-				<< " " << showpoint << setw(20) << weight << endl;
+				<< " " << showpoint << setw(20) << weight << '\n';
 		}
 	}
 	else
 	{
 		for (auto& b : obs_name_vec)
 		{
-            weight = oi.get_observation_rec_ptr(b)->weight;
-            if (auto aw_it = alt_weights.find(b); aw_it != alt_weights.end())
+            orec = oi.get_observation_rec_ptr(b);
+            weight = orec->weight;
+            if (auto aw_it = alt_weights.find(b); aw_it != aw_end)
             {
                 weight = aw_it->second;
             }
 			obs_val = obs.get_rec(b);
 			sim_val = sim.get_rec(b);
 			os << " " << lower_cp(b) 
-				<< " " << lower_cp(oi.get_observation_rec_ptr(b)->group)
+				<< " " << lower_cp(orec->group)
 				<< " " << obs_val
 				<< " " << sim_val
 				<< " " << obs_val - sim_val
-				<< " " << weight << endl;
+				<< " " << weight << '\n';
 		}
 	}
-
-
+	os.flush();
 }
 
 
@@ -890,7 +898,7 @@ void OutputFileWriter::write_opt_constraint_rei(std::ofstream &fout, int iter_no
 	fout.precision(12);
 	fout << " MODEL OUTPUTS AT END OF OPTIMISATION ITERATION NO. " << iter_no << ":-" << endl;
 	fout << endl << endl;
-	ObservationInfo oi = pest_scenario.get_ctl_observation_info();
+	const ObservationInfo& oi = pest_scenario.get_ctl_observation_info();
 	obs_report(fout, obs, sim, oi);
 	//process prior information
 	//const PriorInformation *prior_info_ptr = obj_func.get_prior_info_ptr();
@@ -899,7 +907,7 @@ void OutputFileWriter::write_opt_constraint_rei(std::ofstream &fout, int iter_no
 	PriorInformation::const_iterator ipi;
 	//for(PriorInformation::const_iterator b = prior_info_ptr->begin(),
 	//	e = prior_info_ptr->end(); b!=e; ++b)
-	vector<string> obs_name_vec = pest_scenario.get_ctl_ordered_pi_names();
+	const vector<string>& obs_name_vec = pest_scenario.get_ctl_ordered_pi_names();
 	double obs_val, residual, sim_val;
 
 	int nsize = 20;
@@ -926,14 +934,14 @@ void OutputFileWriter::write_opt_constraint_rei(std::ofstream &fout, int iter_no
 
 
 void OutputFileWriter::write_rei(ofstream &fout, int iter_no, const Observations &obs, const Observations &sim,
-	const ObjectiveFunc &obj_func, const Parameters &pars, map<string,double> alt_weights)
+	const ObjectiveFunc &obj_func, const Parameters &pars, const map<string,double>& alt_weights)
 {
 	fout << setiosflags(ios::left);
 	fout.unsetf(ios::floatfield);
 	fout.precision(12);
 	fout << " MODEL OUTPUTS AT END OF OPTIMISATION ITERATION NO. " << iter_no << ":-" << endl;
 	fout << endl << endl;
-	ObservationInfo oi = pest_scenario.get_ctl_observation_info();
+	const ObservationInfo& oi = pest_scenario.get_ctl_observation_info();
 	obs_report(fout, obs, sim, oi,alt_weights);
 	//process prior information
 	const PriorInformation *prior_info_ptr = pest_scenario.get_prior_info_ptr();
@@ -941,7 +949,7 @@ void OutputFileWriter::write_rei(ofstream &fout, int iter_no, const Observations
 	PriorInformation::const_iterator ipi;
 	//for(PriorInformation::const_iterator b = prior_info_ptr->begin(),
 	//	e = prior_info_ptr->end(); b!=e; ++b)
-	vector<string> obs_name_vec = pest_scenario.get_ctl_ordered_pi_names();
+	const vector<string>& obs_name_vec = pest_scenario.get_ctl_ordered_pi_names();
 	double obs_val, residual, sim_val;
 	for (auto &b : obs_name_vec)
 	{
@@ -955,8 +963,9 @@ void OutputFileWriter::write_rei(ofstream &fout, int iter_no, const Observations
 		<< " " << showpoint <<   setw(20) << obs_val
 		<< " " << showpoint <<  setw(20) << sim_val
 		<<  " " << showpoint <<  setw(20) << residual
-		<< " " << showpoint << setw(20)  << pi_rec_ptr->get_weight() << endl;
+		<< " " << showpoint << setw(20)  << pi_rec_ptr->get_weight() << '\n';
 	}
+	fout.flush();
 }
 
 

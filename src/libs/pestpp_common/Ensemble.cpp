@@ -5,6 +5,8 @@
 #include <random>
 #include <iomanip>
 #include <unordered_set>
+#include <unordered_map>
+#include <string_view>
 #include <iterator>
 #include <limits>
 #include "Ensemble.h"
@@ -4929,6 +4931,40 @@ vector<int> ObservationEnsemble::update_from_runs(map<string, int>& real_run_ids
 	return update_from_runs(real_run_ids, run_mgr_ptr, run_mgr_pe, par_real_names, abandoned_idxs);
 }
 
+//where each of names sits in the run storage names. usually they are the same list in the same
+//order, so check that first; otherwise look them up once. every name has to be in storage
+static vector<int> storage_positions(const vector<string>& stor_names, const vector<string>& names, const string& what)
+{
+	vector<int> idx(names.size());
+	if (stor_names == names)
+	{
+		for (int i = 0; i < idx.size(); i++)
+			idx[i] = i;
+		return idx;
+	}
+	unordered_map<string_view, int> stor_map;
+	stor_map.reserve(stor_names.size());
+	for (int i = 0; i < stor_names.size(); i++)
+		stor_map.emplace(string_view(stor_names[i]), i);
+	vector<string> missing;
+	for (int i = 0; i < names.size(); i++)
+	{
+		auto it = stor_map.find(string_view(names[i]));
+		if (it == stor_map.end())
+			missing.push_back(names[i]);
+		else
+			idx[i] = it->second;
+	}
+	if (missing.size() > 0)
+	{
+		stringstream ss;
+		ss << "ObservationEnsemble.update_from_runs(): " << missing.size() << " " << what
+		   << " names not found in run storage, first one: " << missing[0];
+		throw runtime_error(ss.str());
+	}
+	return idx;
+}
+
 /**
  * @brief Update from runs.
  *
@@ -4948,12 +4984,21 @@ vector<int> ObservationEnsemble::update_from_runs(map<string, int>& real_run_ids
 
 	set<int> failed_runs = run_mgr_ptr->get_failed_run_ids();
 	vector<int> failed_real_idxs;
-	Parameters pars = pest_scenario_ptr->get_ctl_parameters();
-	Observations obs = pest_scenario_ptr->get_ctl_observations();
 	run_mgr_pe = ParameterEnsemble(pest_scenario_ptr, rand_gen_ptr);
-	vector<string> var_names = pars.get_keys();
-	run_mgr_pe.reserve(real_names,var_names);
+	vector<string> par_names = pest_scenario_ptr->get_ctl_parameters().get_keys();
+	run_mgr_pe.reserve(real_names,par_names);
 	run_mgr_pe.set_zeros();
+
+	//read each run as the plain vectors run storage holds, and put them in place through
+	//position maps worked out once here. going through Parameters/Observations rebuilt a
+	//name-keyed map of every obs for every run and then looked every name up again to fill
+	//the row - with millions of obs that was most of the time spent here
+	const vector<string>& stor_par_names = run_mgr_ptr->get_par_name_vec();
+	const vector<string>& stor_obs_names = run_mgr_ptr->get_obs_name_vec();
+	vector<int> obs_idx = storage_positions(stor_obs_names, var_names.get(), "observation");
+	vector<int> par_idx = storage_positions(stor_par_names, par_names, "parameter");
+	vector<double> par_vec, obs_vec;
+	Eigen::VectorXd real(par_names.size());
 
 	//resolve each run's par realization name against membership as it stands right now.
 	//this is the whole point of keying by name: the caller may have added, dropped or
@@ -5004,13 +5049,13 @@ vector<int> ObservationEnsemble::update_from_runs(map<string, int>& real_run_ids
 			// to leave a hole that read back as zeros, which is a plausible observation value
 			// and indistinguishable from a real result - that is the whole reason a run which
 			// never completed could contribute confident numbers to an ensemble.
-			run_mgr_ptr->get_run(rr.second, pars, obs);
+			run_mgr_ptr->get_run(rr.second, par_vec, obs_vec);
 			bool abandoned = run_mgr_ptr->run_was_abandoned(rr.second);
 			bool no_values = true;
 			if (!abandoned)
 			{
-				for (Observations::const_iterator it = obs.begin(); it != obs.end(); ++it)
-					if (it->second != Observations::no_data)
+				for (auto& v : obs_vec)
+					if (v != Observations::no_data)
 					{
 						no_values = false;
 						break;
@@ -5027,8 +5072,11 @@ vector<int> ObservationEnsemble::update_from_runs(map<string, int>& real_run_ids
 			}
 			else
 			{
-				update_from_obs(rr.first, obs);
-				Eigen::VectorXd real = pars.get_data_eigen_vec(var_names);
+				int nvar = obs_idx.size();
+				for (int j = 0; j < nvar; j++)
+					reals(rr.first, j) = obs_vec[obs_idx[j]];
+				for (int j = 0; j < par_idx.size(); j++)
+					real[j] = par_vec[par_idx[j]];
 				run_mgr_pe.update_real_ip(real_names[rr.first], real);
 			}
 		}

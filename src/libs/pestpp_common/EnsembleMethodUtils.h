@@ -336,7 +336,12 @@ private:
 
 pair<Parameters,Observations> save_real_par_rei(Pest& pest_scenario, ParameterEnsemble& pe, ObservationEnsemble& oe,
     OutputFileWriter& output_file_writer, FileManager& file_manager, int iter, string tag = BASE_REAL_NAME,
-    int cycle = NetPackage::NULL_DA_CYCLE,map<string,double> base_weights=map<string,double>());
+    int cycle = NetPackage::NULL_DA_CYCLE,const map<string,double>& base_weights=map<string,double>());
+
+//copy the par and rei files save_real_par_rei() wrote for iteration iter to the untagged names,
+//instead of writing the same (big) files a second time
+void copy_real_par_rei(FileManager& file_manager, int iter, string tag = BASE_REAL_NAME,
+    int cycle = NetPackage::NULL_DA_CYCLE);
 
 // queue -> (drive the run manager) -> process, for a single ensemble. run_ensemble_util() is
 // the in-tree composition; the halves are available for a caller running its own run loop.

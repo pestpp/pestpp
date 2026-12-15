@@ -5088,7 +5088,7 @@ void ParChangeSummarizer:: update(ParameterEnsemble& pe)
 
 pair<Parameters, Observations> save_real_par_rei(Pest& pest_scenario, ParameterEnsemble& pe, ObservationEnsemble& oe,
     OutputFileWriter& output_file_writer, FileManager& file_manager,
-    int iter, string tag, int cycle,map<string,double> base_weights)
+    int iter, string tag, int cycle,const map<string,double>& base_weights)
 {
 	stringstream ss;
 	map<string, int> vmap = pe.get_real_map();
@@ -5151,6 +5151,37 @@ pair<Parameters, Observations> save_real_par_rei(Pest& pest_scenario, ParameterE
 	
 	return pair<Parameters, Observations>(pars, obs);
 
+}
+
+
+void copy_real_par_rei(FileManager& file_manager, int iter, string tag, int cycle)
+{
+	//the untagged par and rei are the same as the ones just written for this iteration, apart
+	//from the iteration number in the rei header line, so copy them rather than write them
+	//again - with millions of obs a rei is a big text file
+	string ltag = pest_utils::lower_cp(tag);
+	for (auto& ext : vector<string>{ "par", "rei" })
+	{
+		stringstream src, dst;
+		if (cycle != NetPackage::NULL_DA_CYCLE)
+		{
+			src << cycle << ".";
+			dst << cycle << ".";
+		}
+		src << iter << "." << ltag << "." << ext;
+		dst << ltag << "." << ext;
+		string src_name = file_manager.build_filename(src.str());
+		ifstream fin(src_name, ios::binary);
+		//no rei is written when the oe has no realization of this name
+		if (!fin.good())
+			continue;
+		string dst_name = file_manager.build_filename(dst.str());
+		ofstream fout(dst_name, ios::binary);
+		if (!fout.good())
+			throw runtime_error("copy_real_par_rei(): error opening " + dst_name);
+		fout << fin.rdbuf();
+		fout.close();
+	}
 }
 
 
@@ -6011,7 +6042,7 @@ void EnsembleMethod::report_and_save(int cycle)
 
     map<string,double> base_weights = weights.get_real_map(BASE_REAL_NAME, true);
 	save_real_par_rei(pest_scenario, pe, oe, output_file_writer, file_manager, iter, BASE_REAL_NAME, cycle,base_weights);
-	save_real_par_rei(pest_scenario, pe, oe, output_file_writer, file_manager, -1, BASE_REAL_NAME, cycle,base_weights);
+	copy_real_par_rei(file_manager, iter, BASE_REAL_NAME, cycle);
 }
 
 
@@ -7219,7 +7250,7 @@ void EnsembleMethod::initialize_finish(int cycle)
 	
 	//save the 0th iter par and rei and well as the untagged par and rei
 	save_real_par_rei(pest_scenario, pe, oe, output_file_writer, file_manager, iter, BASE_REAL_NAME, cycle);
-	save_real_par_rei(pest_scenario, pe, oe, output_file_writer, file_manager, -1, BASE_REAL_NAME, cycle);
+	copy_real_par_rei(file_manager, iter, BASE_REAL_NAME, cycle);
 
 
 	performance_log->log_event("calc pre-drop phi");
@@ -7452,7 +7483,7 @@ void EnsembleMethod::initialize_finish(int cycle)
 
 
         save_real_par_rei(pest_scenario, pe, oe, output_file_writer, file_manager, iter, BASE_REAL_NAME, cycle, base_weights);
-        save_real_par_rei(pest_scenario, pe, oe, output_file_writer, file_manager, -1, BASE_REAL_NAME, cycle, base_weights);
+        copy_real_par_rei(file_manager, iter, BASE_REAL_NAME, cycle);
 
 
     }
