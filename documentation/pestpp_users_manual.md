@@ -2588,17 +2588,6 @@ The *panther_secret* option (see section 5.3.5.24) stops agents that do not hold
 
 Where network security is a concern, run the manager and agents over a virtual private network (VPN), or a mesh VPN such as Tailscale. This encrypts all traffic between machines and limits who can reach the manager’s port. On cloud machines, also set firewall rules so that only the agents’ addresses can reach the manager’s port. *panther_secret* can be used in addition to either.
 
-
-#### <a id='s9-3-2-1' />5.3.2.1 Network Security
-
-The manager opens a TCP/IP port and accepts a connection from any program that can reach it. Messages between the manager and its agents are not encrypted. Anyone who can reach the manager's port can therefore join a run as an agent and return made-up model results. Anyone who can watch the network traffic can read parameter values, model outputs and transferred files.
-
-How much this matters depends on the network. On a trusted local network, or the internal network of a computing cluster, the risk is low. The risk is greater on public or shared networks, and on cloud machines whose ports are open to the internet.
-
-The *panther_secret()* option (see section 5.3.5.24) stops agents that do not hold a shared secret from joining a run, and detects messages that have been changed or replayed. It does not encrypt messages.
-
-Where network security is a concern, run the manager and agents over a virtual private network (VPN), or a mesh VPN such as Tailscale. This encrypts all traffic between machines and limits who can reach the manager's port. On cloud machines, also set firewall rules so that only the agents' addresses can reach the manager's port. *panther_secret()* can be used in addition to either.
-
 ### <a id='s9-3-3' />5.3.3 Running PESTPP-XXX as Manager and Agent
 
 When model runs are parallelised, execution of the PESTPP-XXX manager must be initiated using the following command:
