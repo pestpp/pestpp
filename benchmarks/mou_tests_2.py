@@ -4079,6 +4079,10 @@ out = {"obj1": d.sum(axis=1) + 0.2 * p["u1"] + p["f1"],
 #               not all at their control file value of 0.0)
 #   nan_stack   nothing fails, but some stack runs give nan for the constraint
 #   outlier     nothing fails, but a few stack runs give a constraint value far off the rest
+# the next three only fail stack runs, so the population itself stays whole:
+#   stack_some    stack runs fail here and there, about one in four
+#   stack_member  every stack run of some members fails, the other members lose none
+#   stack_real    the same stack realizations fail for every member
 import os
 mode = open("mode.txt").read().strip() if os.path.exists("mode.txt") else "default"
 is_stack = (np.abs(np.column_stack([p["u1"], p["u2"], p["u3"]])).max(axis=1) > 0.0)
@@ -4091,6 +4095,13 @@ for i in todo:
         fail = draw < (0.8 if (mh % 6) == 0 else 0.05)
     elif mode == "stack_fail":
         fail = bool(is_stack[i])
+    elif mode == "stack_some":
+        fail = bool(is_stack[i]) and (draw < 0.25)
+    elif mode == "stack_member":
+        fail = bool(is_stack[i]) and ((mh % 4) == 0)
+    elif mode == "stack_real":
+        uh = int(hashlib.md5(np.round([p["u1"][i], p["u2"][i], p["u3"][i]], 8).tobytes()).hexdigest()[:8], 16)
+        fail = bool(is_stack[i]) and ((uh % 3) == 0)
     else:
         fail = False
     if fail:
@@ -4393,6 +4404,410 @@ def mou_restart_log_dec_var_stack_test(_exe_path=None):
     diff = (run_d1.loc[common] - dp.loc[common, "d1"]).abs()
     assert diff.max() < 1.0e-6, "stack runs used d1 values {0} for members whose d1 is {1}".format(
         sorted(set(run_d1.loc[common].round(6))), sorted(set(dp.loc[common, "d1"].round(6)))[:5])
+
+
+# ------------------------------------------------------------------------------------------
+#  restarting generation 0 from the files a first run wrote: mou_dv_population_file is the
+#  first run's mg.0.dv_pop and opt_par_stack / opt_obs_stack are its nested stacks.  the
+#  population is run again but the stack runs are not, so the chance-shifted values of the
+#  restart have to be the ones the first run got (usgs/pestpp issue 462)
+# ------------------------------------------------------------------------------------------
+
+def _mg_add_risk(pst, d):
+    """add the _risk_ dec var and make it an objective, for mou_risk_objective"""
+    with open(os.path.join(d, "risk.tpl"), "w") as f:
+        f.write("ptf ~\n_risk_ ~   _risk_   ~\n")
+    pst.add_parameters(os.path.join(d, "risk.tpl"), os.path.join(d, "risk.dat"), pst_path=".")
+    par = pst.parameter_data
+    par.loc["_risk_", ["partrans", "pargp", "parchglim"]] = ["none", "decvars", "relative"]
+    par.loc["_risk_", ["parval1", "parlbnd", "parubnd"]] = [0.5, 0.0, 1.0]
+    pst.add_pi_equation(["_risk_"], "_risk_", obs_group="greater_than")
+    pst.pestpp_options["mou_objectives"] += ",_risk_"
+    pst.pestpp_options["mou_risk_objective"] = True
+
+
+def _mg_gen0(name, fmt="csv", mode="nofail", extra=None, risk_obj=False, noptmax=-1, _exe_path=None):
+    """a first run that saves its populations and nested stacks as fmt (csv, jcb or bin) -
+    generation 0 only unless noptmax says to go further.  the starting population is the
+    same every time.  returns (dir, pst, rec)"""
+    b_d = os.path.join("mou_tests", name)
+    opts = {"save_binary": fmt != "csv", "save_dense": fmt == "bin", "mou_use_multigen_population": False}
+    if extra is not None:
+        opts.update(extra)
+    pst = _mg_build(b_d, overrides=opts, mode=mode)
+    # the same dec var values in every first run, so which runs the model fails is the same
+    # too, and files from one first run can stand in for another's
+    rng = np.random.default_rng(1123)
+    dp = pd.read_csv(os.path.join(b_d, "start_pop.csv"), index_col=0)
+    dp.loc[:, ["d1", "d2", "d3", "d4"]] = rng.uniform(0.0, 1.0, (dp.shape[0], 4))
+    if risk_obj:
+        _mg_add_risk(pst, b_d)
+        dp.loc[:, "_risk_"] = rng.uniform(0.55, 0.95, dp.shape[0])
+    dp.to_csv(os.path.join(b_d, "start_pop.csv"))
+    pst.control_data.noptmax = noptmax
+    pst.write(os.path.join(b_d, "mg.pst"), version=2)
+    rc, out, rec = _mg_run(b_d, _exe_path)
+    assert rc == 0, "first run failed:\n" + out[-2000:]
+    assert "queuing chance runs for generation 0" in rec, "the first run made no stack runs"
+    return b_d, pst, rec
+
+
+def _mg_gen0_restart(name, b_d, fmt="csv", dv_d=None, dv_fmt=None, edit=None, mode="stack_fail",
+                     extra=None, noptmax=-1, pst_edit=None, risk_obj=False, gen=0, stack_gen=None,
+                     _exe_path=None):
+    """restart from the generation 0 files in b_d: the nested stacks (as fmt) and the dv
+    population (as dv_fmt, from dv_d - the same as the stacks if not given).  gen picks a
+    later generation's files, and stack_gen the generation the nested stacks come from when
+    that is not the dv population's.
+    edit(par_df, obs_df) changes the stacks first (csv only).  pst_edit(pst) changes the
+    control file.  the model fails every stack run unless mode says otherwise, so a restart
+    that made the gen 0 stack runs again would not get through.
+    returns (dir, pst, return code, screen output, rec)"""
+    dv_d = b_d if dv_d is None else dv_d
+    dv_fmt = fmt if dv_fmt is None else dv_fmt
+    stack_gen = gen if stack_gen is None else stack_gen
+    m_d = os.path.join("mou_tests", name)
+    opts = {"save_binary": False, "save_dense": False, "mou_use_multigen_population": False,
+            "mou_dv_population_file": "restart_dv_pop." + dv_fmt,
+            "opt_par_stack": "restart_par_stack." + fmt, "opt_obs_stack": "restart_obs_stack." + fmt}
+    if extra is not None:
+        opts.update(extra)
+    pst = _mg_build(m_d, overrides=opts, mode=mode, start_pop=False)
+    pst.control_data.noptmax = noptmax
+    if risk_obj:
+        _mg_add_risk(pst, m_d)
+    if pst_edit is not None:
+        pst_edit(pst)
+    pst.write(os.path.join(m_d, "mg.pst"), version=2)
+    shutil.copy2(os.path.join(dv_d, "mg.{0}.dv_pop.{1}".format(gen, dv_fmt)),
+                 os.path.join(m_d, "restart_dv_pop." + dv_fmt))
+    if edit is None:
+        for tag in ["par_stack", "obs_stack"]:
+            shutil.copy2(os.path.join(b_d, "mg.{0}.nested.{1}.{2}".format(stack_gen, tag, fmt)),
+                         os.path.join(m_d, "restart_{0}.{1}".format(tag, fmt)))
+    else:
+        pp = pd.read_csv(os.path.join(b_d, "mg.{0}.nested.par_stack.csv".format(stack_gen)), index_col=0)
+        oo = pd.read_csv(os.path.join(b_d, "mg.{0}.nested.obs_stack.csv".format(stack_gen)), index_col=0)
+        pp, oo = edit(pp, oo)
+        pp.to_csv(os.path.join(m_d, "restart_par_stack.csv"))
+        oo.to_csv(os.path.join(m_d, "restart_obs_stack.csv"))
+    rc, out, rec = _mg_run(m_d, _exe_path)
+    return m_d, pst, rc, out, rec
+
+
+def _mg_read_gen0(d, tag, gen=0):
+    """the generation file mg.<gen>.<tag> in d, whichever of csv, jcb or bin it was saved as"""
+    df = None
+    for ext in ["csv", "jcb", "bin"]:
+        f = os.path.join(d, "mg.{0}.{1}.{2}".format(gen, tag, ext))
+        if not os.path.exists(f):
+            continue
+        if ext == "csv":
+            df = pd.read_csv(f, index_col=0)
+        else:
+            df = pyemu.Matrix.from_binary(f).to_dataframe()
+    assert df is not None, "no mg.{0}.{1} file in {2}".format(gen, tag, d)
+    df.columns = df.columns.str.lower()
+    df.index = df.index.map(lambda x: str(x).lower())
+    return df
+
+
+def _mg_stack_map(d, gen=0):
+    """which member's stack each member used at generation gen"""
+    ss = pd.read_csv(os.path.join(d, "mg.{0}.population_stack_summary.csv".format(gen)))
+    ss = ss.groupby("member").map_to_member.first()
+    return {str(k).lower(): str(v).lower() for k, v in ss.items()}
+
+
+def _mg_check_gen0_restart(b_d, m_d, rc, out, rec, same=None, label="", gen=0, tol=1.0e-6):
+    """the restart ran, made no stack runs of its own to start with and holds the members of
+    the first run's generation gen dv population.  the members in same (all of them if not
+    given) have the first run's shifted values to within tol, and every member has its model
+    outputs.  returns the first run's and the restart's chance-shifted obs populations"""
+    cols = ["obj1", "obj2", "c1"]
+    assert rc == 0, "{0}: the restart stopped:\n{1}".format(label, out[-1500:])
+    assert "queuing chance runs for generation 0" not in rec, label + ": the restart made the gen 0 stack runs again"
+    assert len([f for f in os.listdir(m_d) if f.startswith("mg.0.nested.")]) == 0, \
+        label + ": the restart saved gen 0 nested stacks, so it ran them"
+    # only up to the generation 1 stack runs: later generations run their stacks as usual
+    gen0_rec = rec.split("queuing chance runs for generation 1")[0]
+    assert "stack runs failed" not in gen0_rec, label + ": the restart had failed stack runs at gen 0"
+    b_c, m_c = _mg_read_gen0(b_d, "chance.obs_pop", gen), _mg_read_gen0(m_d, "chance.obs_pop")
+    b_o, m_o = _mg_read_gen0(b_d, "obs_pop", gen), _mg_read_gen0(m_d, "obs_pop")
+    # past generation 0 the first run's shifted population holds the parents as well: the
+    # restart is only given the members of that generation's dv population
+    members = [m for m in _mg_read_gen0(b_d, "dv_pop", gen).index if m in b_c.index]
+    assert len(members) > 0, label + ": no members to compare"
+    assert sorted(members) == sorted(m_c.index), "{0}: first run members {1}, restart members {2}".format(
+        label, sorted(members), sorted(m_c.index))
+    assert np.isfinite(m_c.loc[:, cols].values).all(), label + ": the restart's shifted values are not all real numbers"
+    d = (b_o.loc[members, cols] - m_o.loc[members, cols]).abs().max().max()
+    assert d < 1.0e-6, "{0}: model outputs differ from the first run by {1}".format(label, d)
+    same = members if same is None else list(same)
+    d = (b_c.loc[same, cols] - m_c.loc[same, cols]).abs().max(axis=1)
+    assert (len(same) == 0) or d.max() < tol, "{0}: chance-shifted values differ from the first run for members {1}, by up to {2}".format(
+        label, list(d.index[d >= tol]), d.max())
+    return b_c.loc[members, :], m_c
+
+
+def mou_restart_gen0_file_types_test(_exe_path=None):
+    """the dv population and the nested stacks each as csv, jcb or bin, in every mix.  each
+    restart has to give the values of the first run the stacks came from"""
+    first = {}
+    for fmt in ["csv", "jcb", "bin"]:
+        first[fmt] = _mg_gen0("gen0_restart_first_" + fmt, fmt=fmt, _exe_path=_exe_path)[0]
+    for fmt in ["csv", "jcb", "bin"]:
+        for dv_fmt in ["csv", "jcb", "bin"]:
+            label = "dv population {0}, stacks {1}".format(dv_fmt, fmt)
+            m_d, pst, rc, out, rec = _mg_gen0_restart("gen0_restart_dv_{0}_stack_{1}".format(dv_fmt, fmt), first[fmt],
+                                                      fmt=fmt, dv_d=first[dv_fmt], dv_fmt=dv_fmt, _exe_path=_exe_path)
+            _mg_check_gen0_restart(first[fmt], m_d, rc, out, rec, label=label)
+            assert _mg_stack_map(m_d) == _mg_stack_map(first[fmt]), label + ": members used different stacks"
+
+
+def mou_restart_gen0_failed_stack_runs_test(_exe_path=None):
+    """first runs that lose stack runs in different ways, then a restart from what each of
+    them saved.  the restart has to end up where the first run did: the same members, each
+    using the same stack (its own or a neighbour's) and getting the same shifted values"""
+    # the rec file lines that show each way of failing really happened in the first run
+    said = {"default": ["stack runs failed for realization", "stack runs survived for population member"],
+            "stack_some": ["stack runs failed for realization"],
+            "stack_member": ["all stack runs failed for population member"],
+            "stack_real": ["stack runs failed for realization"]}
+    for mode in ["default", "stack_some", "stack_member", "stack_real"]:
+        for fmt in ["csv", "jcb", "bin"]:
+            label = "{0}, {1}".format(mode, fmt)
+            b_d, pst, b_rec = _mg_gen0("gen0_restart_fail_{0}_{1}_first".format(mode, fmt), fmt=fmt, mode=mode,
+                                       _exe_path=_exe_path)
+            for s in said[mode]:
+                assert s in b_rec, "{0}: '{1}' not in the first run's rec file - nothing failed that way".format(label, s)
+            # 'default' also fails population runs, so the restart needs the same model to
+            # lose the same members.  the others only fail stack runs: with every stack run
+            # set to fail, a restart that ran any would show it
+            r_mode = mode if mode == "default" else "stack_fail"
+            m_d, pst, rc, out, rec = _mg_gen0_restart("gen0_restart_fail_{0}_{1}".format(mode, fmt), b_d, fmt=fmt,
+                                                      mode=r_mode, _exe_path=_exe_path)
+            _mg_check_gen0_restart(b_d, m_d, rc, out, rec, label=label)
+            b_map, m_map = _mg_stack_map(b_d), _mg_stack_map(m_d)
+            assert b_map == m_map, "{0}: members used different stacks in the restart: {1}".format(
+                label, {k: (v, m_map.get(k)) for k, v in b_map.items() if m_map.get(k) != v})
+            if mode == "stack_member":
+                assert len([k for k, v in b_map.items() if k != v]) > 0, label + ": no member used a neighbour's stack"
+    # and a restart carries on past generation 0, with the stacks run again as usual
+    b_d, pst, b_rec = _mg_gen0("gen0_restart_fail_onward_first", mode="stack_some", _exe_path=_exe_path)
+    m_d, pst, rc, out, rec = _mg_gen0_restart("gen0_restart_fail_onward", b_d, mode="stack_some", noptmax=2,
+                                              extra={"opt_recalc_chance_every": 1}, _exe_path=_exe_path)
+    _mg_check_gen0_restart(b_d, m_d, rc, out, rec, label="carrying on")
+    assert "starting generation  2" in rec, "the restart did not reach generation 2"
+    assert "queuing chance runs for generation 1" in rec, "no stack runs were made at generation 1"
+
+
+def mou_restart_gen0_stack_file_patterns_test(_exe_path=None):
+    """nested stack files with rows taken out the way failed stack runs leave them, and rows
+    out of order.  members whose own stack rows are all still there keep the first run's
+    values, and the restart gets through the rest"""
+    b_d, pst, b_rec = _mg_gen0("gen0_restart_pattern_first", _exe_path=_exe_path)
+    rows = pd.read_csv(os.path.join(b_d, "mg.0.nested.obs_stack.csv"), index_col=0).index
+    members = list(dict.fromkeys(_mg_member(n) for n in rows))
+    reals = list(dict.fromkeys(n.split("||")[0] for n in rows))
+    rng = np.random.default_rng(7)
+    scattered = set(rng.choice(rows.values, 30, replace=False))
+
+    def keep(df, drop):
+        return df.loc[[n for n in df.index if n not in drop]]
+
+    def in_members(ms, rs=None):
+        return set(n for n in rows if _mg_member(n) in ms and (rs is None or n.split("||")[0] in rs))
+
+    # name: (rows out of the par stack, rows out of the obs stack, shuffle the rows)
+    patterns = {"untouched": (set(), set(), False),
+                "shuffled": (set(), set(), True),
+                # failed stack runs still in the par stack, gone from the obs stack
+                "scattered_obs_only": (set(), scattered, False),
+                "scattered_both": (scattered, scattered, False),
+                "scattered_both_shuffled": (scattered, scattered, True),
+                # one stack realization failed for every member
+                "one_real_everywhere": (set(), set(n for n in rows if n.split("||")[0] == reals[3]), False),
+                # the first and the last member in the file down to 4 stack runs
+                "short_first_member": (in_members(members[:1], reals[4:]), in_members(members[:1], reals[4:]), False),
+                "short_last_member": (in_members(members[-1:], reals[4:]), in_members(members[-1:], reals[4:]), False),
+                # members with no stack at all, in one file or both
+                "members_gone_both": (in_members([members[0], members[7]]), in_members([members[0], members[7]]), False),
+                "member_gone_par_only": (in_members(members[2:3]), set(), False),
+                "member_gone_obs_only": (set(), in_members(members[-1:]), False),
+                "half_the_members_gone": (in_members(members[::2]), in_members(members[::2]), False)}
+    for name, (par_drop, obs_drop, shuffle) in patterns.items():
+        def edit(pp, oo):
+            pp, oo = keep(pp, par_drop), keep(oo, obs_drop)
+            if shuffle:
+                pp, oo = pp.sample(frac=1.0, random_state=1), oo.sample(frac=1.0, random_state=2)
+            return pp, oo
+        m_d, pst, rc, out, rec = _mg_gen0_restart("gen0_restart_pattern_" + name, b_d, edit=edit, _exe_path=_exe_path)
+        touched = set(_mg_member(n).lower() for n in par_drop | obs_drop)
+        whole = [m.lower() for m in members if m.lower() not in touched]
+        _mg_check_gen0_restart(b_d, m_d, rc, out, rec, same=whole, label=name)
+        # a member with no stack in the files uses a neighbour's, the others use their own
+        gone = set(m.lower() for m in members if len(in_members([m]) - obs_drop) == 0 or len(in_members([m]) - par_drop) == 0)
+        shared = set(k for k, v in _mg_stack_map(m_d).items() if k != v)
+        assert shared == gone, "{0}: members {1} have no stack in the files, members {2} used a neighbour's".format(
+            name, sorted(gone), sorted(shared))
+
+
+def mou_restart_gen0_short_member_stack_test(_exe_path=None):
+    """a member left with 2 stack runs in the files, fewer than a stack needs.  mou never
+    writes this itself (it leaves such a member out of the nested stacks), so it takes an
+    edited file.  the restart can carry on or stop, but if it stops it has to say why"""
+    b_d, pst, b_rec = _mg_gen0("gen0_restart_short_first", _exe_path=_exe_path)
+
+    def edit(pp, oo):
+        m = _mg_member(oo.index[0])
+        short = [n for n in oo.index if _mg_member(n) == m][2:]
+        return pp, oo.loc[[n for n in oo.index if n not in short]]
+    m_d, pst, rc, out, rec = _mg_gen0_restart("gen0_restart_short", b_d, edit=edit, _exe_path=_exe_path)
+    assert rc >= 0, "pestpp-mou was killed by signal {0}".format(-rc)
+    if rc != 0:
+        assert "too few" in rec and "stack" in rec, "stopped without saying the stack is too small:\n" + out[-1500:]
+
+
+def mou_restart_gen0_changed_constraint_test(_exe_path=None):
+    """the use in issue 462: after generation 0 the constraint value and the weights are
+    changed, and the run is restarted from the generation 0 files with a risk objective.
+    the model outputs and the shifted values are the first run's - only what counts as
+    feasible moves with the new constraint value"""
+    b_d, pst, b_rec = _mg_gen0("gen0_restart_changed_first", risk_obj=True, _exe_path=_exe_path)
+
+    def pst_edit(pst):
+        obs = pst.observation_data
+        obs.loc["c1", "obsval"] = 1.0
+        obs.loc["c1", "weight"] = 25.0
+        obs.loc["obj2", "weight"] = 3.0
+    m_d, pst, rc, out, rec = _mg_gen0_restart("gen0_restart_changed", b_d, risk_obj=True, pst_edit=pst_edit,
+                                              _exe_path=_exe_path)
+    b_c, m_c = _mg_check_gen0_restart(b_d, m_d, rc, out, rec, label="changed constraint")
+    assert _mg_stack_map(m_d) == _mg_stack_map(b_d), "members used different stacks"
+    # each member kept its own risk value
+    b_dv, m_dv = _mg_read_gen0(b_d, "dv_pop"), _mg_read_gen0(m_d, "dv_pop")
+    assert "_risk_" in m_dv.columns, "no _risk_ column in the restart's dv population"
+    d = (b_dv.loc[:, "_risk_"] - m_dv.loc[b_dv.index, "_risk_"]).abs().max()
+    assert d < 1.0e-6, "risk values changed by up to {0}".format(d)
+    # feasible is now 'shifted c1 no more than the new constraint value'
+    feas = {}
+    for d_, c, lim in [[b_d, b_c, 1.5], [m_d, m_c, 1.0]]:
+        ps = pd.read_csv(os.path.join(d_, "mg.pareto.summary.csv"))
+        ps = ps.loc[ps.generation == 0, :]
+        ps.index = ps.member.map(lambda x: str(x).lower())
+        expected = (c.loc[ps.index, "c1"] <= lim).astype(int)
+        assert (ps.is_feasible.astype(int) == expected).all(), \
+            "feasible members in {0} do not match shifted c1 <= {1}".format(d_, lim)
+        feas[d_] = int(ps.is_feasible.sum())
+    assert feas[m_d] < feas[b_d], "the tighter constraint did not make fewer members feasible ({0} then {1})".format(
+        feas[b_d], feas[m_d])
+
+
+# ------------------------------------------------------------------------------------------
+#  the same restart from a later generation.  mg.N.dv_pop holds the members generation N
+#  made and mg.N.nested.* holds their stacks, when the stack was run at generation N.  when
+#  it was not, the stacks on file belong to members of an earlier generation and every
+#  member of the restart borrows from them, as it did in the first run
+# ------------------------------------------------------------------------------------------
+
+def mou_restart_later_gen_test(_exe_path=None):
+    """restart from the files of generations 1, 2 and 3 of a first run that ran the stack
+    every generation.  the restart has the shifted values those members had in the first
+    run, picks the generation count up where the files left off, and carries on"""
+    for gen_name, multigen, fmt in [["de", False, "csv"], ["pso", True, "jcb"], ["de", True, "bin"]]:
+        extra = {"mou_generator": gen_name, "mou_use_multigen_population": multigen,
+                 "mou_save_population_every": 1, "opt_recalc_chance_every": 1}
+        tag = "{0}_{1}_{2}".format(gen_name, "multigen" if multigen else "onegen", fmt)
+        b_d, pst, b_rec = _mg_gen0("later_restart_{0}_first".format(tag), fmt=fmt, extra=extra, noptmax=3,
+                                   _exe_path=_exe_path)
+        for gen in [1, 2, 3]:
+            label = "{0}, generation {1}".format(tag, gen)
+            m_d, pst, rc, out, rec = _mg_gen0_restart("later_restart_{0}_gen{1}".format(tag, gen), b_d, fmt=fmt,
+                                                      gen=gen, extra=extra, _exe_path=_exe_path)
+            _mg_check_gen0_restart(b_d, m_d, rc, out, rec, label=label, gen=gen)
+            assert "fast forwarding generation counter to {0}".format(gen) in rec, \
+                label + ": the generation count did not pick up from the member names"
+        # carry on from generation 2 for two more generations: the new members are named for
+        # generations 3 and 4, so no name is used twice
+        m_d, pst, rc, out, rec = _mg_gen0_restart("later_restart_{0}_onward".format(tag), b_d, fmt=fmt, gen=2,
+                                                  extra=extra, mode="nofail", noptmax=2, _exe_path=_exe_path)
+        _mg_check_gen0_restart(b_d, m_d, rc, out, rec, label=tag + ", carrying on", gen=2)
+        started = set(_mg_read_gen0(m_d, "dv_pop").index)
+        for g, named in [[1, "gen=3_"], [2, "gen=4_"]]:
+            new = set(_mg_read_gen0(m_d, "dv_pop", g).index)
+            assert len(new) > 0 and all(named in n for n in new), \
+                "{0}: restart generation {1} members are not named {2}: {3}".format(tag, g, named, sorted(new)[:3])
+            assert len(new & started) == 0, tag + ": a new member has the name of a member the restart started with"
+
+
+def mou_restart_later_gen_failed_stack_runs_test(_exe_path=None):
+    """first runs that lose stack runs in different ways in every generation, then restarts
+    from generations 1 and 2.  each restart ends up where the first run was: the same
+    members, each using the same stack (its own or a neighbour's), the same shifted values"""
+    nshared = 0
+    for mode, multigen in [["stack_some", False], ["stack_member", False], ["stack_member", True],
+                           ["stack_real", False], ["default", True]]:
+        extra = {"mou_use_multigen_population": multigen, "mou_save_population_every": 1,
+                 "opt_recalc_chance_every": 1}
+        tag = "{0}_{1}".format(mode, "multigen" if multigen else "onegen")
+        b_d, pst, b_rec = _mg_gen0("later_restart_fail_{0}_first".format(tag), mode=mode, extra=extra, noptmax=2,
+                                   _exe_path=_exe_path)
+        assert "stack runs failed" in b_rec, tag + ": no stack runs failed in the first run"
+        r_mode = mode if mode == "default" else "stack_fail"
+        for gen in [1, 2]:
+            label = "{0}, generation {1}".format(tag, gen)
+            m_d, pst, rc, out, rec = _mg_gen0_restart("later_restart_fail_{0}_gen{1}".format(tag, gen), b_d, gen=gen,
+                                                      extra=extra, mode=r_mode, _exe_path=_exe_path)
+            b_c, m_c = _mg_check_gen0_restart(b_d, m_d, rc, out, rec, label=label, gen=gen)
+            b_map, m_map = _mg_stack_map(b_d, gen), _mg_stack_map(m_d)
+            diff = {k: (b_map.get(k), v) for k, v in m_map.items() if b_map.get(k) != v}
+            assert len(diff) == 0, "{0}: members used different stacks in the restart: {1}".format(label, diff)
+            if mode == "stack_member":
+                nshared += len([k for k, v in m_map.items() if k != v])
+    # members that lost every stack run have to have been in there, or the borrowing was not tested
+    assert nshared > 0, "no member used a neighbour's stack"
+
+
+def mou_restart_later_gen_no_stack_runs_test(_exe_path=None):
+    """the stack run only every second generation, or only at generation 0 as in issue 462.
+    a restart from a generation with no stack runs of its own is given the last nested
+    stacks that were saved.  no member has its own stack, so all of them borrow.  the first
+    run knew the model outputs of the members the stacks were run at and the restart does
+    not, so it weighs the neighbours a little differently: the shifted values are close to
+    the first run's, not the same.  the largest difference here is 0.004 and c1 is shifted
+    by 0.05 to 0.1, so the limit is 0.02"""
+    for every, label in [[2, "every_2nd"], [1000, "gen_0_only"]]:
+        for gen_name in ["de", "pso"]:
+            extra = {"mou_generator": gen_name, "mou_save_population_every": 1, "opt_recalc_chance_every": every}
+            tag = "{0}_{1}".format(label, gen_name)
+            b_d, pst, b_rec = _mg_gen0("later_restart_nostack_{0}_first".format(tag), extra=extra, noptmax=3,
+                                       _exe_path=_exe_path)
+            have = [g for g in range(4) if os.path.exists(os.path.join(b_d, "mg.{0}.nested.par_stack.csv".format(g)))]
+            assert have == ([0, 2] if every == 2 else [0]), "{0}: nested stacks saved at generations {1}".format(tag, have)
+            for gen in [1, 2, 3]:
+                stack_gen = [g for g in have if g <= gen][-1]
+                glabel = "{0}, generation {1} with generation {2} stacks".format(tag, gen, stack_gen)
+                # a big opt_recalc_chance_every keeps the restart from running the stack itself
+                r_extra = dict(extra)
+                r_extra["opt_recalc_chance_every"] = 1000
+                m_d, pst, rc, out, rec = _mg_gen0_restart("later_restart_nostack_{0}_gen{1}".format(tag, gen), b_d,
+                                                          gen=gen, stack_gen=stack_gen, extra=r_extra,
+                                                          _exe_path=_exe_path)
+                own = stack_gen == gen
+                b_c, m_c = _mg_check_gen0_restart(b_d, m_d, rc, out, rec, label=glabel, gen=gen,
+                                                  tol=1.0e-6 if own else 0.02)
+                m_map = _mg_stack_map(m_d)
+                borrowed = [k for k, v in m_map.items() if k != v]
+                if own:
+                    assert len(borrowed) == 0, glabel + ": members borrowed a stack they did not need"
+                    continue
+                assert len(borrowed) == len(m_map), glabel + ": some members did not borrow a stack"
+                # and the shift is a real one, in the right direction: c1 is a less-than
+                # constraint at risk 0.95, so the shifted value is above the model output
+                m_o = _mg_read_gen0(m_d, "obs_pop")
+                shift = m_c.loc[:, "c1"] - m_o.loc[m_c.index, "c1"]
+                assert (shift > 0.0).all(), glabel + ": c1 was not shifted up for every member"
 
 
 def mou_stack_stdev_summary_test(_exe_path=None):

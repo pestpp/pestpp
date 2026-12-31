@@ -707,7 +707,7 @@ void Constraints::initialize(vector<string>& ctl_ord_dec_var_names, double _dbl_
 						throw_constraints_error(string("error processing par stack"));
 					}
 				}
-				else if ((par_ext.compare("jcb") == 0) || (par_ext.compare("jco") == 0))
+				else if ((par_ext.compare("jcb") == 0) || (par_ext.compare("jco") == 0) || (par_ext.compare("bin") == 0))
 				{
 					pfm.log_event("loading par stack from binary file " + par_csv);
 					try
@@ -726,7 +726,7 @@ void Constraints::initialize(vector<string>& ctl_ord_dec_var_names, double _dbl_
 				}
 				else
 				{
-					throw_constraints_error("unrecognized par stack extension, looking for csv, jcb, jco.  found: " + par_ext);
+					throw_constraints_error("unrecognized par stack extension, looking for csv, jcb, jco, bin.  found: " + par_ext);
 				}
 				vector<string> snames = stack_pe.get_var_names();
 				set<string> pset(snames.begin(), snames.end());
@@ -842,7 +842,7 @@ void Constraints::initialize(vector<string>& ctl_ord_dec_var_names, double _dbl_
 						throw_constraints_error(string("error processing obs stack"));
 					}
 				}
-				else if ((obs_ext.compare("jcb") == 0) || (obs_ext.compare("jco") == 0))
+				else if ((obs_ext.compare("jcb") == 0) || (obs_ext.compare("jco") == 0) || (obs_ext.compare("bin") == 0))
 				{
 					pfm.log_event("loading obs stack from binary file+ " + obs_csv);
 					try
@@ -861,7 +861,7 @@ void Constraints::initialize(vector<string>& ctl_ord_dec_var_names, double _dbl_
 				}
 				else
 				{
-					throw_constraints_error("unrecognized obs stack extension, looking for csv, jcb, jco.  found: " + obs_ext);
+					throw_constraints_error("unrecognized obs stack extension, looking for csv, jcb, jco, bin.  found: " + obs_ext);
 				}
 				vector<string> snames = stack_oe.get_var_names();
 				set<string> pset(snames.begin(), snames.end());
