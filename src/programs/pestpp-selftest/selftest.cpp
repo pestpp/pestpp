@@ -14602,13 +14602,18 @@ struct RevSqpRun
 
 static RevSqpRun rev_sqp_run(const string& name, const vector<string>& par_lines, const vector<string>& pi_lines,
     const vector<string>& extra_groups, vector<string> opts, std::function<void(Parameters&, Observations&)> model, int niter,
-    const string& obj_name = "obj")
+    const string& obj_name = "obj", bool cleanup = true)
 {
     RevSqpRun r;
     vector<string> groups = { "obgnme", "l_c" };
     groups.insert(groups.end(), extra_groups.begin(), extra_groups.end());
     opts.push_back("++opt_obj_func(" + obj_name + ")");
-    opts.push_back("++sqp_num_reals(10)");
+    bool has_num_reals = false;
+    for (auto& o : opts)
+        if (o.find("sqp_num_reals") != string::npos)
+            has_num_reals = true;
+    if (!has_num_reals)
+        opts.push_back("++sqp_num_reals(10)");
     opts.push_back("++random_seed(42)");
     kt_write_pst(name, par_lines, {}, { "obj 0.0 0.0 obgnme", "o2 1000.0 1.0 l_c" }, groups, pi_lines, opts);
     stringstream cap;
@@ -14670,8 +14675,199 @@ static RevSqpRun rev_sqp_run(const string& name, const vector<string>& par_lines
             if (ln.find("rror") != string::npos)
                 r.err += " | " + ln;
     }
-    kt_cleanup_prefix(name);
+    //a test that wants to look at the files the run wrote does its own clean up
+    if (cleanup)
+        kt_cleanup_prefix(name);
     return r;
+}
+
+// reads a par or obs ensemble file sqp wrote, whatever the extension, and hands back the
+// values with the rows and columns in the order asked for
+template <typename EnsembleType>
+static Eigen::MatrixXd sqp_fmt_read(Pest& p, const string& fname, vector<string>& real_names, vector<string>& var_names)
+{
+    if (fname.substr(fname.size() - 3) != "csv")
+    {
+        std::mt19937 rgen(5);
+        EnsembleType en(&p, &rgen);
+        en.from_binary(fname);
+        if (real_names.size() == 0)
+            real_names = en.get_real_names();
+        if (var_names.size() == 0)
+            var_names = en.get_var_names();
+        return en.get_eigen(real_names, var_names);
+    }
+    //the csv is read as plain text, one realization per row.  ObservationEnsemble::from_csv
+    //only fills the non-zero weighted obs, and the objective obs here has zero weight
+    ifstream f(fname);
+    string line, tok;
+    vector<string> rn, vn;
+    vector<vector<double>> rows;
+    getline(f, line);
+    {
+        stringstream ls(line);
+        getline(ls, tok, ',');
+        while (getline(ls, tok, ','))
+            vn.push_back(pest_utils::upper_cp(pest_utils::strip_cp(tok)));
+    }
+    while (getline(f, line))
+    {
+        if (pest_utils::strip_cp(line).size() == 0)
+            continue;
+        stringstream ls(line);
+        getline(ls, tok, ',');
+        rn.push_back(pest_utils::upper_cp(pest_utils::strip_cp(tok)));
+        vector<double> vals;
+        while (getline(ls, tok, ','))
+            vals.push_back(stod(tok));
+        if (vals.size() != vn.size())
+            throw runtime_error("sqp_fmt_read: row '" + rn.back() + "' of " + fname + " has " + to_string(vals.size())
+                + " values, the header has " + to_string(vn.size()));
+        rows.push_back(vals);
+    }
+    if (real_names.size() == 0)
+        real_names = rn;
+    if (var_names.size() == 0)
+        var_names = vn;
+    Eigen::MatrixXd m(real_names.size(), var_names.size());
+    for (int i = 0; i < real_names.size(); i++)
+    {
+        auto ir = find(rn.begin(), rn.end(), real_names[i]);
+        if (ir == rn.end())
+            throw runtime_error("sqp_fmt_read: realization '" + real_names[i] + "' not in " + fname);
+        for (int j = 0; j < var_names.size(); j++)
+        {
+            auto jv = find(vn.begin(), vn.end(), var_names[j]);
+            if (jv == vn.end())
+                throw runtime_error("sqp_fmt_read: column '" + var_names[j] + "' not in " + fname);
+            m(i, j) = rows[ir - rn.begin()][jv - vn.begin()];
+        }
+    }
+    return m;
+}
+
+// the ensembles sqp writes follow save_dense and save_binary: dense (.bin) wins, then
+// .jcb, then .csv.  the same run done each way should write the same set of files, each
+// with the one extension asked for and the same values in it.  the .bin files should then
+// work as the dv ensemble and the restart obs ensemble of a new run
+static void test_sqp_ensemble_file_formats()
+{
+    cout << "[sqp ensemble files follow save_dense and save_binary]" << endl;
+    auto model = [](Parameters& pars, Observations& obs)
+    {
+        double x1 = pars.get_rec("X1"), x2 = pars.get_rec("X2");
+        obs.update_rec("OBJ", (x1 - 2.0) * (x1 - 2.0) + (x2 - 3.0) * (x2 - 3.0));
+        obs.update_rec("O2", x1 + x2);
+    };
+    vector<string> par_lines = { "x1 none relative 5.0 0.0 10.0 pg 1.0 0.0 1", "x2 none relative 5.0 0.0 10.0 pg 1.0 0.0 1" };
+    vector<string> stems = { ".0.par", ".0.obs", ".1.par", ".1.obs", ".1.dv_candidates", ".1.oe_candidates" };
+    vector<string> exts = { ".csv", ".jcb", ".bin" };
+    vector<string> tags = { "csv", "jcb", "bin", "both" };
+    vector<vector<string>> tag_opts = { {}, { "++save_binary(true)" }, { "++save_dense(true)" },
+        { "++save_binary(true)", "++save_dense(true)" } };
+    vector<string> tag_ext = { ".csv", ".jcb", ".bin", ".bin" };
+    string keep_dv = "selftest_sqp_fmtkeep_dv.bin", keep_oe = "selftest_sqp_fmtkeep_oe.bin";
+    vector<string> dv_reals, dv_vars, oe_reals, oe_vars;
+    Eigen::MatrixXd dv_csv, oe_csv, dv_jcb, oe_jcb;
+    for (int ic = 0; ic < tags.size(); ic++)
+    {
+        string name = "selftest_sqp_fmt_" + tags[ic];
+        string want = tag_ext[ic];
+        RevSqpRun r = rev_sqp_run(name, par_lines, {}, {}, tag_opts[ic], model, 2, "obj", false);
+        CHK(r.ran, "sqp run for the " + tags[ic] + " case should run, it threw: " + r.err);
+        if (!r.ran)
+        {
+            kt_cleanup_prefix(name);
+            continue;
+        }
+        bool all_there = true;
+        for (auto& stem : stems)
+            for (auto& ext : exts)
+            {
+                bool there = std::filesystem::exists(name + stem + ext);
+                if (ext == want)
+                {
+                    CHK(there, tags[ic] + " case: " + name + stem + ext + " should have been written");
+                    all_there = all_there && there;
+                }
+                else
+                    CHK(!there, tags[ic] + " case: " + name + stem + ext + " should not have been written, only " + want);
+            }
+        if (all_there)
+        {
+            ofstream frec(name + "_read.rec");
+            Pest p;
+            kt_load(p, name, frec);
+            Eigen::MatrixXd dv = sqp_fmt_read<ParameterEnsemble>(p, name + ".1.par" + want, dv_reals, dv_vars);
+            Eigen::MatrixXd oe = sqp_fmt_read<ObservationEnsemble>(p, name + ".1.obs" + want, oe_reals, oe_vars);
+            CHK((dv.rows() > 1) && (dv.cols() == 2), tags[ic] + " case: the iteration 1 dv ensemble should have 2 columns and more than 1 row, got "
+                + to_string(dv.rows()) + " by " + to_string(dv.cols()));
+            if (ic == 0)
+            {
+                dv_csv = dv;
+                oe_csv = oe;
+            }
+            else if ((dv.rows() == dv_csv.rows()) && (oe.rows() == oe_csv.rows()) && (dv_csv.size() > 0))
+            {
+                //the csv is text, so it only agrees to the digits it was written with
+                double d = (dv - dv_csv).cwiseAbs().maxCoeff();
+                CHK(d < 1.0e-5, tags[ic] + " case: iteration 1 dv ensemble differs from the csv one by " + to_string(d));
+                d = ((oe - oe_csv).cwiseAbs().array() / (1.0 + oe_csv.cwiseAbs().array())).maxCoeff();
+                CHK(d < 1.0e-5, tags[ic] + " case: iteration 1 obs ensemble differs from the csv one by " + to_string(d) + " (relative)");
+            }
+            else
+                CHK(false, tags[ic] + " case: iteration 1 ensembles are not the size of the csv ones");
+            if (tags[ic] == "jcb")
+            {
+                dv_jcb = dv;
+                oe_jcb = oe;
+            }
+            if ((tags[ic] == "bin") && (dv_jcb.rows() == dv.rows()) && (oe_jcb.rows() == oe.rows()))
+            {
+                //both binary, so these should be the same numbers
+                CHK((dv - dv_jcb).cwiseAbs().maxCoeff() < 1.0e-12, "iteration 1 dv ensemble: the .bin and .jcb values should be the same");
+                CHK((oe - oe_jcb).cwiseAbs().maxCoeff() < 1.0e-12, "iteration 1 obs ensemble: the .bin and .jcb values should be the same");
+            }
+            if (tags[ic] == "bin")
+            {
+                std::error_code ec;
+                std::filesystem::copy_file(name + ".0.par.bin", keep_dv, std::filesystem::copy_options::overwrite_existing, ec);
+                std::filesystem::copy_file(name + ".0.obs.bin", keep_oe, std::filesystem::copy_options::overwrite_existing, ec);
+            }
+        }
+        kt_cleanup_prefix(name);
+    }
+
+    //a new run started from the two .bin files
+    if (std::filesystem::exists(keep_dv) && std::filesystem::exists(keep_oe))
+    {
+        string name = "selftest_sqp_fmt_restart";
+        //the files hold the 10 drawn realizations plus base.  sqp_num_reals is set to all 11
+        //because sqp cuts the dv ensemble to sqp_num_reals but not the restart obs ensemble,
+        //and then stops because the two don't line up
+        RevSqpRun r = rev_sqp_run(name, par_lines, {}, {},
+            { "++sqp_dv_en(" + keep_dv + ")", "++sqp_restart_obs_en(" + keep_oe + ")", "++sqp_num_reals(11)" }, model, 1, "obj", false);
+        CHK(r.ran, "sqp run started from a .bin dv ensemble and a .bin restart obs ensemble should run, it threw: " + r.err);
+        CHK(r.rec.find("loading dv ensemble from binary file") != string::npos, "the rec file should say the dv ensemble was loaded from a binary file");
+        CHK(r.rec.find("loading restart obs ensemble from binary file") != string::npos, "the rec file should say the restart obs ensemble was loaded from a binary file");
+        if (r.ran && std::filesystem::exists(name + ".0.par.csv"))
+        {
+            ofstream frec(name + "_read.rec");
+            Pest p;
+            kt_load(p, name, frec);
+            vector<string> rn, vn;
+            Eigen::MatrixXd dv_src = sqp_fmt_read<ParameterEnsemble>(p, keep_dv, rn, vn);
+            Eigen::MatrixXd dv_new = sqp_fmt_read<ParameterEnsemble>(p, name + ".0.par.csv", rn, vn);
+            double d = (dv_new - dv_src).cwiseAbs().maxCoeff();
+            CHK(d < 1.0e-5, "the restarted run's initial dv ensemble should be the one in the .bin file, max difference " + to_string(d));
+        }
+        else
+            CHK(false, "the restarted run should have written " + name + ".0.par.csv");
+        kt_cleanup_prefix(name);
+    }
+    else
+        CHK(false, "the save_dense run did not leave .0.par.bin and .0.obs.bin to restart from");
+    kt_cleanup_prefix("selftest_sqp_fmtkeep");
 }
 
 // finding 1: a maximise run should step uphill.  the objective is the linear obs 2*x1, so
@@ -16962,6 +17158,7 @@ int main()
     run_test(test_rev_sqp_reset_hessian_every, "test_rev_sqp_reset_hessian_every");
     run_test(test_rev_sqp_filter_negative_objective, "test_rev_sqp_filter_negative_objective");
     run_test(test_rev_sqp_pi_constraint_in_working_set, "test_rev_sqp_pi_constraint_in_working_set");
+    run_test(test_sqp_ensemble_file_formats, "test_sqp_ensemble_file_formats");
     run_test(test_sqp_la_kkt_matches_dense, "test_sqp_la_kkt_matches_dense");
     run_test(test_sqp_la_kkt_scaling_and_unconstrained, "test_sqp_la_kkt_scaling_and_unconstrained");
     run_test(test_sqp_la_kkt_repeated_constraint, "test_sqp_la_kkt_repeated_constraint");
