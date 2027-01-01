@@ -51,6 +51,8 @@ public:
 	virtual vector<double> get_residuals_vec(const vector<string> &obs_names);
 	//void full_report(ostream &os, const DynamicRegularization &dynamic_reg=DynamicRegularization(false),bool limit_par=false);
 	virtual bool obs_valid() const;
+	//the outputs no longer belong to the pars (e.g. the pars were moved without a run)
+	void set_obs_invalid() { obs_is_valid = false; }
 	static  bool cmp_lt(const ModelRun &r1, const ModelRun &r2, const DynamicRegularization &reg);
 	virtual ~ModelRun();
 protected:

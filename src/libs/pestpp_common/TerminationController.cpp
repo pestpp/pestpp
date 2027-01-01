@@ -151,18 +151,18 @@ bool TerminationController::check_last_iteration()
 		termimate_reason = "PHI is zero";
 	}
 	// Impose Termination Criteria
-	else if (nphinored_count > nphinored)
+	else if (nphinored_count >= nphinored)
 	{
 		terminate_code = true;
 		termimate_reason = "NPHINORED criterion met";
 	}
-	else if (lowest_phi.size() >= nphistp && min_phi_diff <= phiredstp*current_phi)
+	else if (lowest_phi.size() >= nphistp && min_phi_diff <= phiredstp*lowest_phi.back())
 	{
 		terminate_code = true;
 		termimate_reason = "PHIREDSTP / NPHISTP criterion met";
 	}
 
-	else if (nrelpar_count > nrelpar)
+	else if (nrelpar_count >= nrelpar)
 	{
 		terminate_code = true;
 		termimate_reason = "RELPARSTP / NRELPAR criterion met";

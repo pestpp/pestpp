@@ -248,6 +248,8 @@ public:
 	FixedParInfo(vector<string> _fixed_names);
 	FixedParInfo() { initialized=false; }
 	void set_fixed_names(vector<string>& _fixed_names) { fixed_names = _fixed_names; initialize(); }
+	// adds names not already held, keeping every value already held for the others
+	void add_fixed_names(const vector<string>& _fixed_names);
 	bool get_fixed_value(const string& pname, const string& rname, double& value);
 	map<string, double> get_par_fixed_values(const string& pname);
 	vector<double> get_real_fixed_values(const string& rname, vector<string>& pnames);
@@ -339,7 +341,7 @@ public:
 	transStatus get_trans_status() const { return tstat; }
 	void set_trans_status(transStatus _tstat) { tstat = _tstat; }
 	void set_pest_scenario_ptr(Pest* _pest_scenario) { pest_scenario_ptr = _pest_scenario; par_transform = _pest_scenario->get_base_par_tran_seq(); }
-	ParamTransformSeq get_par_transform() const { return par_transform; }
+	const ParamTransformSeq& get_par_transform() const { return par_transform; }
 	void transform_ip(transStatus to_tstat);
 	void set_pest_scenario(Pest *_pest_scenario);
 	// keyed by realization NAME, not position, so a caller can add, drop or reorder

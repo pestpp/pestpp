@@ -580,10 +580,12 @@ bool RunManagerAbstract::get_observations_vec(int run_id, vector<double> &data_v
  */
  void  RunManagerAbstract::update_run_failed(int run_id)
  {
+	 // a run over the threshold stays over it, so only the failure that takes it over counts
+	 bool already_exceeded = n_run_failures_exceeded(run_id);
 	 file_stor.update_run_failed(run_id);
 
 	 // If this run just crossed the failure threshold, record it in the failed runs file
-	 if (n_run_failures_exceeded(run_id))
+	 if ((!already_exceeded) && (n_run_failures_exceeded(run_id)))
 	 {
 		 vector<double> pars_vec, obs_vec;
 		 string info_txt;

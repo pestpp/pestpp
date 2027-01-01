@@ -870,7 +870,9 @@ def freyberg_rcov_test():
     # check that the shrunk res cov has the same diag as the org res cov
     org_rescov = pyemu.Cov.from_ascii(os.path.join(test_d, "pest_rescov.2.res.cov"))
     shrunk_rescov = pyemu.Cov.from_ascii(os.path.join(test_d, "pest_rescov.2.shrunk_res.cov"))
-    diff = np.abs(np.diag(org_rescov.x) - np.diag(shrunk_rescov.x))
+    # as_2d: with few realizations the shrinkage can be complete, the shrunk matrix is then
+    # diagonal and pyemu holds a diagonal matrix as one column
+    diff = np.abs(np.diag(org_rescov.as_2d) - np.diag(shrunk_rescov.as_2d))
     print(diff)
     assert diff.sum() < 1.0e-6, diff.sum()
     shutil.copy2(os.path.join(test_d, "pest_rescov.2.shrunk_res.cov"), os.path.join(template_d, "post_obs.cov"))
@@ -882,7 +884,9 @@ def freyberg_rcov_test():
                                  worker_root=model_d, port=port)
     org_rescov = pyemu.Cov.from_ascii(os.path.join(test_d, "pest_bmw.2.res.cov"))
     shrunk_rescov = pyemu.Cov.from_ascii(os.path.join(test_d, "pest_bmw.2.shrunk_res.cov"))
-    diff = np.abs(np.diag(org_rescov.x) - np.diag(shrunk_rescov.x))
+    # as_2d: with few realizations the shrinkage can be complete, the shrunk matrix is then
+    # diagonal and pyemu holds a diagonal matrix as one column
+    diff = np.abs(np.diag(org_rescov.as_2d) - np.diag(shrunk_rescov.as_2d))
     print(diff)
     assert diff.sum() < 1.0e-6, diff.sum()
 
@@ -4816,7 +4820,11 @@ def tenpar_xsec_combined_autoadaloc_mm_stress_test():
     if os.path.exists(test_d):
         shutil.rmtree(test_d)
     pst.pestpp_options = {}
-    pst.pestpp_options["ies_num_reals"] = 30
+    # 60 realizations: with 30, and realizations being failed and dropped every iteration, the few
+    # weak correlations this localizer allows can all fall under the autoadaloc cutoff, and
+    # pestpp-ies stops with "no non-zero entries in localization matrix"
+    num_reals = 60
+    pst.pestpp_options["ies_num_reals"] = num_reals
     
     mat = pyemu.Matrix.from_names(pst.nnz_obs_names, pst.adj_par_names).to_dataframe()
     mat.loc[:, :] = 1
@@ -4825,6 +4833,11 @@ def tenpar_xsec_combined_autoadaloc_mm_stress_test():
 
     pst.pestpp_options["ies_localizer"] = "loc.mat"
     pst.pestpp_options["ies_autoadaloc"] = True
+    # a low cutoff: this test is about failing and dropping realizations, not about which
+    # correlations autoadaloc keeps. at the default of 1.0 the few weak correlations this
+    # localizer allows can all fall under the cutoff, and pestpp-ies stops with "no non-zero
+    # entries in localization matrix"
+    pst.pestpp_options["ies_autoadaloc_sigma_dist"] = 0.25
     pst.pestpp_options["ies_verbose_level"] = 3
     pst.pestpp_options["ies_debug_fail_remainder"] = True
     pst.pestpp_options["ies_debug_fail_subset"] = True
@@ -4841,7 +4854,7 @@ def tenpar_xsec_combined_autoadaloc_mm_stress_test():
     pyemu.os_utils.start_workers(template_d, exe_path, "pest_aal_restart.pst", num_workers=10,
                                  master_dir=test_d, verbose=True, worker_root=model_d,
                                  port=port)
-    check_debug_fail_run(test_d, "pest_aal_restart", pst.control_data.noptmax, 30, subset=True)
+    check_debug_fail_run(test_d, "pest_aal_restart", pst.control_data.noptmax, num_reals, subset=True)
 
     pst.pestpp_options["ies_lambda_mults"] = [1.0]
     pst.pestpp_options["lambda_scale_fac"] = [1.0]
@@ -4855,7 +4868,7 @@ def tenpar_xsec_combined_autoadaloc_mm_stress_test():
     # one lambda and one scale factor: no subset testing, so neither fail_subset nor
     # fail_remainder (which fails a run of the remainder after the subset) has anything to do -
     # only the bad phi drop applies
-    check_debug_fail_run(test_d2, "pest_aal_restart", pst.control_data.noptmax, 30, subset=False)
+    check_debug_fail_run(test_d2, "pest_aal_restart", pst.control_data.noptmax, num_reals, subset=False)
 
 
 def check_debug_fail_run(m_d, case, noptmax, num_reals, subset):

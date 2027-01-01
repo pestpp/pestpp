@@ -247,7 +247,7 @@ pair<string, string> PriorInformation::AddRecord(const string& pi_line)
 		convert_ip(tokens[i], pifac);
 		// token i+1 = "*"
 		par_name = tokens[i + 2];
-		if (par_name.find("LOG") == 0) // parameter name
+		if (par_name.find("LOG(") == 0) // log(parameter name)
 		{
 			log_trans = true;
 			par_name = par_name.substr(4, par_name.size() - 5); // remove "log(" from front and ")" from rear of tokens[i+1]
@@ -314,7 +314,7 @@ pair<string, string> PriorInformation::AddRecord(const vector<string> tokens)
 		convert_ip(eq_tokens[i], pifac);
 		// token i+1 = "*"
 		par_name = eq_tokens[i+2];
-		if (par_name.find("LOG") == 0) // parameter name
+		if (par_name.find("LOG(") == 0) // log(parameter name)
 		{
 			log_trans = true;
 			par_name = par_name.substr(4, par_name.size() - 5); // remove "log(" from front and ")" from rear of tokens[i+1]

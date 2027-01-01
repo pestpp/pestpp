@@ -172,6 +172,8 @@ def sqp_filter_tol_test():
 
         pst = pyemu.Pst(os.path.join(w_d, pst_name))
         pst.pestpp_options["sqp_filter_tol"] = tol
+        # written for the sy_yy scaling; the default (yy_sy) takes shorter early steps on rosenbrock
+        pst.pestpp_options["sqp_bfgs_initial_scaling"] = "sy_yy"
         pst.write(os.path.join(w_d, pst_name))
 
         m_d = _reset_master_dir("rosenbrock", "master_filter_tol_" + label)
@@ -342,6 +344,8 @@ def sqp_cma_reinflation_test():
 
     pst = pyemu.Pst(os.path.join(w_d, pst_name))
     pst.pestpp_options["sqp_cma_reinflation_factor"] = 1.5
+    # written for the sy_yy scaling; the default (yy_sy) takes shorter early steps on rosenbrock
+    pst.pestpp_options["sqp_bfgs_initial_scaling"] = "sy_yy"
     pst.pestpp_options["sqp_max_reinflation_cond_num"] = max_cond_num
     pst.pestpp_options["sqp_save_cov_every"] = 1
     pst.pestpp_options["sqp_debug_cma"] = "True"
@@ -392,6 +396,75 @@ def sqp_cma_reinflation_test():
             "condition number at iter {0} ({1:.2f}) exceeds threshold ({2}); "
             "reinflation did not cap it".format(i, cond_num, max_cond_num))
 
+def sqp_bfgs_initial_scaling_test():
+    """sqp_bfgs_initial_scaling picks the scale put on the hessian before the first bfgs update.
+    each of the four fixed choices, and 'auto' (which tries all four and keeps the best), has
+    to run the nonlinear-constraint rosenbrock case to a good answer. 'auto' has to report its
+    trials and its choice in the rec file, once, and a value that is not one of the five has
+    to be refused before any iteration starts.
+    """
+    noptmax = 12
+    # the start is 342.5 and the answer is about 0.009
+    phi_limit = 1.0
+    finals = {}
+    for mode in ["yy_sy", "sy_ss", "sy_yy", "identity", "auto"]:
+        w_d, pst_name = _setup_rosenbrock_workdir("bfgs_scaling_" + mode, initial_decvars=(0.5, -1.6),
+            constraint_rhs=-1.5, noptmax=noptmax, num_reals=20, subset_size=20, random_seed=12)
+        base = os.path.splitext(pst_name)[0]
+        pst = pyemu.Pst(os.path.join(w_d, pst_name))
+        pst.model_command = ["python rosenbrock_2par_one_nonlinear_constrained.py"]
+        pst.pestpp_options["sqp_alpha_mults"] = "-1.0, 0.01, 0.1, 1.0, 2.0"
+        pst.pestpp_options["svd_pack"] = "eigen"
+        pst.pestpp_options["sqp_bfgs_initial_scaling"] = mode
+        pst.write(os.path.join(w_d, pst_name))
+        m_d = _reset_master_dir("rosenbrock", "master_bfgs_scaling_" + mode)
+        _run_sqp_master(w_d, pst_name, m_d)
+
+        _, rec_text = _read_rec(m_d, pst_name)
+        rec_lower = rec_text.lower()
+        assert "sqp_bfgs_initial_scaling: {0}".format(mode) in rec_lower, "rec did not record sqp_bfgs_initial_scaling '{0}'".format(mode)
+        n_chosen = rec_lower.count("bfgs initial scaling chosen:")
+        if mode == "auto":
+            assert "bfgs initial scaling trials" in rec_lower, "auto: no trial table in the rec file"
+            assert n_chosen == 1, "auto: the choice should be reported once, found {0}".format(n_chosen)
+            chosen = rec_lower.split("bfgs initial scaling chosen:")[1].split()[0]
+            assert chosen in ["yy_sy", "sy_ss", "sy_yy", "identity"], "auto chose '{0}'".format(chosen)
+            print("auto chose", chosen)
+            # every scaling is accounted for: a row in the trial table, or a line saying its
+            # update was skipped and which hessian was tried for it.  on this case sy_yy and
+            # identity both skip the first update, and the hessian they leave is the best
+            tbl = rec_lower.split("bfgs initial scaling trials")[1].split("bfgs initial scaling chosen:")[0]
+            for m in ["yy_sy", "sy_ss", "sy_yy", "identity"]:
+                in_table = "\n   {0} ".format(m) in tbl
+                skipped = "scaling {0} skips this update".format(m) in rec_lower
+                assert in_table or skipped, "auto: scaling '{0}' was neither tried nor reported as skipped".format(m)
+        else:
+            assert n_chosen == 0, "{0}: a fixed scaling should not run the trials".format(mode)
+
+        df = pd.read_csv(os.path.join(m_d, base + ".phi_viol.summary.csv"))
+        feas = df.loc[df["violation"] == 0.0, "phi"]
+        assert feas.shape[0] > 0, "{0}: no iteration met the constraint".format(mode)
+        finals[mode] = feas.min()
+        print(mode, "iterations", df.shape[0] - 1, "best phi", finals[mode])
+        assert finals[mode] < phi_limit, "{0}: best phi {1:.5g}, expected < {2}".format(mode, finals[mode], phi_limit)
+
+    # a value that is not one of the five
+    w_d, pst_name = _setup_rosenbrock_workdir("bfgs_scaling_bad", noptmax=2, num_reals=10)
+    pst = pyemu.Pst(os.path.join(w_d, pst_name))
+    pst.pestpp_options["sqp_bfgs_initial_scaling"] = "bogus"
+    pst.write(os.path.join(w_d, pst_name))
+    m_d = _reset_master_dir("rosenbrock", "master_bfgs_scaling_bad")
+    failed = False
+    try:
+        _run_sqp_master(w_d, pst_name, m_d)
+    except Exception:
+        failed = True
+    assert failed, "sqp_bfgs_initial_scaling(bogus) should stop the run"
+    _, rec_text = _read_rec(m_d, pst_name)
+    assert "sqp_bfgs_initial_scaling" in rec_text.lower() and "bogus" in rec_text.lower(), "the rec file does not name the bad value"
+    assert "starting solve for iteration" not in rec_text.lower(), "the bad value was not refused before the first iteration"
+
+
 def sqp_rosenbrock_convergence_test():
     # Cross-platform slack: these are absolute bounds on a stochastic ensemble-SQP run
     # graded by a discrete best-of-ensemble pick, so the terminal phi can vary by ~1-2%
@@ -407,6 +480,8 @@ def sqp_rosenbrock_convergence_test():
 
     pst = pyemu.Pst(os.path.join(w_d, pst_name))
     pst.pestpp_options["sqp_alpha_mults"] = "-0.05, 0.01, 0.1, 0.5, 1.0"
+    # written for the sy_yy scaling; the default (yy_sy) takes shorter early steps on rosenbrock
+    pst.pestpp_options["sqp_bfgs_initial_scaling"] = "sy_yy"
     # pin to deterministic Eigen SVD so the ensemble gradient/Hessian solve is
     # platform-reproducible (RedSVD's randomized projection diverges across OSs).
     pst.pestpp_options["svd_pack"] = "eigen"
@@ -433,6 +508,7 @@ def sqp_rosenbrock_convergence_test():
     pst_nl = pyemu.Pst(os.path.join(w_d_nl, pst_name_nl))
     pst_nl.model_command = ["python rosenbrock_2par_one_nonlinear_constrained.py"]
     pst_nl.pestpp_options["sqp_alpha_mults"] = "-1.0, 0.01, 0.1, 1.0, 2.0"
+    pst_nl.pestpp_options["sqp_bfgs_initial_scaling"] = "sy_yy"
     pst_nl.pestpp_options["svd_pack"] = "eigen"
     pst_nl.write(os.path.join(w_d_nl, pst_name_nl))
 
@@ -501,6 +577,7 @@ def sqp_rosenbrock_convergence_test():
         pst_3c.pestpp_options["sqp_subset_size"] = 10
         pst_3c.pestpp_options["par_sigma_range"] = 10
         pst_3c.pestpp_options["sqp_alpha_mults"] = "-0.05, 0.01, 0.1, 0.5, 1.0"
+        pst_3c.pestpp_options["sqp_bfgs_initial_scaling"] = "sy_yy"
         pst_3c.pestpp_options["random_seed"] = 12
         pst_3c.pestpp_options["svd_pack"] = "eigen"
 

@@ -114,8 +114,9 @@ pair<double, size_t> sum_of_prod_missing_data(const std::vector<double> &x_vec, 
 		if (x_k != missing_val && y_k != missing_val)
 		{
 			xy_k = x_k * y_k;
-			m_xy_k += (xy_k - m_xy_k) / k;
+			// a running mean over the values used so far, not over the position in the vector
 			++n_actual;
+			m_xy_k += (xy_k - m_xy_k) / n_actual;
 		}
 	}
 	// m_xy_k is the mean of x * y

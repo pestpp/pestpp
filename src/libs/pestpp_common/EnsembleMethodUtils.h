@@ -18,9 +18,10 @@
 #include "ObjectiveFunc.h"
 #include "Localizer.h"
 #include "EnifGraph.h"
+#include "MahaPdc.h"
 #include "network_package.h"
 
-enum chancePoints { ALL, SINGLE };
+enum chancePoints { ALL, SINGLE, PARETO };
 
 
 class MmNeighborThread
@@ -253,6 +254,11 @@ private:
                                           const vector<string>& act_obs_names);
 public:
     vector<string> detect_simulation_data_conflict(ObservationEnsemble& _oe, string csv_tag);
+    //mahalanobis pdc by obs group (see MahaPdc.h).  returns the conflicted obs names and
+    //caches them so update() can count them with the per-obs check.  file_tag is the
+    //piece between the case name and ".pdc_maha.csv" (e.g. ".0"); empty writes nothing
+    vector<string> detect_maha_group_conflict(ObservationEnsemble& _oe, string file_tag);
+    const vector<MahaGroupResult>& get_maha_results() const { return maha_results; }
 
 private:
 	string tag;
@@ -292,6 +298,9 @@ private:
 	map<string, double> actual;
     map<string, double> noise;
     map<string,int> num_conflict_group;
+    //the last mahalanobis pdc check: obs it named and the per-group results
+    vector<string> maha_conflict;
+    vector<MahaGroupResult> maha_results;
 
 	/// the shared inequality/violation evaluator - replaces the sets this class used to own
 	ViolationDetector ineq;
@@ -1012,6 +1021,8 @@ protected:
 	vector<double> best_mean_phis;
 	double best_phi_yet;
 	vector<double> mda_lambdas;
+	// the iterations (counted within the mda segment, from 1) that were rejected
+	set<int> mda_rejected;
 	// esmda schedule segment: the schedule is built over mda_seg_len iterations starting at
 	// iteration mda_seg_start.  the defaults (start 1, length noptmax) are the whole run, which
 	// is what every run without ies_reinflate_solver gets

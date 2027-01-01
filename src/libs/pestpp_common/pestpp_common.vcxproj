@@ -72,6 +72,7 @@
     <ClCompile Include="eigen_tools.cpp" />
     <ClCompile Include="Ensemble.cpp" />
     <ClCompile Include="EnifGraph.cpp" />
+    <ClCompile Include="MahaPdc.cpp" />
     <ClCompile Include="EnsembleMethodUtils.cpp" />
     <ClCompile Include="EnsembleSmoother.cpp" />
     <ClCompile Include="FileManager.cpp" />

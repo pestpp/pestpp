@@ -245,10 +245,38 @@ def basic_sqp_direction_test():
         # check if obj progresses in the right direction
         obj0 = _read_base_obj(m_d, base, 0)
         obj_final = _read_base_obj(m_d, base, noptmax_val)
+
+        # the run has to do every iteration. a maximise run used to be able to stop after the
+        # first one (the "phi is zero" test fired on any objective below zero, and "best phi"
+        # was always the lowest value), so "did not get worse" was not much of a check
+        phi_df = pd.read_csv(os.path.join(m_d, base + ".phi_viol.summary.csv"))
+        phis = phi_df["phi"].values
+        assert len(phis) == noptmax_val + 1, "direction='{0}': {1} iterations recorded, expected {2}: {3}".format(
+            direction, len(phis) - 1, noptmax_val, phis)
+        assert (phi_df["violation"].values == 0.0).all(), "direction='{0}': a best solution violates a constraint: {1}".format(
+            direction, phi_df["violation"].values)
+        assert abs(phis[0] - obj0) < 1.0e-6 * max(1.0, abs(obj0)) and abs(phis[-1] - obj_final) < 1.0e-6 * max(1.0, abs(obj_final)), \
+            "direction='{0}': the phi summary ({1}, {2}) and the base rei files ({3}, {4}) disagree".format(
+                direction, phis[0], phis[-1], obj0, obj_final)
+        steps = np.diff(phis)
         if direction == "min":
-            assert obj_final <= obj0 + 1e-6, "min run did not decrease obj: iter0={0:.6g}, iter{1}={2:.6g}".format(obj0, noptmax_val, obj_final)
+            # 260 -> 88 -> 10 here: never up, and well down by the end
+            assert (steps <= 1.0e-6).all(), "min run: the best obj went up at some iteration: {0}".format(phis)
+            assert obj_final < 0.25 * obj0, "min run did not get the obj below a quarter of its start: iter0={0:.6g}, iter{1}={2:.6g}".format(
+                obj0, noptmax_val, obj_final)
         else:
-            assert obj_final >= obj0 - 1e-6, "max run did not increase obj: iter0={0:.6g}, iter{1}={2:.6g}".format(obj0, noptmax_val, obj_final)
+            # 260 -> 4958 here (a corner of the bounds): never down, and well up by the end
+            assert (steps >= -1.0e-6).all(), "max run: the best obj went down at some iteration: {0}".format(phis)
+            assert obj_final > 5.0 * obj0, "max run did not get the obj above 5 times its start: iter0={0:.6g}, iter{1}={2:.6g}".format(
+                obj0, noptmax_val, obj_final)
+            # rosenbrock has no highest point inside the bounds, so a maximise run that is
+            # working ends on them
+            final_par = pyemu.pst_utils.read_parfile(par_path)
+            dv = pst.parameter_data.loc[pst.adj_par_names, :]
+            at_bound = [(abs(final_par.loc[p, "parval1"] - dv.loc[p, "parlbnd"]) < 1.0e-6) or
+                        (abs(final_par.loc[p, "parval1"] - dv.loc[p, "parubnd"]) < 1.0e-6) for p in pst.adj_par_names]
+            assert any(at_bound), "max run: no dec var ended on a bound: {0}".format(
+                final_par.loc[pst.adj_par_names, "parval1"].to_dict())
 
     #check if pars changed
     common = [p for p in base_pars["min"].index if p in base_pars["max"].index]

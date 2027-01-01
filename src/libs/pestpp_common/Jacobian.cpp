@@ -614,7 +614,7 @@ std::vector<Eigen::Triplet<double> >  Jacobian::calc_derivative(const string &nu
 				std::sort(sen_vec.begin(), sen_vec.end(), [](double a, double b) {
 					return std::abs(a) < std::abs(b);});
 				if (abs(sen_vec.back()) >= splitthresh &&
-					abs(sen_vec.back() - sen_vec.front()) / sen_vec.front() > splitreldiff )
+					abs(sen_vec.back() - sen_vec.front()) > splitreldiff * abs(sen_vec.front()))
 				{
 					success = true;
 					if (sen_vec.front() != 0)
@@ -701,7 +701,7 @@ bool Jacobian::forward_diff(const string &par_name, const Parameters &numeric_pa
 	bool out_of_bound_backward;
 	string tmp_name;
 
-	double incr = derivative_inc(par_name, group_info, numeric_parameters.get_rec(par_name), false);
+	double incr = derivative_inc(par_name, group_info, numeric_parameters.get_rec(par_name), false, &numeric_parameters);
 	// try forward derivative
 	// perturb numeric paramateres
 	Parameters numeric_derivative_pars(numeric_parameters);
@@ -731,7 +731,7 @@ bool Jacobian::central_diff(const string &par_name, const Parameters &pest_param
 	Parameters numeric_dir_pars;
 	string tmp_name;
 
-	double incr = derivative_inc(par_name, group_info, pest_parameters.get_rec(par_name), true);
+	double incr = derivative_inc(par_name, group_info, pest_parameters.get_rec(par_name), true, &pest_parameters);
 	// try backward difference
 	numeric_dir_pars = pest_parameters;
 	new_par = numeric_dir_pars[par_name] -= incr;
@@ -814,7 +814,7 @@ bool Jacobian::out_of_bounds(const Parameters &ctl_parameters,
  *
  * @return Description.
  */
-double Jacobian::derivative_inc(const string &name, const ParameterGroupInfo &group_info, double cur_par_value, bool central)
+double Jacobian::derivative_inc(const string &name, const ParameterGroupInfo &group_info, double cur_par_value, bool central, const Parameters* pars)
 {
 	ParameterGroupRec g_rec;
 	double incr = 0.0;
@@ -825,6 +825,17 @@ double Jacobian::derivative_inc(const string &name, const ParameterGroupInfo &gr
 		incr = g_rec.derinc;}
 	else if (g_rec.inctyp == "RELATIVE") {
 		incr =  g_rec.derinc * abs(cur_par_value);
+	}
+	else if (g_rec.inctyp == "REL_TO_MAX") {
+		// derinc times the largest absolute value of the pars in this group
+		const Parameters& group_pars = (pars != nullptr) ? *pars : base_numeric_parameters;
+		double mx = abs(cur_par_value);
+		for (const auto& p : group_pars)
+		{
+			if (group_info.get_group_name(p.first) == g_rec.name)
+				mx = max(mx, abs(p.second));
+		}
+		incr = g_rec.derinc * mx;
 	}
 	// apply derincmul for central derivatives
 	if (central) {

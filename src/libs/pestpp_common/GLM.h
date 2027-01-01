@@ -127,7 +127,9 @@ public:
 	/// position between iterations.
 	const Parameters& get_current_parameters() const { return cur_run.get_ctl_pars(); }
 	const Parameters& get_optimum_parameters() const { return optimum_run.get_ctl_pars(); }
-	void set_current_parameters(const Parameters& pars) { cur_run.set_ctl_parameters(pars); }
+	/// Moving the pars also marks the old outputs stale, so the next jacobian re-makes its
+	/// base run instead of working against outputs that belong to the previous pars.
+	void set_current_parameters(const Parameters& pars) { cur_run.set_ctl_parameters(pars); cur_run.set_obs_invalid(); }
 	int get_iteration_number() { return termination_ctl.get_iteration_number(); }
 
 private:

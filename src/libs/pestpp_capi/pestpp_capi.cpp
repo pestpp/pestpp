@@ -1604,6 +1604,8 @@ pestpp_status pestpp_create(const pestpp_create_options* opts, pestpp_handle* ou
                 opt.get_panther_ping_interval_secs()));
             // hmac signing of panther messages - a no-op when panther_secret is not set
             dynamic_cast<RunManagerPanther*>(s->run_manager.get())->set_panther_secret(opt.get_panther_secret());
+            dynamic_cast<RunManagerPanther*>(s->run_manager.get())->set_recv_timeout_secs(opt.get_panther_recv_timeout_secs());
+            dynamic_cast<RunManagerPanther*>(s->run_manager.get())->set_max_missed_pings(opt.get_panther_max_missed_pings());
             // not a constructor argument, so it needs the setter - the same call all seven
             // executables make. without it the option is read and reported but never reaches
             // the run manager, which then screens on its own default no matter what the control
@@ -4180,6 +4182,8 @@ struct PestppGp
 {
     unsigned int magic = PESTPP_GP_MAGIC;   // must stay the first member
     GP gp;
+    bool sep = false;   // true: the model is gps (one lengthscale per input), not gp
+    GPSep gps;
     string last_error;
 };
 
@@ -4283,10 +4287,19 @@ extern "C" {
 pestpp_status pestpp_gp_create(const double* X, int n, int m, const double* Z, int kernel,
                                double d, double g, int verb, pestpp_gp_handle* out)
 {
+    return pestpp_gp_create_bounded(X, n, m, Z, kernel, d, g, 0.0, 0.0, verb, out);
+}
+
+pestpp_status pestpp_gp_create_bounded(const double* X, int n, int m, const double* Z, int kernel,
+                                       double d, double g, double d_min, double d_max, int verb,
+                                       pestpp_gp_handle* out)
+{
     CAPI_GLOBAL_BEGIN()
         if (out == nullptr)
             bad_arg("pestpp_gp_create needs an out-param for the handle");
         *out = nullptr;
+        gp_check_hyper(d_min, "the lengthscale lower bound d_min");
+        gp_check_hyper(d_max, "the lengthscale upper bound d_max");
         Eigen::MatrixXd Xm = gp_copy_in(X, n, m, "X");
         Eigen::VectorXd Zv = gp_copy_in(Z, n, 1, "Z").col(0);
         GPKernel k = gp_kernel_from_enum(kernel);
@@ -4295,7 +4308,7 @@ pestpp_status pestpp_gp_create(const double* X, int n, int m, const double* Z, i
 
         // exactly laGPy's buildGP(): priors and bounds from the data, start there, then
         // estimate whichever hyper-parameters were asked for
-        GPPrior dp = GPutils::darg(d, Xm, k);
+        GPPrior dp = GPutils::darg(d, Xm, k, 1000, d_min, d_max);
         GPPrior gp_ = GPutils::garg(g, Zv);
         unique_ptr<PestppGp> h(new PestppGp());
         h->gp.build(Xm, Zv, dp.start, gp_.start, k);
@@ -4324,6 +4337,17 @@ pestpp_status pestpp_gp_get_info(pestpp_gp_handle gp, int* n, int* m, int* kerne
                                  double* g, double* phi)
 {
     CAPI_GP_BEGIN(gp)
+        if (s->sep)
+        {
+            if (n != nullptr)      *n = s->gps.get_n();
+            if (m != nullptr)      *m = s->gps.get_m();
+            if (kernel != nullptr) *kernel = gp_kernel_to_enum(s->gps.get_kernel());
+            // one number for a vector: the geometric mean. pestpp_gp_sep_get_d() has them all
+            if (d != nullptr)      *d = exp(s->gps.get_d().array().log().mean());
+            if (g != nullptr)      *g = s->gps.get_g();
+            if (phi != nullptr)    *phi = s->gps.get_phi();
+            return PESTPP_OK;
+        }
         if (n != nullptr)      *n = s->gp.get_n();
         if (m != nullptr)      *m = s->gp.get_m();
         if (kernel != nullptr) *kernel = gp_kernel_to_enum(s->gp.get_kernel());
@@ -4340,14 +4364,19 @@ pestpp_status pestpp_gp_predict(pestpp_gp_handle gp, const double* Xref, int nre
     CAPI_GP_BEGIN(gp)
         if ((mean == nullptr) || (s2 == nullptr))
             bad_arg("pestpp_gp_predict needs mean and s2 buffers");
-        if (m != s->gp.get_m())
+        int m_fit = s->sep ? s->gps.get_m() : s->gp.get_m();
+        if (m != m_fit)
             bad_arg("prediction points have " + to_string(m) + " dimensions but the GP was fitted "
-                    "on " + to_string(s->gp.get_m()));
+                    "on " + to_string(m_fit));
         Eigen::MatrixXd Xr = gp_copy_in(Xref, nref, m, "Xref");
         Eigen::VectorXd mv, sv;
         Eigen::MatrixXd dm, ds;
-        s->gp.predict_lite(Xr, mv, sv, (dmean != nullptr) ? &dm : nullptr,
+        if (s->sep)
+            s->gps.predict(Xr, mv, sv, (dmean != nullptr) ? &dm : nullptr,
                            (ds2 != nullptr) ? &ds : nullptr);
+        else
+            s->gp.predict_lite(Xr, mv, sv, (dmean != nullptr) ? &dm : nullptr,
+                               (ds2 != nullptr) ? &ds : nullptr);
         gp_copy_out(mv, mean);
         gp_copy_out(sv, s2);
         if (dmean != nullptr) gp_copy_out(dm, dmean);
@@ -4374,6 +4403,109 @@ pestpp_status pestpp_gp_get_last_error(pestpp_gp_handle gp, char* buf, int buf_l
         buf[i] = msg[i];
     buf[msg.size()] = '\0';
     return PESTPP_OK;
+}
+
+pestpp_status pestpp_gp_sep_create(const double* X, int n, int m, const double* Z, int kernel,
+                                   const double* d, double g, const int* categorical, int prior,
+                                   double shrink, double d_min, double d_max,
+                                   const double* d_start, int max_iter, int verb,
+                                   pestpp_gp_handle* out)
+{
+    CAPI_GLOBAL_BEGIN()
+        if (out == nullptr)
+            bad_arg("pestpp_gp_sep_create needs an out-param for the handle");
+        *out = nullptr;
+        Eigen::MatrixXd Xm = gp_copy_in(X, n, m, "X");
+        Eigen::VectorXd Zv = gp_copy_in(Z, n, 1, "Z").col(0);
+        GPKernel k = gp_kernel_from_enum(kernel);
+        gp_check_hyper(g, "the nugget g");
+        Eigen::VectorXd dv, ds;
+        if (d != nullptr)
+        {
+            dv = gp_copy_in(d, m, 1, "d").col(0);
+            if ((dv.array() <= 0.0).any())
+                bad_arg("fixed lengthscales must all be > 0; pass d=NULL to estimate them");
+        }
+        if (d_start != nullptr)
+        {
+            ds = gp_copy_in(d_start, m, 1, "d_start").col(0);
+            if ((ds.array() <= 0.0).any())
+                bad_arg("starting lengthscales must all be > 0");
+        }
+        vector<int> cat;
+        if (categorical != nullptr)
+            cat.assign(categorical, categorical + m);
+        GPSepOptions opts;
+        switch (prior)
+        {
+        case PESTPP_GP_PRIOR_NONE:   opts.prior = GPSepPrior::None; break;
+        case PESTPP_GP_PRIOR_GAMMA:  opts.prior = GPSepPrior::Gamma; break;
+        case PESTPP_GP_PRIOR_SHRINK: opts.prior = GPSepPrior::Shrink; break;
+        default:
+            bad_arg("unknown lengthscale prior " + to_string(prior) +
+                    "; expected a pestpp_gp_sep_prior value (0-2)");
+        }
+        if (!std::isfinite(shrink) || (shrink < 0.0))
+            bad_arg("the shrink strength must be finite and >= 0");
+        if (!std::isfinite(d_min) || !std::isfinite(d_max))
+            bad_arg("the lengthscale bounds must be finite; use a value <= 0 to take one from the design");
+        if (max_iter < 1)
+            bad_arg("max_iter must be at least 1, got " + to_string(max_iter));
+        opts.shrink = shrink;
+        opts.d_min = d_min;
+        opts.d_max = d_max;
+        opts.max_iter = max_iter;
+        opts.verb = verb;
+
+        unique_ptr<PestppGp> h(new PestppGp());
+        h->sep = true;
+        h->gps.build(Xm, Zv, k, dv, g, cat, opts, ds);
+        *out = h.release();
+        return PESTPP_OK;
+    CAPI_GLOBAL_END()
+}
+
+pestpp_status pestpp_gp_sep_get_d(pestpp_gp_handle gp, double* d, int m)
+{
+    CAPI_GP_BEGIN(gp)
+        if (!s->sep)
+            bad_arg("pestpp_gp_sep_get_d needs a GP made by pestpp_gp_sep_create");
+        if (d == nullptr)
+            bad_arg("pestpp_gp_sep_get_d needs a buffer for the lengthscales");
+        if (m != s->gps.get_m())
+            bad_arg("the lengthscale buffer has " + to_string(m) + " values but the GP has " +
+                    to_string(s->gps.get_m()) + " inputs");
+        const Eigen::VectorXd& dv = s->gps.get_d();
+        for (int j = 0; j < m; j++)
+            d[j] = dv[j];
+        return PESTPP_OK;
+    CAPI_END()
+}
+
+pestpp_status pestpp_gp_sep_get_fit(pestpp_gp_handle gp, int* estimated, int* converged,
+                                    int* n_iter, int* n_eval, double* d_iso, double* g_iso,
+                                    double* llik_iso, double* llik, double* pen_llik,
+                                    double* d_min, double* d_max, int* n_at_min, int* n_at_max)
+{
+    CAPI_GP_BEGIN(gp)
+        if (!s->sep)
+            bad_arg("pestpp_gp_sep_get_fit needs a GP made by pestpp_gp_sep_create");
+        const GPSepFit& f = s->gps.get_fit();
+        if (estimated != nullptr) *estimated = f.estimated ? 1 : 0;
+        if (converged != nullptr) *converged = f.converged ? 1 : 0;
+        if (n_iter != nullptr)    *n_iter = f.n_iter;
+        if (n_eval != nullptr)    *n_eval = f.n_eval;
+        if (d_iso != nullptr)     *d_iso = f.d_iso;
+        if (g_iso != nullptr)     *g_iso = f.g_iso;
+        if (llik_iso != nullptr)  *llik_iso = f.llik_iso;
+        if (llik != nullptr)      *llik = f.llik;
+        if (pen_llik != nullptr)  *pen_llik = f.pen_llik;
+        if (d_min != nullptr)     *d_min = f.d_min;
+        if (d_max != nullptr)     *d_max = f.d_max;
+        if (n_at_min != nullptr)  *n_at_min = f.n_at_min;
+        if (n_at_max != nullptr)  *n_at_max = f.n_at_max;
+        return PESTPP_OK;
+    CAPI_END()
 }
 
 pestpp_status pestpp_gp_local_predict(const double* X, int n, int m, const double* Z,

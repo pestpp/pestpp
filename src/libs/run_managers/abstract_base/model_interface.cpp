@@ -1147,7 +1147,9 @@ string TemplateFile::cast_to_fixed_len_string(int size, double value, string& na
 		{
 			//time for desperate measures:
 			//if the exponent has a leading zero, drop it
-			if (val_str.substr(val_str.size() - 2, 1) == "0")
+			//(only if it really is the leading zero: the char before it is the exponent's sign)
+			if ((val_str.size() > 3) && (val_str.substr(val_str.size() - 2, 1) == "0") &&
+				(val_str.find_first_of("+-", val_str.size() - 3) == val_str.size() - 3))
 			{
 				string t = val_str.substr(0, val_str.size() - 2);
 				val_str = t + val_str.substr(val_str.size() - 1, 1);
@@ -1497,7 +1499,7 @@ unordered_set<string> InstructionFile::parse_and_check()
 					names.emplace(name);
 				}
 			}
-			else if ((first == marker) || (first == 'L') || (first == 'W'))
+			else if ((first == marker) || (first == 'L') || (first == 'W') || (first == 'T'))
             {
 
             }
@@ -1605,10 +1607,19 @@ void InstructionFile::read_output_file(const string& output_filename, Observatio
 			if (token[0] == 'L')
 			{
 				execute_line_advance(token, out_line, f_out);
+				//a line advance fixes the line, so a secondary marker after it is searched for
+				//on this line only.  left true, a missed marker started the instruction line
+				//over: the line advance ran again and a later match was read with no error
+				all_markers_so_far = false;
 			}
 			else if (token[0] == 'W')
 			{
 				execute_whitespace(token, out_line, f_out);
+			}
+			else if (token[0] == 'T')
+			{
+				execute_tab(token, out_line, f_out);
+				all_markers_so_far = false;
 			}
 			else if (token[0] == '[')
 			{
@@ -1619,7 +1630,11 @@ void InstructionFile::read_output_file(const string& output_filename, Observatio
 			}
 			else if (token[0] == '!')
 			{
-				lhs = execute_free(token, out_line, f_out);
+				//a secondary marker straight after a free obs also ends the number
+				string next_marker;
+				if ((itoken + 1 < tokens.size()) && (tokens[itoken + 1][0] == marker) && (tokens[itoken + 1].size() > 2))
+					next_marker = tokens[itoken + 1].substr(1, tokens[itoken + 1].size() - 2);
+				lhs = execute_free(token, out_line, f_out, next_marker);
 				if (lhs.first != "DUM")
 					obs.insert(lhs.first, lhs.second);
 				all_markers_so_far = false;
@@ -1991,10 +2006,10 @@ pair<string, double> InstructionFile::execute_fixed(const string& token, string&
 	{
 		throw_ins_error("error converting '" + temp + "' to double on output line '" + last_out_line + "' for fixed instruction: '" + token + "': " + why, ins_line_num, out_line_num);
 	}
-	int pos = line.find(temp);
-	if (pos == string::npos)
-		throw_ins_error("internal error: string t: '"+temp+"' not found in line: '"+line+"'",ins_line_num,out_line_num);
-	line = line.substr(pos + temp.size());
+	//the cursor goes to the end of the columns that were read.  looking for the text of the
+	//number in what is left of the line can land on an earlier copy of the same text
+	size_t after = info.second.first + temp.size();
+	line = (after < last_out_line.size()) ? last_out_line.substr(after) : string();
 	
 	return pair<string, double>(info.first,value);
 }
@@ -2027,17 +2042,22 @@ pair<string, double> InstructionFile::execute_semi(const string& token, string& 
 		throw_ins_error("EOL encountered when looking for non-whitespace char in semi-fixed instruction '" + token + "' on line: '" + line + "'",ins_line_num,out_line_num);
 	if (pos > info.second.second)
 		throw_ins_error("no non-whitespace char found before end index in semi-fixed instruction '" + token + "' on line: '" + line + "'", ins_line_num,out_line_num);
-	pest_utils::tokenize(last_out_line.substr(pos), tokens);
-	temp = tokens[0];
+	//the number is everything around that char, out to a delimiter on either side
+	string delims = ", \t\n\r" + additional_delimiters;
+	size_t start = pos;
+	while ((start > 0) && (delims.find(last_out_line[start - 1]) == string::npos))
+		start--;
+	size_t end = last_out_line.find_first_of(delims, pos);
+	if (end == string::npos)
+		end = last_out_line.size();
+	temp = last_out_line.substr(start, end - start);
 	string why;
 	if ((!try_parse_double(temp, value, why)) && (info.first != "DUM"))
 	{
 		throw_ins_error("error converting '" + temp + "' to double on output line '" + last_out_line + "' for semi-fixed instruction: '" + token + "': " + why, ins_line_num, out_line_num);
 	}
-	pos = line.find(temp);
-	if (pos == string::npos)
-		throw_ins_error("internal error: temp '" + temp + "' not found in line: '" + line + "'", ins_line_num, out_line_num);
-	line = line.substr(pos + temp.size());
+	//the cursor goes to the end of the number that was read
+	line = last_out_line.substr(end);
 	return pair<string, double>(info.first,value);
 }
 
@@ -2052,7 +2072,7 @@ pair<string, double> InstructionFile::execute_semi(const string& token, string& 
  *
  * @return Description.
  */
-pair<string, double> InstructionFile::execute_free(const string& token, string& line, ifstream& f_out)
+pair<string, double> InstructionFile::execute_free(const string& token, string& line, ifstream& f_out, const string& next_marker)
 {
 	int tsize = line.size() / 20;
 	if (tsize > 50)
@@ -2063,6 +2083,13 @@ pair<string, double> InstructionFile::execute_free(const string& token, string& 
 	tokenize(line, tokens,", \t\n\r" + additional_delimiters,true,1) ; //include the comma in the delimiters here
 	if (tokens.size() == 0)
 		throw_ins_error("error tokenizing output line ('"+last_out_line+"') for free instruction '"+token+"' on line: " +last_ins_line, ins_line_num, out_line_num);
+	//the number also ends at the first char of the secondary marker that follows it
+	if (next_marker.size() > 0)
+	{
+		size_t mpos = tokens[0].find(next_marker);
+		if ((mpos != string::npos) && (mpos > 0))
+			tokens[0] = tokens[0].substr(0, mpos);
+	}
 	double value = 1.0e+30;
 	string why;
 	if ((!try_parse_double(tokens[0], value, why)) && (name != "DUM"))
@@ -2215,6 +2242,38 @@ void InstructionFile::execute_whitespace(const string& token, string& line, ifst
 	line = line.substr(pos);
 }
 
+
+/**
+ * @brief Execute tab: tn puts the cursor on column n of the output line.
+ *
+ * @param token the tab instruction
+ * @param line what is left of the output line
+ * @param f_out the model output file
+ */
+void InstructionFile::execute_tab(const string& token, string& line, ifstream& f_out)
+{
+	int num = 0;
+	try
+	{
+		size_t used = 0;
+		num = stoi(token.substr(1), &used);
+		if (used != token.size() - 1)
+			num = 0;
+	}
+	catch (...)
+	{
+		num = 0;
+	}
+	if (num < 1)
+		throw_ins_error("tab instruction error: column must be an integer greater or equal to 1, not '" + token.substr(1) + "'", ins_line_num, out_line_num);
+	if (num > last_out_line.size())
+		throw_ins_error("tab instruction '" + token + "' is past the end of the output line", ins_line_num, out_line_num);
+	//the cursor only moves to the right
+	if (num < last_out_line.size() - line.size())
+		throw_ins_error("tab instruction '" + token + "' would move the cursor backwards on the output line", ins_line_num, out_line_num);
+	//the cursor sits on column num, what comes next starts after it
+	line = last_out_line.substr(num);
+}
 
 /**
  * @brief Execute line advance.

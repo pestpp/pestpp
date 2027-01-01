@@ -358,17 +358,7 @@ void OperSys::chdir(const char *str)
  */
 bool OperSys::double_is_invalid(double x)
 {
-	bool test = false;
-#if defined __INTEL_COMPILER && defined __APPLE__
-    test = (isnan(x) || isinf(x));
-#endif
-#if defined __INTEL_COMPILER && defined OS_LINUX && !defined __APPLE__
-     test = (::isnan(x) || ::isinf(x));
-#endif
-#if defined OS_WIN
-     test = (std::isnan(x) || !std::isfinite(x));
-#endif
-	return test;
+	return !std::isfinite(x);
 }
 
 

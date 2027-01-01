@@ -687,8 +687,9 @@ void SVDSolver::calc_lambda_upgrade_vec_JtQJ(const Jacobian &jacobian, const QSq
 			prior_inv.inv_ip();
 			
 			
-			//form the regularized normal matrix
-			Eigen::MatrixXd lamb = (Eigen::MatrixXd::Ones(JtQJ.rows(), JtQJ.cols()) * (lambda + 1.0));
+			//form the regularized normal matrix: JtQJ + Cp^-1 + lambda I.  lambda goes on the
+			//diagonal only (it was a matrix of ones times lambda+1, which coupled every par)
+			Eigen::MatrixXd lamb = (Eigen::MatrixXd::Identity(JtQJ.rows(), JtQJ.cols()) * lambda);
 			
 			lamb = lamb + prior_inv.e_ptr()->toDense();
 			for (int i = 0; i < numeric_par_names.size(); i++)
@@ -706,14 +707,17 @@ void SVDSolver::calc_lambda_upgrade_vec_JtQJ(const Jacobian &jacobian, const QSq
 			Parameters initial_numeric_pars = par_transform.ctl2numeric_cp(pest_scenario.get_ctl_parameters());
 			Eigen::VectorXd reg_innovation = *prior_inv.e_ptr() * (base_numeric_pars.get_data_eigen_vec(numeric_par_names) -
 				initial_numeric_pars.get_data_eigen_vec(numeric_par_names));
-			innovation = innovation + reg_innovation;
+			//the prior pulls p back toward p0, so its term is taken away: JtQr - Cp^-1 (p - p0)
+			innovation = innovation - reg_innovation;
 		}
 
 		performance_log->log_event("commencing SVD factorization - using identity lambda scaling");
 		svd_package->solve_ip(JtQJ, Sigma, U, Vt, Sigma_trunc);
 		performance_log->log_event("SVD factorization complete");
-		//Only add lambda to singular values above the threshhold
-		Sigma = Sigma.array() + (Sigma.cwiseProduct(Sigma).array() * lambda).sqrt();
+		//Only add lambda to singular values above the threshhold.  the prior form already has
+		//lambda in its normal matrix, so it is not added again here
+		if (pest_scenario.get_pestpp_options().get_glm_normal_form() == PestppOptions::GLMNormalForm::IDENT)
+			Sigma = Sigma.array() + lambda;
 		output_file_writer.write_svd(Sigma, Vt, lambda, prev_frozen_active_ctl_pars, Sigma_trunc);
 		VectorXd Sigma_inv = Sigma.array().inverse();
 
@@ -1393,6 +1397,17 @@ ModelRun SVDSolver::iteration_upgrd(RunManagerAbstract &run_manager, Termination
 			}
 			par_transform.model2ctl_ip(tmp_pars);
 			base_run.update_ctl(tmp_pars, tmp_obs);
+		}
+		// the rnu file holds the base run (id 0), the lambda runs, then any glm_iter_mc
+		// realisation runs.  only the lambda runs have a frozen parameter set in the fpr file
+		num_lamb_runs = 1;
+		{
+			ifstream& fin = file_manager.open_ifile_ext("fpr");
+			string line;
+			while (getline(fin, line))
+				if (line.find("frozen_parameter_set_end") == 0)
+					++num_lamb_runs;
+			file_manager.close_file("fpr");
 		}
 	}
 	else

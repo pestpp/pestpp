@@ -110,9 +110,12 @@ void EnifGraph::from_file(const string& filename, const vector<string>& par_name
 			orig_of_pos[P.indices()(i)] = i;
 	}
 
-	//L is lower triangular in elimination space: a non-zero at (row, col) with
-	//row > col says the node at position 'row' is regressed on the node at
-	//position 'col'.  carry that back to parameter indices.
+	//L is lower triangular in elimination space, P A P^T = L L^T.  x^T A x is the sum over the
+	//columns of (L[:,col]^T x)^2, so column 'col' is the node at position 'col' given the
+	//LATER nodes in that column: a non-zero at (row, col) with row > col says the node at
+	//position 'col' is regressed on the node at position 'row'.  (the row pattern is the
+	//wrong set: on a star with the centre last it regresses the centre on the leaves and the
+	//leaves on nothing.)  carry that back to parameter indices.
 	solve_order = orig_of_pos;
 	pred_sets.assign(p, vector<int>());
 	int lnnz = 0;
@@ -122,7 +125,7 @@ void EnifGraph::from_file(const string& filename, const vector<string>& par_name
 			int r = (int)it.row(), cc = (int)it.col();
 			lnnz++;
 			if (r > cc)
-				pred_sets[orig_of_pos[r]].push_back(orig_of_pos[cc]);
+				pred_sets[orig_of_pos[cc]].push_back(orig_of_pos[r]);
 		}
 	fill_edges = (lnnz - p) - (nnz_offdiag / 2);
 

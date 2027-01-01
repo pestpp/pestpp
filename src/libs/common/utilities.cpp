@@ -28,6 +28,7 @@
 
 
 
+#include <limits>
 #include "utilities.h"
 #include "system_variables.h"
 
@@ -957,11 +958,11 @@ bool parse_string_arg_to_bool(string arg)
 	}
 	else
 	{
-		bool barg;
-		transform(arg.begin(), arg.end(), arg.begin(), ::tolower);
-		istringstream is(arg);
-		is >> boolalpha >> barg;
-		return barg;
+		if ((arg == "T") || (arg == "TRUE"))
+			return true;
+		if ((arg == "F") || (arg == "FALSE"))
+			return false;
+		throw runtime_error("parse_string_arg_to_bool() error: '" + arg + "' is not one of true, false, t, f or an integer");
 	}
 }
 
@@ -1531,7 +1532,9 @@ void save_binary(const string &filename, const vector<string> &row_names, const 
 		
 	//mx_rlen = max_element(row_names.begin(), row_names.end()) - row_names.begin();
 	//mx_clen = max_element(col_names.begin(), col_names.end()) - col_names.begin();
-	if ((mx_rlen > 20) || (mx_clen > 12))
+	// the old format also can't hold a matrix with nrow * ncol > 2^31 - 1
+	bool too_big = (double)row_names.size() * (double)col_names.size() > (double)std::numeric_limits<int>::max();
+	if ((mx_rlen > 20) || (mx_clen > 12) || (too_big))
 		save_binary_extfmt(filename, row_names, col_names, matrix);
 	else
 		save_binary_orgfmt(filename, row_names, col_names, matrix);
@@ -1710,6 +1713,9 @@ void prep_save_dense_binary(ofstream& out,const vector<string>& col_names)
 
 void save_binary_orgfmt(const string &filename, const vector<string> &row_names, const vector<string> &col_names, const Eigen::SparseMatrix<double> &matrix)
 {
+	// each entry's position is stored as one 4 byte integer, row + 1 + col * nrow
+	if ((double)row_names.size() * (double)col_names.size() > (double)std::numeric_limits<int>::max())
+		throw runtime_error("save_binary_orgfmt() error: matrix is too big for this format (nrow * ncol > 2^31 - 1), use the extended format");
 	ofstream jout(filename, ios::out | ios::binary);
 	int n_par = col_names.size();
 	int n_obs_and_pi = row_names.size();
@@ -2593,6 +2599,16 @@ void CmdLine::startup_report(std::ostream &s, string start_string) {
 }
 
 // end of namespace pest_utils
+}
+
+void pest_utils::report_fatal_error(const std::string& rec_filename, const std::string& what)
+{
+	cout << "Error condition prevents further execution: " << endl << what << endl;
+	if (rec_filename.size() == 0)
+		return;
+	ofstream frec(rec_filename, ios::app);
+	if (frec.good())
+		frec << endl << "Error condition prevents further execution: " << endl << what << endl;
 }
 
 bool pest_utils::run_command(const std::string& cmd_string,

@@ -71,7 +71,6 @@ static string extract_info_token(const string& info_txt, const string& key)
 }
 
 const int RunManagerPanther::BACKLOG = 1000;
-const int RunManagerPanther::MAX_FAILED_PINGS = 60;
 const int RunManagerPanther::N_PINGS_UNRESPONSIVE = 3;
 const int RunManagerPanther::MAX_PING_INTERVAL_SECS = 120;				// Ping each agent at least once every 2 minutes
 const int RunManagerPanther::MAX_CONCURRENT_RUNS_LOWER_LIMIT = 1;
@@ -612,7 +611,8 @@ void RunManagerPanther::initialize(const Parameters &model_pars, const Observati
  */
 void RunManagerPanther::initialize_restart(const std::string &_filename)
 {
-	file_stor.init_restart(_filename);
+	// the base class also opens the failed runs file (and the all runs file)
+	RunManagerAbstract::initialize_restart(_filename);
 	free_memory();
 	vector<int> waiting_run_id_vec = get_outstanding_run_ids();
 	for (int &id : waiting_run_id_vec)
@@ -794,6 +794,10 @@ void RunManagerPanther::begin_batch()
 	// that called in - which is what makes the partial-results path single-threaded.
 	pause_idle();
 	batch_open = true;
+	// a STOP_BATCH from the observer ends the batch it was given in.  left set, the next
+	// batch's scheduling loop broke before listening, so through the api run_slice() never
+	// read an agent result and the batch loop spun forever
+	progress_stop_requested = false;
 	stringstream ss;
 	model_runs_done = 0;
 	model_runs_failed = 0;
@@ -1469,25 +1473,25 @@ bool RunManagerPanther::ping(int i_sock)
 	}
 
 	string sock_hostname = agent_info_iter->get_hostname();
-	fd_set read_fds = master;
-	//if the agent hasn't communicated since the last ping request
-	if ((!FD_ISSET(i_sock, &read_fds)) && agent_info_iter->get_ping())
-	{
-		int fails = agent_info_iter->add_failed_ping();
-		report("failed to receive ping response from agent: " + sock_hostname + "$" + agent_info_iter->get_work_dir(), false);
-		if (fails >= MAX_FAILED_PINGS)
-		{
-			ping_sent = true;
-			report("max failed ping communications since last successful run form agent:" + sock_hostname + "$" + agent_info_iter->get_work_dir() + "  -> terminating", true);
-			close_agent(i_sock);
-			return ping_sent;
-		}
-	}
 	//check if it is time to ping again...
 	double duration = (double)agent_info_iter->seconds_since_last_ping_time();
 	double ping_time = min(double(MAX_PING_INTERVAL_SECS), max(double(min_ping_interval_secs), agent_info_iter->get_runtime_sec()));
 	if (duration >= ping_time)
 	{
+		// listen() clears the ping flag when anything comes in from the agent, so if it is
+		// still set the agent has said nothing since the last ping: a missed ping
+		if (agent_info_iter->get_ping())
+		{
+			int fails = agent_info_iter->add_failed_ping();
+			report("failed to receive ping response from agent: " + sock_hostname + "$" + agent_info_iter->get_work_dir(), false);
+			if (fails >= max_missed_pings)
+			{
+				ping_sent = true;
+				report("max missed pings in a row from agent:" + sock_hostname + "$" + agent_info_iter->get_work_dir() + "  -> terminating", true);
+				close_agent(i_sock);
+				return ping_sent;
+			}
+		}
 		ping_sent = true;
 		const char* data = "\0";
 
@@ -1498,9 +1502,9 @@ bool RunManagerPanther::ping(int i_sock)
 		{
 			int fails = agent_info_iter->add_failed_ping();
 			report("failed to send ping request to agent:" + sock_hostname + "$" + agent_info_iter->get_work_dir() + ": " + err.second, false);
-			if (fails >= MAX_FAILED_PINGS)
+			if (fails >= max_missed_pings)
 			{
-				report("max failed ping communications since last successful run for agent:" + sock_hostname + "$" + agent_info_iter->get_work_dir() + "  -> terminating", true);
+				report("max failed ping sends in a row to agent:" + sock_hostname + "$" + agent_info_iter->get_work_dir() + "  -> terminating", true);
 				close_agent(i_sock);
 				return ping_sent;
 			}
@@ -1558,16 +1562,22 @@ bool RunManagerPanther::listen(pest_utils::thread_flag* terminate/* = nullptr*/,
 				addr_len = sizeof remote_addr;
 				newfd = w_accept(listener,(struct sockaddr *)&remote_addr, &addr_len);
 				if (newfd == -1) {}
-				else if (hmac_on)
-				{
-					// with panther_secret set, an agent only gets a record once it has proved it
-					// holds the secret. the opening message goes out now and the reply is read
-					// below as it arrives - waiting for it here would stop the whole master
-					start_handshake(newfd);
-				}
 				else
 				{
-					add_agent(newfd);
+					// panther_recv_timeout_secs: a host that dies part way through a message
+					// cannot stop the master
+					w_set_recv_timeout(newfd, recv_timeout_secs);
+					if (hmac_on)
+					{
+						// with panther_secret set, an agent only gets a record once it has proved it
+						// holds the secret. the opening message goes out now and the reply is read
+						// below as it arrives - waiting for it here would stop the whole master
+						start_handshake(newfd);
+					}
+					else
+					{
+						add_agent(newfd);
+					}
 				}
 			}
 			else if (pending_handshakes.find(i) != pending_handshakes.end())
@@ -2359,7 +2369,10 @@ void RunManagerPanther::process_message(int i_sock, bool on_idle_thread/* = fals
 			report("received corrupt message from agent:" + host_name + "$" + agent_info_iter->get_work_dir() + " error:" + err.second, false);
 		}
 		else if (err.first < 0) {
-			report("receive failed from agent:" + host_name + "$" + agent_info_iter->get_work_dir() + " error:" + err.second, false);
+			string why = "receive failed from agent:" + host_name + "$" + agent_info_iter->get_work_dir() + " error:" + err.second;
+			if (recv_timeout_secs > 0)
+				why += " (or nothing more arrived for panther_recv_timeout_secs = " + to_string(recv_timeout_secs) + " s)";
+			report(why, false);
 		}
 		else {
 			report("lost connection to agent:" + host_name + "$" + agent_info_iter->get_work_dir() + " error:" + err.second, false);
@@ -2473,7 +2486,8 @@ void RunManagerPanther::process_message(int i_sock, bool on_idle_thread/* = fals
 	}
 	else if ( (net_pack.get_type() == NetPackage::PackType::RUN_FINISHED
 		|| net_pack.get_type() == NetPackage::PackType::RUN_FAILED
-		|| net_pack.get_type() == NetPackage::PackType::RUN_KILLED)
+		|| net_pack.get_type() == NetPackage::PackType::RUN_KILLED
+		|| net_pack.get_type() == NetPackage::PackType::PARTIAL_OBS)
 			&& net_pack.get_group_id() != cur_group_id)
 	{
 		// this is an old run that did not finish on time
@@ -3424,6 +3438,16 @@ RunManagerPanther::OverdueDecision RunManagerPanther::decide_overdue(double dura
  *
  * @return Description.
  */
+void RunManagerPanther::set_recv_timeout_secs(int secs)
+{
+	ScopedIdlePause idle_guard(*this);
+	recv_timeout_secs = max(0, secs);
+	for (auto& i : socket_to_iter_map)
+		w_set_recv_timeout(i.first, recv_timeout_secs);
+	for (auto& i : pending_handshakes)
+		w_set_recv_timeout(i.first, recv_timeout_secs);
+}
+
 void RunManagerPanther::set_panther_secret(const string& secret)
 {
 	if (secret.empty())

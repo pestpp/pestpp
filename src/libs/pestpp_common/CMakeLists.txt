@@ -8,6 +8,7 @@ add_library(pestpp_com
   Ensemble.cpp
   EnsembleMethodUtils.cpp
   EnifGraph.cpp
+  MahaPdc.cpp
   EnsembleSmoother.cpp
   FileManager.cpp
   GLM.cpp

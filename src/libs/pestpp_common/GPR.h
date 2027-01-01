@@ -15,6 +15,8 @@
 		  Learning Cohn (ALC) greedy design selection
 		- optional analytic gradients of the predictive mean and variance with
 		  respect to the prediction-point coordinates
+		- a full GP with one lengthscale per input and optional category inputs
+		  (GPSep, at the bottom)
 
 	The implementation is intentionally self contained and depends only on
 	Eigen and the C++ standard library so that it can be reused by any tool in
@@ -113,6 +115,7 @@ public:
 	GPKernel get_kernel() const { return kernel; }
 	const Eigen::MatrixXd& get_X() const { return X; }
 	const Eigen::MatrixXd& get_Ki() const { return Ki; }
+	const Eigen::VectorXd& get_KiZ() const { return KiZ; }
 
 private:
 	void refresh();
@@ -156,7 +159,10 @@ public:
 
 	// start, bounds and prior for d, in the units of the kernel (squared distance for the
 	// squared exponential kernel, distance for the others)
-	static GPPrior darg(double d_start, const Eigen::MatrixXd& X, GPKernel kernel, int samp_size = 1000);
+	// d_min and d_max > 0 replace the bounds taken from the design's pairwise distances; the
+	// gamma prior is set from the upper bound in use, as in laGP
+	static GPPrior darg(double d_start, const Eigen::MatrixXd& X, GPKernel kernel, int samp_size = 1000,
+		double d_min = 0.0, double d_max = 0.0);
 	static GPPrior garg(double g_start, const Eigen::VectorXd& Z);
 
 	static vector<int> closest_indices(int start, const Eigen::RowVectorXd& xref, const Eigen::MatrixXd& X, int close, bool sorted_flag);
@@ -204,6 +210,118 @@ public:
 
 private:
 	GPKernel kernel = GPKernel::SquaredExponential;
+};
+
+// how the per-input lengthscales are held back when they are estimated
+enum class GPSepPrior
+{
+	None,   // bounds only
+	Gamma,  // the same gamma prior the single lengthscale gets, on every lengthscale
+	Shrink  // pull the log of every lengthscale toward the log of the single lengthscale fit
+};
+
+GPSepPrior gpr_sep_prior_from_string(const string& s);
+string gpr_sep_prior_to_string(GPSepPrior p);
+
+// settings for estimating per-input lengthscales
+struct GPSepOptions
+{
+	GPSepPrior prior = GPSepPrior::Shrink;
+	double shrink = 1.0;  // strength of the pull for GPSepPrior::Shrink (0 is no pull)
+	double d_min = 0.0;   // lower bound for every lengthscale; <= 0 means take it from the design
+	double d_max = 0.0;   // upper bound for every lengthscale; <= 0 means take it from the design
+	int max_iter = 200;   // search iterations per pass
+	int verb = 0;
+};
+
+// what the fit did - for judging how stable it was
+struct GPSepFit
+{
+	bool estimated = false; // false when the lengthscales were given
+	bool converged = false;
+	int n_iter = 0;         // search iterations, all passes
+	int n_eval = 0;         // likelihood evaluations, all passes
+	double d_iso = 0.0;     // the single lengthscale fit the search starts from
+	double g_iso = 0.0;
+	double llik_iso = 0.0;  // log likelihood of the single lengthscale fit (no prior)
+	double llik = 0.0;      // log likelihood of the result (no prior)
+	double pen_llik = 0.0;  // the same with the prior - what the search maximized
+	double d_min = 0.0;     // the bounds used
+	double d_max = 0.0;
+	int n_at_min = 0;       // how many lengthscales finished on a bound
+	int n_at_max = 0;
+};
+
+/*
+	a full GP with one lengthscale per input (laGP's "separable" GP), and optional
+	category inputs.
+
+	each input column is divided by its lengthscale and the single-lengthscale GP above
+	is used on the result with d = 1, so the kernels, the prediction and the nugget
+	estimate are the same code.  the lengthscales keep the units of the kernel:
+		squared exponential: k = exp(-sum_j (x_j - x'_j)^2 / d_j)
+		the others:          k(r), r = sqrt(sum_j ((x_j - x'_j) / d_j)^2)
+	so with every d_j equal this is exactly the single-lengthscale GP.
+
+	a category input counts as 0 if two points have the same value and 1 if they
+	dont, whatever the values are.  for a 0/1 input that is what the plain distance
+	already does, so the flag only matters for inputs with more than two levels.
+
+	the lengthscales are estimated by a bounded quasi-newton search on log(d_j),
+	starting from the single-lengthscale fit, taking turns with the nugget.
+*/
+class GPSep
+{
+public:
+	GPSep() {}
+
+	// d_in: empty means estimate; otherwise one value per input, all > 0, held fixed.
+	// g_in <= 0 means estimate the nugget.
+	// categorical: empty, or one flag per input (non zero marks a category input).
+	// d_start: empty, or one value per input to start the search from instead of the
+	// single-lengthscale fit.
+	void build(const Eigen::MatrixXd& X_, const Eigen::VectorXd& Z_, GPKernel kernel_,
+		const Eigen::VectorXd& d_in, double g_in, const vector<int>& categorical,
+		const GPSepOptions& opts, const Eigen::VectorXd& d_start = Eigen::VectorXd());
+
+	// same outputs as GP::predict_lite().  the gradients are with respect to the inputs
+	// as given (not the scaled ones); they are zero for a category input.
+	void predict(const Eigen::MatrixXd& Xref, Eigen::VectorXd& mean, Eigen::VectorXd& s2,
+		Eigen::MatrixXd* dmean = nullptr, Eigen::MatrixXd* ds2 = nullptr) const;
+
+	// the negative of the penalized log likelihood at log lengthscales logd and the current
+	// nugget, and its gradient with respect to logd.  rebuilds the GP at logd.  public so
+	// the gradient can be checked.
+	double objective(const Eigen::VectorXd& logd, Eigen::VectorXd* grad);
+
+	int get_n() const { return gp.get_n(); }
+	int get_m() const { return m; }
+	GPKernel get_kernel() const { return kernel; }
+	const Eigen::VectorXd& get_d() const { return d; }
+	double get_g() const { return gp.get_g(); }
+	double get_phi() const { return gp.get_phi(); }
+	const GPSepFit& get_fit() const { return fit; }
+
+private:
+	Eigen::MatrixXd expand(const Eigen::MatrixXd& Xin) const;
+	Eigen::VectorXd col_scale(const Eigen::VectorXd& dvec) const;
+	bool search(const Eigen::VectorXd& lo, const Eigen::VectorXd& hi, int& n_iter);
+
+	GP gp;                 // on the scaled design, d = 1
+	GPKernel kernel = GPKernel::SquaredExponential;
+	int m = 0;             // inputs as given
+	Eigen::VectorXd d;     // one lengthscale per input
+	Eigen::MatrixXd E;     // design with category inputs spread over one column per level
+	Eigen::VectorXd Z;
+	vector<int> col_input; // which input each column of E came from
+	vector<int> is_cat;    // per input
+	vector<vector<double>> levels; // per input, the values seen in the design (category inputs)
+	GPSepOptions opts;
+	GPSepFit fit;
+	double g_cur = 1.0e-4;
+	double gab[2] = { 0.0, 0.0 };  // gamma prior on the nugget (0 is none)
+	double dab[2] = { 0.0, 0.0 };  // gamma prior on each lengthscale
+	double logd_iso = 0.0;         // shrink target
 };
 
 #endif // GPR_H_

@@ -424,7 +424,8 @@ def run_dewater_test():
                     lines.append(line)
     averse_obj_funcs = np.array([float(line.strip().split()[-1]) for line in lines])
     print(averse_obj_funcs) 
-    assert len(averse_obj_funcs) > 2
+    # opt stops as soon as an iteration changes nothing, which can be iteration 2
+    assert len(averse_obj_funcs) >= 2
 
     pst.pestpp_options["opt_recalc_chance_every"] = 1
     pst.control_data.noptmax = 4
@@ -444,7 +445,8 @@ def run_dewater_test():
                     lines.append(line)
     averse_obj_funcs = np.array([float(line.strip().split()[-1]) for line in lines])
     print(averse_obj_funcs) 
-    assert len(averse_obj_funcs) > 2
+    # opt stops as soon as an iteration changes nothing, which can be iteration 2
+    assert len(averse_obj_funcs) >= 2
     assert np.abs(averse_obj_funcs.max() - averse_obj_funcs.min()) < 0.1 
 
 
@@ -545,7 +547,9 @@ def stack_test():
     par = pst.parameter_data
     par.loc[par.partrans=="fixed","partrans"] = "log"
     obs = pst.observation_data
-    obs.loc["q1","obsval"] = 100
+    # the q pars have a scale of -1, so obs q1 is minus dec var q1: pumping 100 is -100 here.
+    # (+100 needs q1 = -100, below its lower bound of 0, and the lp is infeasible)
+    obs.loc["q1","obsval"] = -100
     obs.loc["q1","obgnme"] = "equal_to"
     obs.loc["q1","weight"] = 1.0
     

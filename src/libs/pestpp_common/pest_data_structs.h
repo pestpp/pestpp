@@ -376,6 +376,8 @@ public:
 	void set_opt_risk(double _risk) { opt_risk = _risk; }
 	double get_opt_chance_share_dv_weight()const { return opt_chance_share_dv_weight; }
 	void set_opt_chance_share_dv_weight(double _w) { opt_chance_share_dv_weight = _w; }
+	double get_opt_chance_share_size_weight()const { return opt_chance_share_size_weight; }
+	void set_opt_chance_share_size_weight(double _w) { opt_chance_share_size_weight = _w; }
 	//robust optimization: pair each decision-variable realization with its own uncertain
 	//parameter realization and optimize over that ensemble. pestpp-sqp only, and mutually
 	//exclusive with opt_risk - a robust run does no risk shifting at all.
@@ -395,6 +397,12 @@ public:
 	void set_opt_std_weights(bool _opt_std_weights) { opt_std_weights = _opt_std_weights; }
 	int get_opt_stack_size()const { return opt_stack_size; }
 	void set_opt_stack_size(int _size) { opt_stack_size = _size; }
+	//opt_stack_size can also be the name of a file of generation and stack size (pestpp-mou)
+	string get_opt_stack_size_file()const { return opt_stack_size_file; }
+	void set_opt_stack_size_file(string _file) { opt_stack_size_file = _file; }
+	void set_opt_stack_size_from_arg(const string& org_value);
+	string get_opt_num_chance_points()const { return opt_num_chance_points; }
+	void set_opt_num_chance_points(string _num) { opt_num_chance_points = _num; }
 	string get_opt_par_stack()const { return opt_par_stack; }
 	void set_opt_par_stack(string _stack) { opt_par_stack = _stack; }
 	string get_opt_obs_stack()const { return opt_obs_stack; }
@@ -425,6 +433,8 @@ public:
 	void set_sqp_update_hessian(bool _flag) { sqp_update_hessian = _flag; }
 	string get_sqp_hessian_update_method()const { return sqp_hessian_update_method; }
 	void set_sqp_hessian_update_method(string _how) { sqp_hessian_update_method = _how; }
+	string get_sqp_bfgs_initial_scaling()const { return sqp_bfgs_initial_scaling; }
+	void set_sqp_bfgs_initial_scaling(string _how) { sqp_bfgs_initial_scaling = _how; }
 	vector<double> get_sqp_alpha_mults() const { return sqp_alpha_mults; } 
 	void set_sqp_alpha_mults(vector<double> _mults) { sqp_alpha_mults = _mults; }
 	double get_sqp_filter_tol() const { return sqp_filter_tol; }
@@ -542,6 +552,10 @@ public:
     void set_mou_simplex_mutation(bool _flag) {mou_simplex_mutation = _flag;}
     bool get_mou_use_multigen() const {return mou_use_multigen;}
     void set_mou_use_multigen(bool _flag) {mou_use_multigen = _flag;}
+    bool get_mou_archive_stack_eval() const {return mou_archive_stack_eval;}
+    void set_mou_archive_stack_eval(bool _flag) {mou_archive_stack_eval = _flag;}
+    bool get_mou_cumulative_stack() const {return mou_cumulative_stack;}
+    void set_mou_cumulative_stack(bool _flag) {mou_cumulative_stack = _flag;}
     bool get_mou_shuffle_fixed_pars() const {return mou_shuffle_fixed_pars;}
     void set_mou_shuffle_fixed_pars(bool _flag) {mou_shuffle_fixed_pars = _flag;}
 	bool get_mou_debug_dv_handling() const { return mou_debug_dv_handling; }
@@ -668,6 +682,8 @@ public:
 	void set_ies_save_rescov(bool _flag) { ies_save_rescov = _flag; }
 	double get_ies_pdc_sigma_distance() const { return ies_pdc_sigma_distance; }
 	void set_ies_pdc_sigma_distance(double distance) { ies_pdc_sigma_distance = distance; }
+	bool get_ies_pdc_maha() const { return ies_pdc_maha; }
+	void set_ies_pdc_maha(bool _flag) { ies_pdc_maha = _flag; }
 	bool get_ies_use_mda() const { return ies_use_mda; }
 	void set_ies_use_mda(bool _flag) { ies_use_mda = _flag; }
 	double get_ies_mda_init_fac() const { return ies_mda_init_fac; }
@@ -856,6 +872,10 @@ public:
     void set_panther_echo_interval_milliseconds(int _value) {panther_echo_interval_milliseconds = _value;}
     const int get_panther_echo_interval_milliseconds() const { return panther_echo_interval_milliseconds;}
     const int get_panther_timeout_milliseconds() const { return panther_timeout_milliseconds;}
+    void set_panther_recv_timeout_secs(int _value) {panther_recv_timeout_secs = _value;}
+    int get_panther_recv_timeout_secs() const { return panther_recv_timeout_secs;}
+    void set_panther_max_missed_pings(int _value) {panther_max_missed_pings = _value;}
+    int get_panther_max_missed_pings() const { return panther_max_missed_pings;}
     void set_panther_persistent_workers(bool _flag) {panther_persistent_workers = _flag;}
     const bool get_panther_persistent_workers() const {return panther_persistent_workers;}
 	const int get_panther_ping_interval_secs() const { return panther_ping_interval_secs;}
@@ -954,6 +974,7 @@ private:
 	vector<string> opt_constraint_groups;
 	double opt_risk;
 	double opt_chance_share_dv_weight;
+	double opt_chance_share_size_weight;
 	bool opt_use_robust;
 	double opt_direction;
 	double opt_iter_tol;
@@ -962,6 +983,8 @@ private:
 	bool opt_include_bnd_pi;
 	bool opt_std_weights;
 	int opt_stack_size;
+	string opt_stack_size_file;
+	string opt_num_chance_points;
 	string opt_par_stack;
 	string opt_obs_stack;
 	string opt_chance_points;
@@ -977,6 +1000,7 @@ private:
 	bool sqp_update_hessian;
 	int sqp_num_refined_search_pts;
 	string sqp_hessian_update_method;
+	string sqp_bfgs_initial_scaling;
 	vector<double> sqp_alpha_mults;
 	double sqp_filter_tol;
 	double sqp_working_set_tol;
@@ -1039,6 +1063,8 @@ private:
 	vector<double> mou_simplex_factors;
 	bool mou_simplex_mutation;
 	bool mou_use_multigen;
+	bool mou_archive_stack_eval;
+	bool mou_cumulative_stack;
 	bool mou_shuffle_fixed_pars;
 	bool mou_debug_dv_handling;
 
@@ -1093,6 +1119,7 @@ private:
 	bool ies_drop_conflicts;
 	bool ies_save_rescov;
 	double ies_pdc_sigma_distance;
+	bool ies_pdc_maha;
 	bool ies_use_mda;
 	double ies_mda_init_fac;
 	double ies_mda_dec_fac;
@@ -1177,6 +1204,8 @@ private:
 	bool panther_echo;
 	vector<string> panther_transfer_on_finish, panther_transfer_on_fail;
     int panther_timeout_milliseconds;
+    int panther_recv_timeout_secs;
+    int panther_max_missed_pings;
     int panther_echo_interval_milliseconds;
     bool panther_persistent_workers;
 	int panther_ping_interval_secs;

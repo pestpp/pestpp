@@ -312,7 +312,7 @@ void LinearAnalysis::glm_iter_fosm(ModelRun& optimum_run, OutputFileWriter& outp
 		"'" << endl << endl;
 
 	//write a parameter prior and posterior summary to the rec file
-	const ParamTransformSeq trans = pest_scenario.get_base_par_tran_seq();
+	const ParamTransformSeq& trans = pest_scenario.get_base_par_tran_seq();
 	Parameters pars = pest_scenario.get_ctl_parameters();
 	ss.str("");
 	if (iter != -999)
@@ -944,6 +944,10 @@ double LinearAnalysis::prior_prediction_variance(string &pred_name)
 	double val;
 	try
 	{
+		// the prediction vector is in jacobian column order, so parcov has to be too
+		vector<string> jco_names = jacobian.get_col_names();
+		if (jco_names != parcov.get_col_names())
+			parcov = parcov.get(jco_names);
 		Eigen::SparseMatrix<double> result = (*p_iter->second.transpose().e_ptr() * *parcov.e_ptr() * *p_iter->second.e_ptr());
 		val = result.valuePtr()[0];
 	}

@@ -2713,6 +2713,145 @@ def capi_gp_errors_test():
 
 
 
+def _gp_sep_kernel_np(X1, X2, d, kernel):
+    """the four kernels with one lengthscale per input, written out independently of the library"""
+    d = np.asarray(d, dtype=float)
+    gap2 = (X1[:, None, :] - X2[None, :, :]) ** 2
+    if kernel == "squared_exponential":
+        return np.exp(-(gap2 / d).sum(axis=2))
+    r = np.sqrt((gap2 / d ** 2).sum(axis=2))
+    if kernel == "exponential":
+        return np.exp(-r)
+    if kernel == "matern32":
+        a = np.sqrt(3.0) * r
+        return (1.0 + a) * np.exp(-a)
+    if kernel == "matern52":
+        a = np.sqrt(5.0) * r
+        return (1.0 + a + a * a / 3.0) * np.exp(-a)
+    raise ValueError(kernel)
+
+
+def capi_gp_sep_test():
+    """the gp with one lengthscale per input.
+
+    with the lengthscales held fixed, every kernel's mean and variance match a plain numpy gp
+    and the gradients match finite differences. estimated, on a response that uses two of the
+    three inputs, the unused input gets a much longer lengthscale and the fit beats the single
+    lengthscale fit, for all three priors. bad input is an error"""
+    from pestpp.pestpp_lib import GaussianProcess, GaussianProcessSep
+    lib = _find_library()
+    X, Z, Xref = _gp_data(n=40, m=3)
+    g = 1.0e-2
+    for kernel, d in [("squared_exponential", [0.3, 0.6, 1.2]), ("exponential", [0.8, 1.5, 0.6]),
+                      ("matern32", [0.5, 0.9, 1.4]), ("matern52", [0.5, 0.9, 1.4])]:
+        with GaussianProcessSep(X, Z, kernel=kernel, d=d, g=g, lib_path=lib) as gp:
+            assert gp.n == X.shape[0] and gp.m == 3 and gp.kernel == kernel
+            assert np.allclose(gp.d, d, rtol=1.0e-12) and not gp.fit["estimated"], (gp.d, gp.fit)
+            pred = gp.predict(Xref, gradients=True)
+            K = _gp_sep_kernel_np(X, X, d, kernel) + g * np.eye(X.shape[0])
+            Ki = np.linalg.inv(K)
+            k = _gp_sep_kernel_np(Xref, X, d, kernel)
+            mean = k @ Ki @ Z
+            s2 = (Z @ Ki @ Z) / X.shape[0] * (1.0 + g - np.einsum("ij,jk,ik->i", k, Ki, k))
+            assert np.abs(pred["mean"] - mean).max() < 1.0e-7, (kernel, np.abs(pred["mean"] - mean).max())
+            assert np.abs(pred["s2"] - s2).max() < 1.0e-7 * np.abs(s2).max(), kernel
+            h = 1.0e-5
+            for j in range(3):
+                xp, xm = Xref.copy(), Xref.copy()
+                xp[:, j] += h
+                xm[:, j] -= h
+                pp, pm = gp.predict(xp), gp.predict(xm)
+                fd_mean = (pp["mean"] - pm["mean"]) / (2.0 * h)
+                fd_s2 = (pp["s2"] - pm["s2"]) / (2.0 * h)
+                assert (np.abs(pred["dmean"][:, j] - fd_mean) / (1.0 + np.abs(fd_mean))).max() < 1.0e-6, (kernel, j)
+                assert (np.abs(pred["ds2"][:, j] - fd_s2) / (1.0e-3 + np.abs(fd_s2))).max() < 1.0e-5, (kernel, j)
+    # equal lengthscales are the single lengthscale gp
+    with GaussianProcessSep(X, Z, d=[0.4, 0.4, 0.4], g=g, lib_path=lib) as gs, \
+            GaussianProcess(X, Z, d=0.4, g=g, lib_path=lib) as g1:
+        assert np.allclose(gs.predict(Xref)["mean"], g1.predict(Xref)["mean"], rtol=1.0e-8, atol=1.0e-10)
+    # estimated: _gp_data's response uses inputs 1 and 2 only
+    for prior in ["none", "gamma", "shrink"]:
+        with GaussianProcessSep(X, Z, g=None, prior=prior, lib_path=lib) as gp:
+            f = gp.fit
+            print("prior {0}: d={1} g={2:.4g} llik={3:.4f} single={4:.4f} iters={5} evals={6}".format(
+                prior, gp.d, gp.g, f["llik"], f["llik_iso"], f["n_iter"], f["n_eval"]))
+            assert f["estimated"] and f["converged"], f
+            # measured ratios of the unused input's lengthscale to the next longest: 93 (none),
+            # 1.6 (gamma), 2.4 (shrink) - the priors pull a long lengthscale back
+            limit = {"none": 5.0, "gamma": 1.2, "shrink": 1.5}[prior]
+            assert gp.d[2] > limit * gp.d[:2].max(), (prior, gp.d)
+            assert f["llik"] > f["llik_iso"], f
+            assert np.all(np.isfinite(gp.predict(Xref)["mean"]))
+    # a 0/1 input flagged as a category gives the same model as not flagged
+    Xb = X.copy()
+    Xb[:, 2] = (Xb[:, 2] > 0.5).astype(float)
+    Xrb = Xref.copy()
+    Xrb[:, 2] = (Xrb[:, 2] > 0.5).astype(float)
+    with GaussianProcessSep(Xb, Z, d=[0.3, 0.6, 1.2], g=g, lib_path=lib) as a, \
+            GaussianProcessSep(Xb, Z, d=[0.3, 0.6, 1.2], g=g, categorical=[0, 0, 1], lib_path=lib) as b:
+        assert np.allclose(a.predict(Xrb)["mean"], b.predict(Xrb)["mean"], rtol=1.0e-8, atol=1.0e-10)
+        assert np.all(b.predict(Xrb, gradients=True)["dmean"][:, 2] == 0.0)
+    for bad in [dict(d=[0.3, 0.6]), dict(d=[0.3, -1.0, 0.5]), dict(prior="nope"), dict(categorical=[1, 0])]:
+        try:
+            GaussianProcessSep(X, Z, lib_path=lib, **bad)
+        except (ValueError, PestppError):
+            pass
+        else:
+            raise AssertionError("bad input {0} accepted".format(bad))
+
+
+def capi_gp_bounds_test():
+    """bounds for the single lengthscale: none given changes nothing, the estimate stays inside
+    the ones given, and with many on/off inputs a wider upper bound lets the lengthscale past
+    the largest distance in the design and raises the likelihood. bad bounds are an error"""
+    from pestpp.pestpp_lib import GaussianProcess, GaussianProcessSep, PestppError
+    lib = _find_library()
+    rng = np.random.default_rng(5)
+    X = rng.uniform(size=(40, 3))
+    Z = np.sin(4.0 * X[:, 0]) + X[:, 1] ** 2 + 0.01 * rng.standard_normal(40)
+    for kernel in ["squared_exponential", "matern52"]:
+        with GaussianProcess(X, Z, kernel=kernel, g=1.0e-3, lib_path=lib) as a, \
+                GaussianProcess(X, Z, kernel=kernel, g=1.0e-3, d_min=None, d_max=None, lib_path=lib) as b:
+            assert a.d == b.d, (kernel, a.d, b.d)
+            cap = 0.5 * a.d
+        with GaussianProcess(X, Z, kernel=kernel, g=1.0e-3, d_max=cap, lib_path=lib) as c:
+            print("{0}: free d={1:.4g}, with d_max={2:.4g} d={3:.4g}".format(kernel, a.d, cap, c.d))
+            assert c.d <= cap * (1.0 + 1.0e-10), (kernel, c.d, cap)
+        with GaussianProcess(X, Z, kernel=kernel, g=1.0e-3, d_min=2.0 * a.d, d_max=10.0 * a.d,
+                             lib_path=lib) as c:
+            assert 2.0 * a.d * (1.0 - 1.0e-10) <= c.d <= 10.0 * a.d, (kernel, c.d)
+
+    # 60 on/off inputs, a smooth response of 6 of them: every pair of points is far apart, so
+    # the design's upper bound (the largest distance) is short
+    m = 60
+    Xb = (rng.uniform(size=(150, m)) > 0.5).astype(float)
+    Zb = Xb[:, :6] @ np.array([5.0, 4.0, 3.0, 2.0, 1.5, 1.0])
+    Zb = (Zb - Zb.mean()) / Zb.std()
+    dist = np.sqrt(((Xb[:, None, :] - Xb[None, :, :]) ** 2).sum(axis=2))
+    with GaussianProcess(Xb, Zb, kernel="matern52", g=None, lib_path=lib) as a, \
+            GaussianProcess(Xb, Zb, kernel="matern52", g=None, d_max=5.0 * dist.max(), lib_path=lib) as b:
+        print("on/off inputs: largest distance {0:.4g}, d={1:.4g}, with d_max={2:.4g} d={3:.4g}".format(
+            dist.max(), a.d, 5.0 * dist.max(), b.d))
+        assert a.d <= dist.max() * (1.0 + 1.0e-8), (a.d, dist.max())
+        assert a.d < b.d <= 5.0 * dist.max(), (a.d, b.d)
+        # the likelihood of each, from the per-input gp with every lengthscale held equal
+        ll = []
+        for gp in [a, b]:
+            with GaussianProcessSep(Xb, Zb, kernel="matern52", g=gp.g, d=np.full(m, gp.d),
+                                    lib_path=lib) as s:
+                ll.append(s.fit["llik"])
+        print("likelihood {0:.3f} -> {1:.3f}".format(ll[0], ll[1]))
+        assert ll[1] > ll[0], ll
+
+    for bad in [dict(d_min=5.0, d_max=1.0), dict(d_max=float("nan"))]:
+        try:
+            GaussianProcess(X, Z, lib_path=lib, **bad)
+        except (ValueError, PestppError):
+            pass
+        else:
+            raise AssertionError("bad bounds {0} accepted".format(bad))
+
+
 if __name__ == "__main__":
     capi_smoke_test()
     capi_gp_fixed_hyper_test()
@@ -2720,6 +2859,8 @@ if __name__ == "__main__":
     capi_gp_kernel_scale_test()
     capi_gp_local_test()
     capi_gp_errors_test()
+    capi_gp_sep_test()
+    capi_gp_bounds_test()
     capi_snapshot_roundtrip_test()
     capi_resize_between_queue_and_harvest_test()
     capi_error_reporting_test()

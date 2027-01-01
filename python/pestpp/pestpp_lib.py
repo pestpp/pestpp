@@ -1757,6 +1757,10 @@ def _gp_lib(lib_path: str | None = None):
     lib.pestpp_gp_create.argtypes = (dp, c_int, c_int, dp, c_int, c_double, c_double, c_int,
                                      POINTER(c_void_p))
     lib.pestpp_gp_create.restype = c_int
+    if hasattr(lib, "pestpp_gp_create_bounded"):
+        lib.pestpp_gp_create_bounded.argtypes = (dp, c_int, c_int, dp, c_int, c_double, c_double,
+                                                 c_double, c_double, c_int, POINTER(c_void_p))
+        lib.pestpp_gp_create_bounded.restype = c_int
     lib.pestpp_gp_destroy.argtypes = (c_void_p,)
     lib.pestpp_gp_destroy.restype = c_int
     lib.pestpp_gp_get_info.argtypes = (c_void_p, POINTER(c_int), POINTER(c_int), POINTER(c_int),
@@ -1772,6 +1776,17 @@ def _gp_lib(lib_path: str | None = None):
     lib.pestpp_gp_local_predict.restype = c_int
     lib.pestpp_last_global_error.argtypes = ()
     lib.pestpp_last_global_error.restype = c_char_p
+    if hasattr(lib, "pestpp_gp_sep_create"):
+        ip = POINTER(c_int)
+        lib.pestpp_gp_sep_create.argtypes = (dp, c_int, c_int, dp, c_int, dp, c_double, ip, c_int,
+                                             c_double, c_double, c_double, dp, c_int, c_int,
+                                             POINTER(c_void_p))
+        lib.pestpp_gp_sep_create.restype = c_int
+        lib.pestpp_gp_sep_get_d.argtypes = (c_void_p, dp, c_int)
+        lib.pestpp_gp_sep_get_d.restype = c_int
+        lib.pestpp_gp_sep_get_fit.argtypes = (c_void_p, ip, ip, ip, ip, dp, dp, dp, dp, dp, dp, dp,
+                                              ip, ip)
+        lib.pestpp_gp_sep_get_fit.restype = c_int
     _GP_LIBS[path] = lib
     return lib
 
@@ -1881,10 +1896,16 @@ class GaussianProcess:
     What ``d`` means depends on the kernel (r is the distance between two points): the
     squared exponential kernel is exp(-r**2 / d), so d is a SQUARED lengthscale; the
     exponential and matern kernels use r / d, so d is a plain lengthscale.
+
+    ``d_min`` and ``d_max`` bound the estimate of ``d``. None takes the bound from the design:
+    half the smallest and the largest distance between two training points (squared for the
+    squared exponential kernel). The prior on ``d`` is set from the upper bound in use. With
+    many on/off inputs every pair of points is far apart and the default upper bound can be
+    too short - a ``d_max`` a few times the largest distance lets ``d`` go past it.
     """
 
     def __init__(self, X, Z, kernel="squared_exponential", d=None, g=1.0e-4, verb: int = 0,
-                 lib_path: str | None = None):
+                 lib_path: str | None = None, d_min=None, d_max=None):
         self.lib = _gp_lib(lib_path)
         Xa = _gp_matrix(X, "X")
         Za = _gp_vector(Z, "Z")
@@ -1892,9 +1913,17 @@ class GaussianProcess:
         if Za.size != n:
             raise ValueError("X has {0} points but Z has {1} values".format(n, Za.size))
         self.handle = c_void_p()
-        status = self.lib.pestpp_gp_create(
-            _dptr(Xa), c_int(n), c_int(m), _dptr(Za), c_int(_gp_kernel(kernel)),
-            c_double(_gp_hyper(d)), c_double(_gp_hyper(g)), c_int(verb), byref(self.handle))
+        if d_min is None and d_max is None:
+            status = self.lib.pestpp_gp_create(
+                _dptr(Xa), c_int(n), c_int(m), _dptr(Za), c_int(_gp_kernel(kernel)),
+                c_double(_gp_hyper(d)), c_double(_gp_hyper(g)), c_int(verb), byref(self.handle))
+        else:
+            if not hasattr(self.lib, "pestpp_gp_create_bounded"):
+                raise PestppError("this pestpp library cannot take bounds for the lengthscale")
+            status = self.lib.pestpp_gp_create_bounded(
+                _dptr(Xa), c_int(n), c_int(m), _dptr(Za), c_int(_gp_kernel(kernel)),
+                c_double(_gp_hyper(d)), c_double(_gp_hyper(g)), c_double(_gp_hyper(d_min)),
+                c_double(_gp_hyper(d_max)), c_int(verb), byref(self.handle))
         if status > PESTPP_OK:
             raise PestppError("pestpp_gp_create: {0} (status {1})".format(
                 self.lib.pestpp_last_global_error().decode(errors="replace") or "unknown error",
@@ -2000,6 +2029,112 @@ class GaussianProcess:
         i = self._info
         return "GaussianProcess(n={0}, m={1}, kernel={2!r}, d={3:.6g}, g={4:.6g})".format(
             i["n"], i["m"], i["kernel"], i["d"], i["g"])
+
+
+class GaussianProcessSep(GaussianProcess):
+    """A full GP with one lengthscale per input (laGP's "separable" GP), fitted in the library.
+
+        gp = GaussianProcessSep(X, Z)          # estimate a lengthscale for every column of X
+        gp.d                                   # (m,) - a large value means the input hardly matters
+        gp.fit                                 # what the search did
+        gp.predict(Xref)                       # as GaussianProcess.predict()
+
+    The kernels are the GaussianProcess ones with each input scaled by its own lengthscale:
+
+        squared exponential: k = exp(-sum_j (x_j - x'_j)**2 / d_j)
+        the others:          k(r), r = sqrt(sum_j ((x_j - x'_j) / d_j)**2)
+
+    so with every d_j equal this is GaussianProcess.
+
+    ``d``            None to estimate, or m positive values to hold fixed.
+    ``g``            as in GaussianProcess.
+    ``categorical``  None, or m true/false flags. A category input counts
+                     as 0 between two points with the same value and 1 otherwise, whatever the
+                     values are. For a 0/1 input the plain distance already does that, so the
+                     flag only matters for inputs with more than two levels.
+    ``prior``        "shrink" (the default: pull each log lengthscale toward the single
+                     lengthscale fit, strength ``shrink``), "gamma" (the prior GaussianProcess
+                     puts on its one lengthscale, on each) or "none" (bounds only).
+    ``d_min``, ``d_max``  bounds for every lengthscale; None takes them from the design.
+    ``d_start``      None to start the search from the single lengthscale fit, or m positive
+                     values to start from.
+
+    ``fit`` is a dict: estimated, converged, n_iter, n_eval, d_iso, g_iso, llik_iso (the single
+    lengthscale fit), llik, pen_llik (with the prior), d_min, d_max, n_at_min, n_at_max.
+    """
+
+    def __init__(self, X, Z, kernel="squared_exponential", d=None, g=1.0e-4, categorical=None,
+                 prior="shrink", shrink: float = 1.0, d_min=None, d_max=None, d_start=None,
+                 max_iter: int = 200, verb: int = 0, lib_path: str | None = None):
+        self.lib = _gp_lib(lib_path)
+        if not hasattr(self.lib, "pestpp_gp_sep_create"):
+            raise PestppError("this pestpp library has no per-input lengthscale GP calls")
+        Xa = _gp_matrix(X, "X")
+        Za = _gp_vector(Z, "Z")
+        n, m = Xa.shape
+        if Za.size != n:
+            raise ValueError("X has {0} points but Z has {1} values".format(n, Za.size))
+        priors = {"none": 0, "gamma": 1, "shrink": 2}
+        if not isinstance(prior, str) or prior.lower() not in priors:
+            raise ValueError("prior must be one of {0}, got {1!r}".format(sorted(priors), prior))
+
+        def _per_input(values, what):
+            if values is None:
+                return None
+            arr = _gp_vector(values, what)
+            if arr.size != m:
+                raise ValueError("{0} needs one value per input ({1}), got {2}".format(
+                    what, m, arr.size))
+            return arr
+
+        da = _per_input(d, "d")
+        dsa = _per_input(d_start, "d_start")
+        cat = None
+        if categorical is not None:
+            c = np.asarray(categorical).ravel()
+            if c.size != m:
+                raise ValueError("categorical needs one flag per input ({0}), got {1}".format(
+                    m, c.size))
+            cat = np.ascontiguousarray(c.astype(bool).astype(np.intc))
+        self.handle = c_void_p()
+        status = self.lib.pestpp_gp_sep_create(
+            _dptr(Xa), c_int(n), c_int(m), _dptr(Za), c_int(_gp_kernel(kernel)), _dptr(da),
+            c_double(_gp_hyper(g)), None if cat is None else cat.ctypes.data_as(POINTER(c_int)),
+            c_int(priors[prior.lower()]), c_double(float(shrink)), c_double(_gp_hyper(d_min)),
+            c_double(_gp_hyper(d_max)), _dptr(dsa), c_int(int(max_iter)), c_int(verb),
+            byref(self.handle))
+        if status > PESTPP_OK:
+            raise PestppError("pestpp_gp_sep_create: {0} (status {1})".format(
+                self.lib.pestpp_last_global_error().decode(errors="replace") or "unknown error",
+                status))
+        self._finalizer = weakref.finalize(self, _destroy_gp, self.lib, self.handle)
+        self._info = self._get_info()
+        dv = np.empty(m)
+        self._check(self.lib.pestpp_gp_sep_get_d(self.handle, _dptr(dv), c_int(m)),
+                    "pestpp_gp_sep_get_d")
+        self._d = dv
+        ints = [c_int() for _ in range(6)]
+        dbls = [c_double() for _ in range(7)]
+        self._check(self.lib.pestpp_gp_sep_get_fit(
+            self.handle, byref(ints[0]), byref(ints[1]), byref(ints[2]), byref(ints[3]),
+            byref(dbls[0]), byref(dbls[1]), byref(dbls[2]), byref(dbls[3]), byref(dbls[4]),
+            byref(dbls[5]), byref(dbls[6]), byref(ints[4]), byref(ints[5])),
+            "pestpp_gp_sep_get_fit")
+        self.fit = {"estimated": bool(ints[0].value), "converged": bool(ints[1].value),
+                    "n_iter": ints[2].value, "n_eval": ints[3].value, "d_iso": dbls[0].value,
+                    "g_iso": dbls[1].value, "llik_iso": dbls[2].value, "llik": dbls[3].value,
+                    "pen_llik": dbls[4].value, "d_min": dbls[5].value, "d_max": dbls[6].value,
+                    "n_at_min": ints[4].value, "n_at_max": ints[5].value, "prior": prior.lower()}
+
+    @property
+    def d(self) -> np.ndarray:
+        """the m lengthscales used - the estimates if they were estimated"""
+        return self._d.copy()
+
+    def __repr__(self):
+        i = self._info
+        return "GaussianProcessSep(n={0}, m={1}, kernel={2!r}, g={3:.6g}, llik={4:.6g})".format(
+            i["n"], i["m"], i["kernel"], i["g"], self.fit["llik"])
 
 
 def gp_local_predict(X, Z, Xref, start: int = 6, end: int = 50, method: str = "alc",

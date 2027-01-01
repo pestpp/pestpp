@@ -151,13 +151,30 @@ string FileManager::build_filename(const string &ext, bool include_dir)
  */
 ofstream &FileManager::open_ofile_absolute(const string &tag, const string &filename, ofstream::openmode mode)
 {
-	pair<map<string ,ofstream*>::iterator, bool> ret;
-	ret = ofile_map.insert(pair<string, ofstream*>(tag, new ofstream()));
-	ofstream &f_new = *(ret.first->second);
-	if (ret.second != false  && !f_new.is_open())
+	// a stream already made under this tag is handed back as is
+	auto it = ofile_map.find(tag);
+	if (it != ofile_map.end())
+		return *(it->second);
+	ofstream &f_new = *(ofile_map[tag] = new ofstream());
+	f_new.open(filename, mode);
+	filename_map.insert(pair<string, string>(tag, filename));
+	// a failed open (file locked, folder not writable) only sets failbit, so check for it.
+	// without the rec file there is no record of the run, so that stops it.  any other file:
+	// the run carries on, with a warning; the next open after close_file() tries again
+	if ((!f_new.is_open()) && (tag == "rec"))
 	{
-		f_new.open(filename, mode);
-		filename_map.insert(pair<string, string>(tag, filename));
+		delete ofile_map[tag];
+		ofile_map.erase(tag);
+		filename_map.erase(tag);
+		throw PestFileError(filename, ": the rec file could not be opened for writing");
+	}
+	if (!f_new.is_open())
+	{
+		string msg = "WARNING: could not open file '" + filename + "' for writing, nothing will be written to it this time";
+		cout << msg << endl;
+		auto rec = ofile_map.find("rec");
+		if ((rec != ofile_map.end()) && (rec->second->is_open()))
+			*(rec->second) << msg << endl;
 	}
 	if (f_new.bad())
 	{
@@ -370,33 +387,31 @@ void FileManager::close_all_files_ending_with(const std::string& partial_name)
  */
 void FileManager::close_file(const string &tag)
 {
+	// a stream that never opened is forgotten too, so the next open of this tag tries again
 	{
 		map<string, ofstream*>::iterator it;
 		it = ofile_map.find(tag);
-		if (it != ofile_map.end() && it->second->is_open())
+		if (it != ofile_map.end())
 		{
-			it->second->close();
-			delete it->second;
+			delete it->second;   // closes it
 			ofile_map.erase(it);
 		}
 	}
 	{
 		map<string, ifstream*>::iterator it;
 		it = ifile_map.find(tag);
-		if (it != ifile_map.end() && it->second->is_open())
+		if (it != ifile_map.end())
 		{
-			it->second->close();
-			delete it->second;
+			delete it->second;   // closes it
 			ifile_map.erase(it);
 		}
 	}
 	{
 		map<string, fstream*>::iterator it;
 		it = iofile_map.find(tag);
-		if (it != iofile_map.end() && it->second->is_open())
+		if (it != iofile_map.end())
 		{
-			it->second->close();
-			delete it->second;
+			delete it->second;   // closes it
 			iofile_map.erase(it);
 
 		}

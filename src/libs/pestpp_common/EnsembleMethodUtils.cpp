@@ -330,7 +330,25 @@ void EnsembleSolver::update_multimodal_components(const double mm_alpha) {
         throw runtime_error("ies_multimodal_phi_weight must be in [0,1], not " + to_string(phi_weight));
     int num_threads = pest_scenario.get_pestpp_options().get_ies_num_threads();
     Eigen::SparseMatrix<double> parcov_inv = parcov.inv().get_matrix();
-    Eigen::MatrixXd wmat = weights.get_eigen(vector<string>(),act_obs_names);
+    //the weight rows are paired with oe's rows below by position, so put them in oe's
+    //realization order by name when the weight ensemble has them all (a weights csv keeps
+    //its own row order)
+    Eigen::MatrixXd wmat;
+    {
+        vector<string> wrn = weights.get_real_names(), orn = oe.get_real_names();
+        set<string> wset(wrn.begin(), wrn.end());
+        bool have_all = true;
+        for (auto& n : orn)
+            if (wset.find(n) == wset.end())
+            {
+                have_all = false;
+                break;
+            }
+        if (have_all)
+            wmat = weights.get_eigen(orn, act_obs_names);
+        else
+            wmat = weights.get_eigen(vector<string>(), act_obs_names);
+    }
 	map<string, int> real_map = pe.get_real_map();
 	oe.update_var_map();
 	map<string, int> ovar_map = oe.get_var_map();
@@ -812,21 +830,33 @@ void EnsembleSolver::initialize_for_localized_solve(string center_on, vector<int
 
 	//check for the 'center_on' real - it may have been dropped...
 
+	//the obs ensemble row to centre on: the same name, or the row in the same place as the
+	//par ensemble row if the two ensembles have different realization names
+	string obs_center_on = center_on;
 	if (center_on.size() > 0)
 	{
 		if (center_on != MEDIAN_CENTER_ON_NAME)
 		{
-			vector<string> real_names = oe.get_real_names();
-			if (find(real_names.begin(), real_names.end(), center_on) == real_names.end())
-			{
-				message(1,"Warning: 'ies_center_on' real not found in obs en, reverting to mean...");
-				center_on = "";
-			}
-			real_names = pe.get_real_names();
-			if ((center_on.size() > 0) && find(real_names.begin(), real_names.end(), center_on) == real_names.end())
+			vector<string> o_names = oe.get_real_names();
+			vector<string> p_names = pe.get_real_names();
+			auto p_it = find(p_names.begin(), p_names.end(), center_on);
+			if (p_it == p_names.end())
 			{
 				message(1,"Warning: 'ies_center_on' real not found in par en, reverting to mean...");
 				center_on = "";
+				obs_center_on = "";
+			}
+			else if (find(o_names.begin(), o_names.end(), center_on) == o_names.end())
+			{
+				size_t idx = p_it - p_names.begin();
+				if (idx < o_names.size())
+					obs_center_on = o_names[idx];
+				else
+				{
+					message(1,"Warning: 'ies_center_on' real not found in obs en, reverting to mean...");
+					center_on = "";
+					obs_center_on = "";
+				}
 			}
 		}
 	}
@@ -836,7 +866,7 @@ void EnsembleSolver::initialize_for_localized_solve(string center_on, vector<int
 	{
 		obs_resid_map[obs_names[i]] = mat.col(i);
 	}
-	mat = oe.get_eigen_anomalies(oe_real_names, t, center_on);
+	mat = oe.get_eigen_anomalies(oe_real_names, t, obs_center_on);
 	for (int i = 0; i < obs_names.size(); i++)
 	{
 		obs_diff_map[obs_names[i]] = mat.col(i);
@@ -1043,7 +1073,8 @@ void EnsembleSolver::solve_multimodal(int num_threads, double cur_lam, bool use_
             //solve(num_threads,cur_lam,use_glm_form,pe_real,loc_map);
         } else {
             performance_log->log_event("re-initializing solver for localized multimodal upgrade for " + real_name);
-            initialize_for_localized_solve(string(), real_idxs);
+            //centre on the realization being upgraded, the same as the nonlocalized solve does
+            initialize_for_localized_solve(real_name, real_idxs);
             //reset the weight map
             weight_map.clear();
             weight_map.reserve(q_vec.size());
@@ -1097,9 +1128,12 @@ void EnsembleSolver::nonlocalized_solve(double cur_lam,bool use_glm_form, Parame
                 break;
             }
         }
+        // the center_on realization can be dropped during the run (a failed run, ies_bad_phi,
+        // reinflation).  the localized solve already falls back to the mean when it is gone
+        // (initialize_for_localized_solve); this used to throw and stop the run instead
         if (obs_center_on.size() == 0) {
-            throw runtime_error(
-                    "EnsembleSolver::nonlocalized_solve: obs_center_on not found for center_on: " + center_on);
+            message(1, "Warning: 'ies_center_on' real '" + center_on + "' not found in the ensemble, reverting to mean...");
+            center_on = "";
         }
     }
     Eigen::MatrixXd obs_resid = ph.get_obs_resid_subset(oe,true,oe_real_names);
@@ -1125,13 +1159,19 @@ void EnsembleSolver::nonlocalized_solve(double cur_lam,bool use_glm_form, Parame
         if ((center_on.size() > 0) && (center_on != MEDIAN_CENTER_ON_NAME))
         {
 
+            //look the weights up in the weight ensemble's own rows and columns.  oe here has
+            //only the obs in the solve, so its column positions are not the weight
+            //ensemble's once obs have been dropped (e.g. ies_drop_conflicts)
             map<string, int> oreal_map = oe.get_real_map();
-            int ireal = oreal_map.at(obs_center_on);
-            map<string, int> ovar_map = oe.get_var_map();
+            weights.update_var_map();
+            map<string, int> wvar_map = weights.get_var_map();
+            map<string, int> wreal_map = weights.get_real_map();
+            auto wit = wreal_map.find(obs_center_on);
+            int ireal = (wit != wreal_map.end()) ? wit->second : oreal_map.at(obs_center_on);
             int ii = 0;
             for (auto &aon : act_obs_names)
             {
-                q_vec[ii] = weights.get_eigen_ptr()->coeff(ireal, ovar_map.at(aon));
+                q_vec[ii] = weights.get_eigen_ptr()->coeff(ireal, wvar_map.at(aon));
                 ii++;
             }
         }
@@ -2303,7 +2343,8 @@ void UpgradeThread::ensemble_solution(const int iter, const int verbose_level,co
         //conditionally use the multimodal weighted effective sample size (sum of realization
         //weights) in place of num_reals when realization weighting is active (mm_weight_sum > 0)
         double scale;
-        if ((mm_weight_sum > 0.0) & (mm_weight_sum < 1.0))
+        //(the centre realization has weight 1, so an active sum is above 1)
+        if (mm_weight_sum > 1.0)
             scale = (1.0 / (sqrt(mm_weight_sum - 1.0)));
         else
             scale = (1.0 / (sqrt(double(num_reals - 1))));
@@ -2920,7 +2961,9 @@ void LocalAnalysisUpgradeThread::work(int thread_id, int iter, double cur_lam, b
         weights = local_utils::get_matrix_from_map(obs_names, weight_map);
         parcov_inv = local_utils::get_matrix_from_map(par_names, parcov_inv_map);
 
-        if ((!use_approx) && (Am.rows() == 0))
+        // Am is only used by the full solution in the glm form.  mda never builds it
+        // (prepare_upgrades), so looking it up here threw for mda with ies_use_approx false
+        if ((use_glm_form) && (!use_approx) && (Am.rows() == 0))
         {
             //Am = local_utils::get_matrix_from_map(num_reals, par_names, Am_map).transpose();
             int am_cols = Am_map.at(par_names[0]).size();
@@ -3464,6 +3507,18 @@ void L2PhiHandler::update(ObservationEnsemble & oe, ParameterEnsemble & pe)
         group = oinfo.get_group(ic);
         num_conflict_group[group]++;
     }
+    //plus what the last mahalanobis check named, if it is still non-zero weighted and
+    //not already counted
+    if (maha_conflict.size() > 0)
+    {
+        set<string> counted(in_conflict.begin(), in_conflict.end());
+        for (auto& ic : maha_conflict)
+        {
+            if ((counted.find(ic) != counted.end()) || (oinfo.get_weight(ic) <= 0.0))
+                continue;
+            num_conflict_group[oinfo.get_group(ic)]++;
+        }
+    }
 	//build up obs group and par group idx maps for group reporting
 	obs_group_idx_map.clear();
 	vector<string> nnz_obs = oe_base->get_var_names();
@@ -3544,6 +3599,18 @@ void L2PhiHandler::update(ObservationEnsemble & oe, ParameterEnsemble & pe, Obse
     {
         group = oinfo.get_group(ic);
         num_conflict_group[group]++;
+    }
+    //plus what the last mahalanobis check named, if it is still non-zero weighted and
+    //not already counted
+    if (maha_conflict.size() > 0)
+    {
+        set<string> counted(in_conflict.begin(), in_conflict.end());
+        for (auto& ic : maha_conflict)
+        {
+            if ((counted.find(ic) != counted.end()) || (oinfo.get_weight(ic) <= 0.0))
+                continue;
+            num_conflict_group[oinfo.get_group(ic)]++;
+        }
     }
     //build up obs group and par group idx maps for group reporting
     obs_group_idx_map.clear();
@@ -3961,6 +4028,238 @@ vector<string> L2PhiHandler::detect_simulation_data_conflict(ObservationEnsemble
     }
     pdccsv.close();
     return in_conflict;
+}
+
+
+/**
+ * @brief Mahalanobis prior-data conflict by obs group (see MahaPdc.h for the math).
+ *
+ * Works on the same ensembles as detect_simulation_data_conflict(): the current
+ * simulated outputs in _oe against the noisy obs in oe_base, paired by realization
+ * name the same way phi pairs them.  Only equality non-zero weighted obs are used;
+ * inequality obs stay with the one-sided per-obs check.  The noise variance is the
+ * per-obs variance of oe_base (the same spread the per-obs check uses), falling back
+ * to 1/w^2 when oe_base carries no noise.
+ */
+vector<string> L2PhiHandler::detect_maha_group_conflict(ObservationEnsemble& _oe, string file_tag)
+{
+    stringstream ss;
+    maha_conflict.clear();
+    maha_results.clear();
+    //the check needs a real measurement noise level.  with ies_no_noise (set by the user,
+    //or by v6 when no noise options are given) the only one is 1/w, and weights are rarely
+    //that, so the check is not done
+    if (pest_scenario->get_pestpp_options().get_ies_no_noise())
+        return maha_conflict;
+
+    set<string> ineq;
+    for (auto& oname : get_lt_obs_names())
+        ineq.insert(oname);
+    for (auto& oname : get_gt_obs_names())
+        ineq.insert(oname);
+    for (auto& ob : get_double_obs_bounds())
+        ineq.insert(ob.first);
+
+    map<string, int> smap, omap;
+    vector<string> names = _oe.get_var_names();
+    for (int i = 0; i < names.size(); i++)
+        smap[names[i]] = i;
+    names = oe_base->get_var_names();
+    for (int i = 0; i < names.size(); i++)
+        omap[names[i]] = i;
+
+    //the obs to check, grouped in control file order
+    const ObservationInfo* oi = pest_scenario->get_ctl_observation_info_ptr();
+    map<string, vector<string>> group_obs;
+    for (auto& oname : pest_scenario->get_ctl_ordered_nz_obs_names())
+    {
+        if (ineq.find(oname) != ineq.end())
+            continue;
+        if ((smap.find(oname) == smap.end()) || (omap.find(oname) == omap.end()))
+            continue;
+        group_obs[oi->get_group(oname)].push_back(oname);
+    }
+    vector<string> group_names, obs_names;
+    vector<vector<int>> group_idxs;
+    for (auto& group : pest_scenario->get_ctl_ordered_obs_group_names())
+    {
+        if (group_obs.find(group) == group_obs.end())
+            continue;
+        vector<int> idx;
+        for (auto& oname : group_obs.at(group))
+        {
+            idx.push_back(obs_names.size());
+            obs_names.push_back(oname);
+        }
+        group_names.push_back(group);
+        group_idxs.push_back(idx);
+    }
+    if (obs_names.size() == 0)
+        return maha_conflict;
+
+    //the noise variance of each obs from the obs+noise ensemble.  an obs with no spread
+    //there (a user-supplied obs ensemble with a constant column, or a spread that is just
+    //round off) has no noise level to measure against, so it is left out of the check
+    int oe_base_nr = oe_base->shape().first;
+    if (oe_base_nr < 2)
+        return maha_conflict;
+    Eigen::VectorXd t;
+    double mn, w, nv;
+    map<string, double> obs_nv;
+    map<string, int> group_no_spread;
+    for (int ig = 0; ig < group_names.size(); ig++)
+    {
+        for (auto i : group_idxs[ig])
+        {
+            const string& oname = obs_names[i];
+            w = oi->get_weight(oname);
+            t = oe_base->get_eigen_ptr()->col(omap.at(oname));
+            mn = t.mean();
+            nv = (t.array() - mn).square().sum() / (oe_base_nr - 1);
+            if (!(nv > 1.0e-16 / (w * w)))
+            {
+                group_no_spread[group_names[ig]]++;
+                continue;
+            }
+            obs_nv[oname] = nv;
+        }
+    }
+    {
+        vector<string> keep_names;
+        vector<string> keep_groups;
+        vector<vector<int>> keep_idxs;
+        for (int ig = 0; ig < group_names.size(); ig++)
+        {
+            vector<int> idx;
+            for (auto i : group_idxs[ig])
+            {
+                if (obs_nv.find(obs_names[i]) == obs_nv.end())
+                    continue;
+                idx.push_back(keep_names.size());
+                keep_names.push_back(obs_names[i]);
+            }
+            keep_groups.push_back(group_names[ig]);
+            keep_idxs.push_back(idx);
+        }
+        obs_names = keep_names;
+        group_names = keep_groups;
+        group_idxs = keep_idxs;
+    }
+
+    vector<string> real_names = _oe.get_real_names();
+    Eigen::MatrixXd sim = _oe.get_eigen(vector<string>(), obs_names);
+    Eigen::MatrixXd noisy = oe_base->get_eigen(real_names, obs_names);
+    Eigen::VectorXd obsval(obs_names.size()), noise_var(obs_names.size());
+    const Observations& ctl_obs = pest_scenario->get_ctl_observations();
+    for (int i = 0; i < obs_names.size(); i++)
+    {
+        obsval[i] = ctl_obs.get_rec(obs_names[i]);
+        noise_var[i] = obs_nv.at(obs_names[i]);
+    }
+
+    double sd = pest_scenario->get_pestpp_options().get_ies_pdc_sigma_distance();
+    maha_results = maha_pdc_by_group(sim, noisy, obsval, noise_var, group_names, group_idxs, sd, 4);
+    for (auto& r : maha_results)
+    {
+        if (group_no_spread.find(r.group) == group_no_spread.end())
+            continue;
+        ss.str("");
+        ss << group_no_spread.at(r.group) << " obs with no noise spread left out";
+        if (r.note.size() > 0)
+            ss << "; " << r.note;
+        r.note = ss.str();
+    }
+
+    for (int ig = 0; ig < maha_results.size(); ig++)
+        for (auto i : maha_results[ig].conflict_idx)
+            maha_conflict.push_back(obs_names[group_idxs[ig][i]]);
+
+    if (file_tag.size() == 0)
+        return maha_conflict;
+
+    //per group summary
+    ofstream gcsv(file_manager->get_base_filename() + file_tag + ".pdc_maha.csv");
+    if (gcsv.bad())
+        throw runtime_error("L2PhiHandler::detect_maha_group_conflict() error opening group csv");
+    gcsv << "group,nobs,nreals,skipped,data_min_d2,data_mean_d2,nearest_real,ref_min_d2_mean,ref_min_d2_std,ref_min_d2_max,cutoff,flagged,num_obs_in_conflict,resolved,note" << endl;
+    string note;
+    for (auto& r : maha_results)
+    {
+        note = r.note;
+        replace(note.begin(), note.end(), ',', ';');
+        gcsv << pest_utils::lower_cp(r.group) << "," << r.nobs << "," << r.nreals << "," << r.skipped;
+        if (r.skipped)
+        {
+            gcsv << ",,,,,,,,0,0,1," << note << endl;
+            continue;
+        }
+        gcsv << "," << r.data_min_d2 << "," << r.data_mean_d2 << "," << pest_utils::lower_cp(real_names[r.nearest_real]);
+        gcsv << "," << r.ref_mean << "," << r.ref_std << "," << r.ref_max << "," << r.cutoff;
+        gcsv << "," << r.flagged << "," << r.conflict_idx.size() << "," << r.resolved << "," << note << endl;
+    }
+    gcsv.close();
+
+    //a group the check couldn't do is a warning, not a stop
+    for (auto& r : maha_results)
+    {
+        if (!r.failed)
+            continue;
+        ss.str("");
+        ss << "WARNING: mahalanobis pdc check skipped obs group '" << pest_utils::lower_cp(r.group) << "': " << r.note << endl;
+        cout << ss.str();
+        file_manager->rec_ofstream() << ss.str();
+    }
+
+    //conflicted obs, with the same stats columns as the per-obs pdc csv
+    set<string> per_obs_conflict;
+    for (auto& oname : detect_simulation_data_conflict(_oe, ""))
+        per_obs_conflict.insert(oname);
+    ofstream ocsv(file_manager->get_base_filename() + file_tag + ".pdc_maha_conflict.csv");
+    if (ocsv.bad())
+        throw runtime_error("L2PhiHandler::detect_maha_group_conflict() error opening obs csv");
+    ocsv << "name,group,obs_mean,obs_std,obs_min,obs_max,sim_mean,sim_std,sim_min,sim_max,z,removal_step,also_in_pdc" << endl;
+    int oe_nr = _oe.shape().first;
+    double smn, sstd, omn, ostd;
+    for (int ig = 0; ig < maha_results.size(); ig++)
+    {
+        const MahaGroupResult& r = maha_results[ig];
+        for (int k = 0; k < r.conflict_idx.size(); k++)
+        {
+            string oname = obs_names[group_idxs[ig][r.conflict_idx[k]]];
+            t = _oe.get_eigen_ptr()->col(smap.at(oname));
+            smn = t.mean();
+            sstd = std::sqrt((t.array() - smn).square().sum() / (oe_nr - 1));
+            ocsv << pest_utils::lower_cp(oname) << "," << pest_utils::lower_cp(r.group);
+            Eigen::VectorXd to = oe_base->get_eigen_ptr()->col(omap.at(oname));
+            omn = to.mean();
+            ostd = std::sqrt((to.array() - omn).square().sum() / (oe_base_nr - 1));
+            ocsv << "," << omn << "," << ostd << "," << to.minCoeff() << "," << to.maxCoeff();
+            ocsv << "," << smn << "," << sstd << "," << t.minCoeff() << "," << t.maxCoeff();
+            ocsv << "," << r.conflict_z[k] << "," << r.conflict_step[k];
+            ocsv << "," << (per_obs_conflict.find(oname) != per_obs_conflict.end()) << endl;
+        }
+    }
+    ocsv.close();
+
+    //per realization distances of the data, realizations down, groups across
+    ofstream rcsv(file_manager->get_base_filename() + file_tag + ".pdc_maha_real.csv");
+    if (rcsv.bad())
+        throw runtime_error("L2PhiHandler::detect_maha_group_conflict() error opening real csv");
+    rcsv << "real_name";
+    for (auto& r : maha_results)
+        if (!r.skipped)
+            rcsv << "," << pest_utils::lower_cp(r.group);
+    rcsv << endl;
+    for (int i = 0; i < real_names.size(); i++)
+    {
+        rcsv << pest_utils::lower_cp(real_names[i]);
+        for (auto& r : maha_results)
+            if (!r.skipped)
+                rcsv << "," << r.data_d2[i];
+        rcsv << endl;
+    }
+    rcsv.close();
+    return maha_conflict;
 }
 
 void L2PhiHandler::report_group(bool echo) {
@@ -4467,7 +4766,18 @@ map<string,map<string,double>> L2PhiHandler::get_meas_phi_weight_ensemble(Observ
     map<string,map<string,double>> phi_map;
     vector<string> base_real_names = oe_base->get_real_names(), oe_real_names = oe.get_real_names();
     Eigen::MatrixXd resid = get_obs_resid(oe);// this is (Ho - Hs)
-    Eigen::MatrixXd wmat = weights.get_eigen(vector<string>(),oe.get_var_names());
+    // the weight rows are matched to the obs ensemble rows by realization name, the same as
+    // the residuals are.  (by position only if the weight ensemble has other names)
+    vector<string> w_real_names = weights.get_real_names();
+    set<string> sw_real_names(w_real_names.begin(), w_real_names.end());
+    bool by_name = true;
+    for (auto& n : oe_real_names)
+        if (sw_real_names.find(n) == sw_real_names.end())
+        {
+            by_name = false;
+            break;
+        }
+    Eigen::MatrixXd wmat = weights.get_eigen(by_name ? oe_real_names : vector<string>(),oe.get_var_names());
     assert(oe_real_names.size() == resid.rows());
     int num_threads = pest_scenario->get_pestpp_options().get_ies_num_threads();
     stringstream ss;
@@ -5097,7 +5407,7 @@ pair<Parameters, Observations> save_real_par_rei(Pest& pest_scenario, ParameterE
 
 	if (vmap.find(tag) != vmap.end())
 	{
-		ParamTransformSeq pts = pest_scenario.get_base_par_tran_seq();
+		const ParamTransformSeq& pts = pest_scenario.get_base_par_tran_seq();
 		Parameters pars;
 		pars.update(pe.get_var_names(), eigenvec_2_stlvec(pe.get_real_vector(tag)));
 		if (pe.get_trans_status() == ParameterEnsemble::transStatus::NUM) {
@@ -5632,9 +5942,10 @@ void EnsembleMethod::sanity_checks()
 
     for (auto& fac : ppo->get_ies_reinflate_factor())
     {
-        if (fac <= 0.0)
+        // a negative factor down to -1.0 is used with a negative ies_reinflate_num_reals
+        if ((fac == 0.0) || (fac < -1.0))
         {
-            warnings.push_back("reinflation factor <= 0.0");
+            warnings.push_back("reinflation factor is 0.0 or less than -1.0");
         }
         else if (fac > 1.0)
         {
@@ -6130,7 +6441,7 @@ int EnsembleMethod::initialize_prepare(int cycle, bool run, bool use_existing)
             return 0;
         }
 
-        ParamTransformSeq pts = pe.get_par_transform();
+        const ParamTransformSeq& pts = pe.get_par_transform();
 		
 		ParameterEnsemble _pe(&pest_scenario, &rand_gen);
 		if (cycle == NetPackage::NULL_DA_CYCLE)
@@ -6898,7 +7209,7 @@ int EnsembleMethod::initialize_prepare(int cycle, bool run, bool use_existing)
         }
 
 
-        ParamTransformSeq pts = pe.get_par_transform();
+        const ParamTransformSeq& pts = pe.get_par_transform();
 
         ParameterEnsemble _pe(&pest_scenario, &rand_gen);
         _pe.reserve(vector<string>(), pe.get_shared_var_names());
@@ -7328,16 +7639,49 @@ void EnsembleMethod::initialize_finish(int cycle)
 	pcs = ParChangeSummarizer(&pe_base, &file_manager, &output_file_writer);
 	message(1,"checking for prior-data conflict");
     vector<string> in_conflict = ph.detect_simulation_data_conflict(oe,".0.pdc.csv");
+    int num_pdc_conflict = in_conflict.size();
+    if ((ppo->get_ies_pdc_maha()) && (ppo->get_ies_no_noise()))
+    {
+        message(0, "NOTE: mahalanobis pdc check (ies_pdc_maha) not done: no obs noise is being used (ies_no_noise), so there is no measurement noise level to check against.  give obs noise (e.g. a 'standard_deviation' column in the external obs data) to use it");
+    }
+    else if (ppo->get_ies_pdc_maha())
+    {
+        message(1, "checking for prior-data conflict by obs group (mahalanobis)");
+        performance_log->log_event("mahalanobis pdc check");
+        vector<string> maha_conflict = ph.detect_maha_group_conflict(oe, ".0");
+        set<string> counted(in_conflict.begin(), in_conflict.end());
+        int num_new = 0;
+        for (auto& oname : maha_conflict)
+        {
+            if (counted.find(oname) != counted.end())
+                continue;
+            in_conflict.push_back(oname);
+            counted.insert(oname);
+            num_new++;
+        }
+        if (maha_conflict.size() > 0)
+        {
+            ss.str("");
+            ss << "WARNING: " << maha_conflict.size() << " non-zero weighted observations are in conflict";
+            ss << " by obs group (mahalanobis), " << num_new << " of them not flagged by the per-obs check." << endl;
+            message(0, ss.str());
+            cout << "...see " << file_manager.get_base_filename() << ".0.pdc_maha.csv and .0.pdc_maha_conflict.csv" << endl << endl;
+            file_manager.rec_ofstream() << "...see " << file_manager.get_base_filename() << ".0.pdc_maha.csv and .0.pdc_maha_conflict.csv" << endl << endl;
+        }
+    }
 	if (in_conflict.size() > 0)
 	{
-		ss.str("");
-		ss << "WARNING: " << in_conflict.size() << " non-zero weighted observations are in conflict";
-		ss << " with the prior simulated ensemble." << endl;
-		message(0, ss.str());
+		if (num_pdc_conflict > 0)
+		{
+			ss.str("");
+			ss << "WARNING: " << num_pdc_conflict << " non-zero weighted observations are in conflict";
+			ss << " with the prior simulated ensemble." << endl;
+			message(0, ss.str());
 
-		cout << "...see " << file_manager.get_base_filename() << ".0.pdc.csv" << " for listing of conflicted observations" << endl << endl;
-		ofstream& frec = file_manager.rec_ofstream();
-        frec << "...see " << file_manager.get_base_filename() << ".0.pdc.csv" << " for listing of conflicted observations" << endl << endl;
+			cout << "...see " << file_manager.get_base_filename() << ".0.pdc.csv" << " for listing of conflicted observations" << endl << endl;
+			ofstream& frec = file_manager.rec_ofstream();
+			frec << "...see " << file_manager.get_base_filename() << ".0.pdc.csv" << " for listing of conflicted observations" << endl << endl;
+		}
 
 		if (!ppo->get_ies_drop_conflicts())
 		{
@@ -8200,7 +8544,7 @@ void EnsembleMethod::transfer_dynamic_state_from_oe_to_initial_pe(ParameterEnsem
 			par2col_map[par_dyn_state_names[i]] = i;
 
 		ParameterEnsemble::transStatus org_status = _pe.get_trans_status();
-		ParamTransformSeq bts = pest_scenario.get_base_par_tran_seq();
+		const ParamTransformSeq& bts = pest_scenario.get_base_par_tran_seq();
 		Eigen::MatrixXd mat = _oe.get_eigen(vector<string>(), obs_dyn_state_names);
 		stringstream ss;
 		ss << "transferring " << obs_dyn_state_names.size() << " dynamic states from obs to par ensemble for " << _pe.shape().first << " realizations";
@@ -8263,7 +8607,7 @@ void EnsembleMethod::transfer_dynamic_state_from_oe_to_final_pe(ParameterEnsembl
             par2col_map[final_par_dyn_state_names[i]] = i;
 
         ParameterEnsemble::transStatus org_status = _pe.get_trans_status();
-        ParamTransformSeq bts = pest_scenario.get_base_par_tran_seq();
+        const ParamTransformSeq& bts = pest_scenario.get_base_par_tran_seq();
         Eigen::MatrixXd mat = _oe.get_eigen(vector<string>(), final_obs_dyn_state_names);
 
         if (org_status == ParameterEnsemble::transStatus::NUM)
@@ -8544,6 +8888,7 @@ void EnsembleMethod::get_mda_factors(bool last_iter, vector<double>& inflation_f
 	{
 		mda_seg_start = iter;
 		mda_lambdas.clear();
+		mda_rejected.clear();
 		mda_restart = false;
 	}
 	int seg_iter = iter - mda_seg_start + 1;
@@ -8596,8 +8941,12 @@ void EnsembleMethod::get_mda_factors(bool last_iter, vector<double>& inflation_f
 		for (auto& mda_fac : mda_lambdas)
 		{		
 			tot += (1.0 / mda_fac);
+			// a rejected iteration left the par ensemble alone, so its 1/alpha was not spent
 			if (ii<seg_iter)
-				tot_fac1 += (1.0 / mda_fac);
+			{
+				if (mda_rejected.find(ii) == mda_rejected.end())
+					tot_fac1 += (1.0 / mda_fac);
+			}
 			else
 				tot_fac2 += (1.0 / mda_fac);
 			ii += 1;			
@@ -8946,7 +9295,41 @@ UpgradeStatus EnsembleMethod::check_noniterative_shortcut(UpgradeContext& ctx)
 	{
 		message(1, "non-iterative state-estimation detected, not evaluating update ensemble for current cycle");
 		pe = ctx.pe_lams[0];
-		//move the estimated states to the oe, which will then later be transferred back to the pe
+		//move the estimated states to the oe, which will then later be transferred back to the pe.
+		//the update ensemble is not run, so without this the oe still holds the forecast states
+		//and the update is lost when the simulated states go back into the pe at the end of the cycle
+		//only the states that are in the par ensemble can be moved this way.  where the pars
+		//being estimated are final states (linked to the initial states with state_par_link),
+		//the initial states are not in the par ensemble and get their values at the end of the cycle
+		vector<string> pe_var_names = pe.get_var_names();
+		set<string> s_pe_var_names(pe_var_names.begin(), pe_var_names.end());
+		vector<string> t_par_names, t_obs_names;
+		for (int i = 0; i < par_dyn_state_names.size() && i < obs_dyn_state_names.size(); i++)
+		{
+			if (s_pe_var_names.find(par_dyn_state_names[i]) != s_pe_var_names.end())
+			{
+				t_par_names.push_back(par_dyn_state_names[i]);
+				t_obs_names.push_back(obs_dyn_state_names[i]);
+			}
+		}
+		if (t_par_names.size() > 0)
+		{
+			const ParamTransformSeq& bts = pest_scenario.get_base_par_tran_seq();
+			Eigen::MatrixXd mat = pe.get_eigen(oe.get_real_names(), t_par_names);
+			if (pe.get_trans_status() == ParameterEnsemble::transStatus::NUM)
+			{
+				Parameters base_pars = pest_scenario.get_ctl_parameters();
+				bts.ctl2numeric_ip(base_pars);
+				for (int i = 0; i < mat.rows(); i++)
+				{
+					Parameters pars = base_pars;
+					pars.update(t_par_names, mat.row(i));
+					bts.numeric2ctl_ip(pars);
+					mat.row(i) = pars.get_data_eigen_vec(t_par_names);
+				}
+			}
+			oe.replace_col_vals(t_obs_names, mat);
+		}
 		ph.update(oe, pe, weights);
         double best_mean = ph.get_representative_phi(L2PhiHandler::phiType::COMPOSITE);
 		best_mean_phis.push_back(best_mean);
@@ -9513,6 +9896,12 @@ UpgradeStatus EnsembleMethod::accept_or_reject(UpgradeContext& ctx, bool use_mda
 			message(0, "only updating realizations with reduced phi");
 			update_reals_by_phi(ctx.pe_lams[ctx.best_idx], ctx.oe_lam_best);
 		}
+		else
+		{
+			// nothing is kept from a rejected mda iteration, so its inflation factor goes
+			// back to the iterations that are left (see get_mda_factors)
+			mda_rejected.insert(iter - mda_seg_start + 1);
+		}
 		ph.update(oe, pe, weights);
 		//re-check phi
 		double new_best_mean;
@@ -9717,6 +10106,14 @@ void EnsembleMethod::end_iteration(int cycle)
 	ss.str("");
 	ss << "." << iter << ".pdc.csv";
 	ph.detect_simulation_data_conflict(oe, ss.str());
+	if (pest_scenario.get_pestpp_options().get_ies_pdc_maha())
+	{
+		ss.str("");
+		ss << "." << iter;
+		vector<string> maha_conflict = ph.detect_maha_group_conflict(oe, ss.str());
+		if (maha_conflict.size() > 0)
+			message(1, "number of obs in conflict by obs group (mahalanobis): ", (int)maha_conflict.size());
+	}
 	ph.write(iter, run_mgr_ptr->get_total_runs());
 	if (pest_scenario.get_pestpp_options().get_ies_save_rescov())
 		ph.save_residual_cov(oe, iter);
@@ -9794,7 +10191,8 @@ void EnsembleMethod::reinflate_par_ensemble(double reinflate_factor,int reinflat
 	if (reinflate_num_reals < 0) {
 		message(1,"draw new parameter ensemble from current ensemble of size ",abs(reinflate_num_reals));
 		anoms = pe.get_eigen_anomalies();
-		anoms *= 1.0/sqrt(static_cast<double>(anoms.rows()));
+		// 1/sqrt(N-1), so the new realizations have the variance of the current ensemble
+		anoms *= 1.0/sqrt(static_cast<double>(max((int)anoms.rows() - 1, 1)));
 		Eigen::MatrixXd draws(anoms.rows(),pebase_real_names.size());
 		draws.setZero();
 		performance_log->log_event("making standard normal draws");
@@ -9809,7 +10207,9 @@ void EnsembleMethod::reinflate_par_ensemble(double reinflate_factor,int reinflat
 		performance_log->log_event("making standard normal draws");
 		anoms = (anoms.transpose() * draws).transpose();
 		draws.resize(0,0);
-		if (abs(reinflate_factor) < 1.0) {
+		// a negative factor, down to -1.0, asks for a scaled prior realization to be added to
+		// each new realization.  a positive factor adds nothing here
+		if (reinflate_factor < 0.0) {
 			performance_log->log_event("adding scaled prior anomalies to new ensemble");
 			Eigen::MatrixXd pranoms = pe_base.get_eigen_anomalies(pebase_real_names, pe.get_var_names(),
 				pest_scenario.get_pestpp_options().get_ies_center_on());
@@ -9881,6 +10281,16 @@ void EnsembleMethod::reinflate_par_ensemble(double reinflate_factor,int reinflat
     pe = new_pe;
     new_pe = ParameterEnsemble();
     report_and_save(NetPackage::NULL_DA_CYCLE);
+    //reinflation does not go through end_iteration, so the mahalanobis pdc check is done
+    //here on the reinflated ensemble (and before the phi update so its group counts are fresh)
+    if (pest_scenario.get_pestpp_options().get_ies_pdc_maha())
+    {
+        ss.str("");
+        ss << "." << iter;
+        vector<string> maha_conflict = ph.detect_maha_group_conflict(oe, ss.str());
+        if (maha_conflict.size() > 0)
+            message(1, "number of obs in conflict by obs group (mahalanobis) after reinflation: ", (int)maha_conflict.size());
+    }
     ph.update(oe,pe,weights);
     message(0,"reinflation phi report:");
 

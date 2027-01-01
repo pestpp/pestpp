@@ -21,7 +21,7 @@ public:
 
 	AutoAdaLocThread(PerformanceLog *_performance_log, ofstream *_f_out, int _iter, int _ies_verbose, int _npar, int _nobs, vector<int> &_par_indices,
 		Eigen::MatrixXd &_pe_diff, Eigen::MatrixXd &_oe_diff, Eigen::ArrayXd &_par_std, Eigen::ArrayXd &_obs_std, vector<string> &_par_names, vector<string> &_obs_names,
-		vector<Eigen::Triplet<double>> &_triplets, double _sigma_dist, map<string,set<string>> &_list_obs);
+		vector<Eigen::Triplet<double>> &_triplets, double _sigma_dist, const vector<vector<char>> &_obs_masks, const vector<int> &_par_mask_idx);
 
 	//Eigen::DiagonalMatrix<double, Eigen::Dynamic> get_matrix_from_map(vector<string> &names, map<string, double> &dmap);	
 	//Eigen::MatrixXd get_matrix_from_map(int num_reals, vector<string> &names, map<string, Eigen::VectorXd> &emap);
@@ -41,8 +41,8 @@ private:
 	vector<Eigen::Triplet<double>> &triplets;
 	PerformanceLog *performance_log;
 	ofstream *f_out;
-	map<string, set<string>> list_obs;
-	map<int, string> idx2obs;
+	const vector<vector<char>> &obs_masks;
+	const vector<int> &par_mask_idx;
 	mutex pe_diff_lock, oe_diff_lock, par_indices_lock, pfm_lock;
 	mutex f_out_lock, par_names_lock, obs_names_lock;
 	mutex triplets_lock;

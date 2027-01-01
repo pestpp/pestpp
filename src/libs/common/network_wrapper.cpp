@@ -605,6 +605,23 @@ string w_get_error_msg()
 	return err_msg.str();
 }
 
+// how long a recv() on this socket waits for the next bytes before it gives up with an error.
+// 0 or less turns it off (wait for ever).  it is a limit on silence, not on the whole
+// message: a big message arriving slowly but steadily is never cut off
+bool w_set_recv_timeout(int sockfd, int seconds)
+{
+	if (seconds < 0) seconds = 0;
+#ifdef OS_WIN
+	DWORD ms = (DWORD)seconds * 1000;
+	return setsockopt(sockfd, SOL_SOCKET, SO_RCVTIMEO, (const char*)&ms, sizeof(ms)) == 0;
+#else
+	struct timeval tv;
+	tv.tv_sec = seconds;
+	tv.tv_usec = 0;
+	return setsockopt(sockfd, SOL_SOCKET, SO_RCVTIMEO, (const char*)&tv, sizeof(tv)) == 0;
+#endif
+}
+
 /**
  * @brief W sleep.
  *

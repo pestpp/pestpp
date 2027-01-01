@@ -84,6 +84,13 @@ public:
 	set<string> get_duplicates() { return duplicates;  }
 
 	int get_num_feasible(){ return feas_member_struct.size();}
+	//the infeasible members of the last update() and the size of their violation
+	map<string, double> get_infeas() { return infeas; }
+	//true if first dominates second and they are not the same
+	bool dominates(const map<string, double>& first, const map<string, double>& second)
+	{
+		return first_dominates_second(first, second) && !first_equals_second(first, second);
+	}
 
 private:
 	
@@ -146,14 +153,16 @@ private:
 	double get_obj_sd(const map<string, double>& member, const string& obj_name) const;
 	double dominance_probability(const map<string, double>& first, const map<string, double>& second);
 	double dominance_prob_adhoc(map<string, double>& first, map<string, double>& second);
-	bool prob_pareto, ppd_sort;
-	double ppd_beta;
+	//set by the callers before a sort.  given values here so that update() called on its own
+	//does not sort by whatever was in memory (it went down the ppd path on linux)
+	bool prob_pareto = false, ppd_sort = false;
+	double ppd_beta = 0.5;
 	vector<double> ppd_range;
 
 	//normal pdf/cdf for the PPD dominance probability
 	double std_norm_df(double x, double mu, double sd, bool cumdf);
 	map<string, map<string, double>> fit_lookup;
-	int iter;
+	int iter = 0;
 };
 
 
@@ -201,6 +210,9 @@ public:
 	/// runs the same steps in the same order rather than an approximation of them.
 	void solve_generation();
 	void finalize();
+	//mou_archive_stack_eval: run the stack at every archive member that doesnt have one and
+	//re-sort the archive with each member shifted by its own stack
+	void archive_stack_eval();
 
 	// One generation, as separately callable phases: generate -> run -> evaluate -> report.
 	// iterate_to_solution() is the in-tree composition of exactly these calls.
@@ -258,6 +270,9 @@ protected:
 	MouMateType get_mattype();
 	vector<MouGenType> get_gen_types();
 	bool get_risk_obj() const { return pest_scenario.get_pestpp_options().get_mou_risk_obj(); }
+	//protected so the selftest can check the sbx children directly
+	void get_sbx_child_values(const double& p1, const double& p2, const double& lbnd, 
+		const double& ubnd, const double& eta, double& rnd, double& c1, double& c2);
 private:
 	double epsilon = 1.0e-15;
 	Pest& pest_scenario;
@@ -340,8 +355,15 @@ private:
 	map<string, int> init_real_run_ids;
 	ParameterEnsemble dp, dp_archive;
 	ObservationEnsemble op, op_archive;
+	//with chance constraints, op holds the current population's risk-shifted values; this is
+	//the same population before shifting, so parents can be shifted again together with the
+	//children against the current stacks
+	ObservationEnsemble op_unshifted;
 
 	map<string,Eigen::VectorXd> par_sim_map, obs_sim_map, pso_velocity_map;
+	//fixed par values for every member in the multi-gen maps, laid out like FixedParInfo
+	//(par name -> member name -> value) so they go straight back into a rebuilt population
+	map<string, map<string, double>> fixed_sim_map;
 
 	ParameterEnsemble pso_velocity, pso_pbest_dp;
 	ObservationEnsemble pso_pbest_op;
@@ -359,6 +381,13 @@ private:
 	vector<int> run_population(ParameterEnsemble& _dp, ObservationEnsemble& _op, bool allow_chance);
 
 	void queue_chance_runs(ParameterEnsemble& _dp);
+	//opt_chance_points = pareto: which members get a stack
+	vector<string> get_space_filling_members(ParameterEnsemble& _dp, int num_members);
+	vector<string> get_pareto_chance_members(int num_members);
+	//opt_num_chance_points: generation and number of members to run the stack at
+	map<int, int> num_chance_points_schedule;
+	void initialize_num_chance_points();
+	int get_num_chance_points(int gen);
 	ObservationEnsemble get_chance_shifted_op(ParameterEnsemble& _dp, ObservationEnsemble& _op, string& opt_member);
 
 	void initialize_pso();
@@ -413,8 +442,6 @@ private:
 	Eigen::VectorXd hybrid_pm(Eigen::VectorXd& parent1, double mutation_probability, double disrupt_probabilty, 
 		vector<string>& _dv_names, Parameters& lbnd, Parameters& ubnd);
 	pair<double, double> get_betas(double v1, double v2, double distribution_index);
-	void get_sbx_child_values(const double& p1, const double& p2, const double& lbnd, 
-		const double& ubnd, const double& eta, double& rnd, double& c1, double& c2);
 
 
 	pair<Parameters, Observations> get_optimal_solution(ParameterEnsemble& _dp, ObservationEnsemble& _oe, string& opt_member_name);

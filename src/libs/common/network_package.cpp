@@ -440,7 +440,14 @@ pair<int,string>  NetPackage::recv(int sockfd, panther_auth::Session* sess, int6
 			data.resize(data_len, '\0');
 			if (data_len > 0) {
 				n = w_recvall(sockfd, &data[0], &data_len);
-				if (data_len != buf_sz - header_sz)
+				// a receive that failed (including panther_recv_timeout_secs running out) stays
+				// a receive failure; only a short read on a good connection is a corrupt message
+				if (n < 1)
+				{
+					ss.str("");
+					ss << "NetPackage::recv error reading data: received " << data_len << " of " << buf_sz - header_sz << " bytes";
+				}
+				else if (data_len != buf_sz - header_sz)
 				{
 					n = -2;
 					ss.str("");

@@ -31,6 +31,8 @@
 #include <cstring>
 #include <map>
 #include <algorithm>
+#include <chrono>
+#include <thread>
 #include "system_variables.h"
 #include "Transformable.h"
 #include "utilities.h"
@@ -81,7 +83,9 @@ void RunManagerSerial::run(Parameters* pars, Observations* obs)
     thread run_thread(&RunManagerSerial::run_async, this, &f_terminate, &f_finished, std::ref(run_exception),
                       pars, obs);
 
-
+    // wait between checks on the run: starts at 1 ms so a fast model is not held up,
+    // doubles to 20 ms so a long run does not keep a core busy
+    int wait_ms = 1;
     while (true)
     {
 
@@ -119,7 +123,8 @@ void RunManagerSerial::run(Parameters* pars, Observations* obs)
             f_terminate.set(true);
             break;
         }
-
+        std::this_thread::sleep_for(std::chrono::milliseconds(wait_ms));
+        wait_ms = std::min(20, wait_ms * 2);
     }
     // single join for every exit path: the exception/quit branches above set
     // f_terminate and break here rather than joining themselves, so run_thread
@@ -127,6 +132,10 @@ void RunManagerSerial::run(Parameters* pars, Observations* obs)
     run_thread.join();
     if (run_exception)
         rethrow_exception(run_exception);
+    // stopped (pest.stp or an observer's STOP_BATCH) before the model finished: the outputs
+    // were never read, so this is a failed run, not a good one full of no-data values
+    if (!f_finished.get())
+        throw runtime_error("model run stopped before it finished");
 }
 
 /**
@@ -141,6 +150,8 @@ void RunManagerSerial::run()
 	const vector<string> &obs_name_vec = file_stor.get_obs_name_vec();
 
 	stringstream message;
+	// a STOP_BATCH from the observer ends the batch it was given in, not every batch after it
+	progress_stop_requested = false;
 	int nruns = get_outstanding_run_ids().size();
 	message.str("");
 	message << endl << endl << endl << "    ---  starting serial run manager for " << nruns << " runs ---    " << endl << endl << endl;

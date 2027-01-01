@@ -136,7 +136,9 @@ void matrix_del_rows_cols(Eigen::SparseMatrix<double> &mat, const vector<size_t>
 {
 	if (!id_vec.empty())
 	{
-		size_t ncols = mat.cols();
+		// the permutation is square, sized by the dimension being cut (rows and columns
+		// together only works on a square matrix)
+		size_t n_dim = perm_cols ? mat.cols() : mat.rows();
 		set<int> del_set(id_vec.begin(), id_vec.end());
 
 		std::vector<Eigen::Triplet<int> > triplet_list;
@@ -144,7 +146,7 @@ void matrix_del_rows_cols(Eigen::SparseMatrix<double> &mat, const vector<size_t>
 		// add rows to be retained to the beginning of the  permutation matrix
 		int icol_new = 0;
 		int n_save = 0;
-		for (int icol_old = 0; icol_old<ncols; ++icol_old)
+		for (int icol_old = 0; icol_old<n_dim; ++icol_old)
 		{
 			if (del_set.find(icol_old) == del_set.end())
 			{
@@ -159,7 +161,7 @@ void matrix_del_rows_cols(Eigen::SparseMatrix<double> &mat, const vector<size_t>
 			triplet_list.push_back(Eigen::Triplet<int>(icol_old, icol_new, 1));
 			++icol_new;
 		}
-		Eigen::SparseMatrix<double> perm_sparse_matrix(ncols, ncols);
+		Eigen::SparseMatrix<double> perm_sparse_matrix(n_dim, n_dim);
 		perm_sparse_matrix.setZero();
 		perm_sparse_matrix.setFromTriplets(triplet_list.begin(), triplet_list.end());
 		Eigen::SparseMatrix<double> new_matrix;

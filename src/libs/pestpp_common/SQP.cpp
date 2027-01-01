@@ -38,6 +38,18 @@ static void drive_run_batch(RunManagerAbstract* run_mgr_ptr, double slice_sec = 
 
 
 
+// the cma archive keeps the members with the lowest values.  for a maximise run it is handed
+// minus the objective, so the best members are still the ones it keeps
+static map<string, double> sqp_obj_for_ranking(const map<string, double>& obj_map, bool maximize)
+{
+	if (!maximize)
+		return obj_map;
+	map<string, double> ranked;
+	for (auto& o : obj_map)
+		ranked[o.first] = -1.0 * o.second;
+	return ranked;
+}
+
 bool SqpFilter::accept(double obj_val, double violation_val, double violation_padded, Parameters p, Observations o, string rname, int iter, bool keep)
 {
 	FilterRec candidate{ obj_val, violation_val,iter, p, o, rname, violation_padded };
@@ -48,10 +60,12 @@ bool SqpFilter::accept(double obj_val, double violation_val, double violation_pa
 	}
 
 	FilterRec candidate_with_tol = candidate;
+	//the margin makes the candidate look a little worse, by obj_tol times the size of its
+	//objective.  (times (1 + obj_tol) did the opposite for a negative objective)
 	if (minimize)
-		candidate_with_tol.obj_val *= (1 + obj_tol);
+		candidate_with_tol.obj_val += obj_tol * abs(candidate_with_tol.obj_val);
 	else
-		candidate_with_tol.obj_val *= (1 - obj_tol);
+		candidate_with_tol.obj_val -= obj_tol * abs(candidate_with_tol.obj_val);
 	candidate_with_tol.viol_val *= (1 + viol_tol);
 
 	bool accept = true;
@@ -773,6 +787,35 @@ void SeqQuadProgram::sanity_checks()
 	}
 
 
+	{
+		string scale_mode = pest_utils::upper_cp(ppo->get_sqp_bfgs_initial_scaling());
+		set<string> scale_modes = { "YY_SY", "SY_SS", "SY_YY", "IDENTITY", "AUTO" };
+		if (scale_modes.find(scale_mode) == scale_modes.end())
+		{
+			ss.str("");
+			ss << "'sqp_bfgs_initial_scaling' is '" << ppo->get_sqp_bfgs_initial_scaling() << "' but should be 'yy_sy','sy_ss','sy_yy','identity' or 'auto'";
+			errors.push_back(ss.str());
+		}
+	}
+	//a prior information constraint gets a row in the constraint jacobian from its factors,
+	//which only works if it is linear in the dec vars.  a log term on a dec var is not, so
+	//say so here rather than part way through the run when it first joins the working set
+	{
+		set<string> sdv(dv_names.begin(), dv_names.end());
+		for (auto& pi_name : constraints.get_pi_constraint_names())
+		{
+			for (auto& atom : pest_scenario.get_prior_info().get_pi_rec(pi_name).get_atoms())
+			{
+				if ((atom.log_trans) && (sdv.find(atom.par_name) != sdv.end()))
+				{
+					ss.str("");
+					ss << "prior information constraint '" << pi_name << "' has a log term for dec var '" << atom.par_name
+					   << "'. pestpp-sqp needs prior information constraints to be linear in the dec vars";
+					errors.push_back(ss.str());
+				}
+			}
+		}
+	}
 	if (warnings.size() > 0)
 	{
 		message(0, "sanity_check warnings");
@@ -916,6 +959,19 @@ void SeqQuadProgram::initialize_objfunc()
 			}
 			throw_sqp_error(ss.str());
 		}
+
+		// a dec var the objective does not mention has a coefficient of 0.  the gradient and
+		// objective loops look up every dec var, so leaving it out used to throw a bare
+		// 'map::at' with nothing saying which dec var was missing
+		vector<string> not_in_obj;
+		for (auto& dv : dv_names)
+			if (obj_func_coef_map.find(dv) == obj_func_coef_map.end())
+			{
+				obj_func_coef_map[dv] = 0.0;
+				not_in_obj.push_back(dv);
+			}
+		if (not_in_obj.size() > 0)
+			message(1, "decision variables not in the objective function, given a coefficient of 0: ", not_in_obj);
 	}
 }
 
@@ -1345,7 +1401,7 @@ int SeqQuadProgram::initialize_prepare()
 		message(0, "'noptmax'=0, running control file parameter values and quitting");
 		
 		current_ctl_dv_values = pest_scenario.get_ctl_parameters();
-		ParamTransformSeq pts = dv.get_par_transform();
+		const ParamTransformSeq& pts = dv.get_par_transform();
 
 		ParameterEnsemble _pe(&pest_scenario, &rand_gen);
 		_pe.reserve(vector<string>(), pest_scenario.get_ctl_ordered_par_names());
@@ -1623,7 +1679,7 @@ void SeqQuadProgram::prep_4_fd_grad()
 		{
 			//make the initial base run
 			cout << "  ---  running the model once with initial decision variables  ---  " << endl;
-			ParamTransformSeq pts = pest_scenario.get_base_par_tran_seq();
+			const ParamTransformSeq& pts = pest_scenario.get_base_par_tran_seq();
 			int run_id = run_mgr_ptr->add_run(pts.ctl2model_cp(current_ctl_dv_values));
 			queue_chance_runs();
 
@@ -1982,7 +2038,7 @@ int SeqQuadProgram::prep_4_ensemble_grad_prepare()
 		Parameters pars;
 		vector<double> mv = dv.get_mean_stl_var_vector();
 		pars.update(dv.get_var_names(), dv.get_mean_stl_var_vector());
-		ParamTransformSeq pts = dv.get_par_transform();
+		const ParamTransformSeq& pts = dv.get_par_transform();
 
 		ParameterEnsemble _pe(&pest_scenario, &rand_gen);
 		_pe.reserve(vector<string>(), dv.get_var_names());
@@ -2119,7 +2175,7 @@ void SeqQuadProgram::prep_4_ensemble_grad_finish()
 	/*vector<double> vals = dv.get_mean_stl_var_vector();
 	vector<string> names = dv.get_var_names();
 	current_ctl_dv_values.update(names, vals);
-	ParamTransformSeq pts = pest_scenario.get_base_par_tran_seq();
+	const ParamTransformSeq& pts = pest_scenario.get_base_par_tran_seq();
 	pts.numeric2ctl_ip(current_ctl_dv_values);
 	vals = oe.get_mean_stl_var_vector();
 	names = oe.get_var_names();
@@ -2412,10 +2468,14 @@ bool SeqQuadProgram::hessian_update_bfgs(Eigen::VectorXd s_k, Eigen::VectorXd y_
 		{
 			if (get_use_ensemble_grad() && dv.shape().first >= 2)
 			{
+				// calc_objective_hessian returns an empty Covariance only when it fails.  this test
+				// used to be the other way round, and the result was never kept, so a good ensemble
+				// hessian was thrown away for identity under a 'failed' message
 				Covariance obj_hessian = calc_objective_hessian();
-				if (obj_hessian.get_col_names().empty())
+				if (!obj_hessian.get_col_names().empty())
 				{
 					stosag_success = true;
+					hessian = obj_hessian;
 					ss.str("");
 					ss << "successfully computed ensemble-approximated Hessian" << endl;
 					message(1, ss.str());
@@ -2443,62 +2503,78 @@ bool SeqQuadProgram::hessian_update_bfgs(Eigen::VectorXd s_k, Eigen::VectorXd y_
 		return true;
 	}
 
-	// Check curvature condition and apply Powell's damping if needed
 	double s_dot_y = y_k.dot(s_k); //Eq. 6.7 Nocedal and Wright, p. 137
-	if (s_dot_y <= eps * s_k.norm() * y_k.norm())
-	{
-		ss << "applying Powell's damping to maintain positive definiteness" << endl;
-		Eigen::VectorXd Hs = (*old_hessian.e_ptr()) * s_k;
-		double s_dot_Hs = s_k.dot(Hs); //skTBksk rhs of Eq 18.14 in Nocedal and Wright, p. 537
-
-		// Powell's damping formula
-		double theta = 1.0;
-		if (s_dot_y < damping_factor * s_dot_Hs)
-			theta = (1.0 - damping_factor) * s_dot_Hs / (s_dot_Hs - s_dot_y); //lhs of Eq. 18.15 in Nocedal and Wright, p. 537
-
-		// Modify y_k with damping
-		y_k = theta * y_k + (1.0 - theta) * Hs; //r_k before Eq. 18.15 in Nocedal and Wright, p. 537
-		s_dot_y = y_k.dot(s_k);  // Recalculate with damped y_k
-
-		if (s_dot_y < min_s_dot_y * s_k.norm() * y_k.norm())
-		{
-			ss.str("");
-			ss << "skipping BFGS update - s^T y too small even after damping" << endl;
-			message(1, ss.str());
-			return false;
-		}
-	}
-
 	// BFGS Update formula with scaling
 	Eigen::MatrixXd H = regularize_hessian(*old_hessian.e_ptr(), "BFGS update");
 	Eigen::MatrixXd H_new = H;
-
-	// Initial scaling factor (Nocedal & Wright scaling)
+	// Initial scaling factor.  the hessian approximation B is scaled by y.y / s.y (Nocedal and
+	// Wright Eq. 6.20 gives s.y / y.y for the INVERSE hessian approximation)
 	Eigen::MatrixXd H_identity = Eigen::MatrixXd::Identity(H.rows(), H.cols());
 	bool is_identity = H.isApprox(H_identity, 1E-6);
-	if (is_identity || iter == 1)
+	//which scaling: sqp_bfgs_initial_scaling, or the one 'auto' is building a hessian for
+	string scale_mode = bfgs_scale_mode_override;
+	if (scale_mode.empty())
+		scale_mode = pest_utils::upper_cp(pest_scenario.get_pestpp_options().get_sqp_bfgs_initial_scaling());
+	if (scale_mode == "AUTO")
+		scale_mode = "YY_SY"; //the caller works out the rest
+	bfgs_scaled_last_update = false;
+	if ((is_identity || iter == 1) && (s_dot_y > 0.0))
 	{
-		double scale = s_dot_y / (y_k.squaredNorm());
-		
+		bfgs_scaled_last_update = true;
+		double scale = 1.0;
+		if (scale_mode == "YY_SY")
+		{
+			//the reciprocal of Nocedal and Wright Eq. 6.20 (which is for the inverse hessian)
+			scale = y_k.squaredNorm() / s_dot_y;
+		}
+		else if (scale_mode == "SY_SS")
+		{
+			//the curvature along the step: s.y / s.B.s, which is s.y / s.s from identity
+			double s_dot_Bs = s_k.dot(H_new * s_k);
+			if (s_dot_Bs > 0.0)
+				scale = s_dot_y / s_dot_Bs;
+		}
+		else if (scale_mode == "SY_YY")
+		{
+			//Eq. 6.20 itself, applied to the hessian.  this was the behaviour before
+			//sqp_bfgs_initial_scaling existed
+			scale = s_dot_y / y_k.squaredNorm();
+		}
+		else if (scale_mode != "IDENTITY")
+			throw_sqp_error("unrecognized sqp_bfgs_initial_scaling: '" + scale_mode + "', should be yy_sy, sy_ss, sy_yy, identity or auto");
 		if (scale > max_scale || scale < 1.0 / max_scale)
 		{
 			scale = (scale > max_scale) ? max_scale : 1.0 / max_scale;
 		}
-
 		H_new *= scale;
-		ss << "applying initial scaling factor: " << scale << endl;
+		ss << "applying initial scaling factor (" << pest_utils::lower_cp(scale_mode) << "): " << scale << endl;
 		performance_log->log_event(ss.str());
 	}
-
 	// First term: H_k*s_k*s_k^T*H_k from Eq. 6.19, Nocedal and Wright, p. 140
 	Eigen::VectorXd Hs = H_new * s_k;
-	double s_dot_Hs = s_k.dot(Hs); 
+	double s_dot_Hs = s_k.dot(Hs); //skTBksk rhs of Eq 18.14 in Nocedal and Wright, p. 537
 	if (abs(s_dot_Hs) < eps) {
 		ss << "skipping BFGS update - s^T H s too small" << endl;
 		performance_log->log_event(ss.str());
 		return false;
 	}
-
+	// Powell's damping (Nocedal and Wright procedure 18.2, p. 537): when the curvature s.y is
+	// less than damping_factor * s^T B s, y is pulled toward B s so the update stays positive
+	// definite
+	if (s_dot_y < damping_factor * s_dot_Hs)
+	{
+		ss << "applying Powell's damping to maintain positive definiteness" << endl;
+		double theta = (1.0 - damping_factor) * s_dot_Hs / (s_dot_Hs - s_dot_y); //Eq. 18.15
+		y_k = theta * y_k + (1.0 - theta) * Hs; //r_k before Eq. 18.15
+		s_dot_y = y_k.dot(s_k);  // Recalculate with damped y_k
+	}
+	if (s_dot_y < min_s_dot_y * s_k.norm() * y_k.norm())
+	{
+		ss.str("");
+		ss << "skipping BFGS update - s^T y too small even after damping" << endl;
+		message(1, ss.str());
+		return false;
+	}
 	// First term: subtract (H_k s_k s_k^T H_k) / (s_k^T H_k s_k)
 	H_new -= (Hs * Hs.transpose()) / s_dot_Hs;
 
@@ -2530,6 +2606,184 @@ bool SeqQuadProgram::hessian_update_bfgs(Eigen::VectorXd s_k, Eigen::VectorXd y_
 	message(2, "BFGS Hessian update complete");
 
 	return true;
+}
+
+string SeqQuadProgram::pick_bfgs_initial_scaling(map<string, Covariance>& variants, const vector<string>& order)
+{
+	//sqp_bfgs_initial_scaling(auto).  each scaling gives a different hessian, so a different
+	//step from where the run stands now.  the steps are tried, at the usual step lengths, and
+	//the scaling whose step does best is kept.  these runs are only for choosing: the
+	//iteration that follows makes its own candidates with the hessian that is picked
+	stringstream ss;
+	ofstream& frec = file_manager.rec_ofstream();
+	string fallback;
+	for (auto& mode : order)
+		if (variants.find(mode) != variants.end())
+		{
+			fallback = mode;
+			break;
+		}
+	if (!get_use_ensemble_grad())
+	{
+		message(1, "sqp_bfgs_initial_scaling(auto) needs the dec var ensemble, using " + pest_utils::lower_cp(fallback));
+		return fallback;
+	}
+	message(0, "trying the bfgs initial scalings (sqp_bfgs_initial_scaling is 'auto')");
+	dv.reorder(vector<string>(), dv_names);
+	dv.transform_ip(ParameterEnsemble::transStatus::NUM);
+	Eigen::VectorXd base_vec = dv.get_real_vector(BASE_REAL_NAME);
+	Parameters dv_vals = current_ctl_dv_values;
+	dv_vals.update_without_clear(dv_names, base_vec);
+	Observations obs_vals = current_obs;
+	Eigen::VectorXd base_obs_vec = oe.get_real_vector(BASE_REAL_NAME);
+	obs_vals.update_without_clear(oe.get_var_names(), base_obs_vec);
+	Eigen::VectorXd grad = current_grad_vector.get_data_eigen_vec(dv_names);
+	//the cap on the length of a step, as in solve_new_ensemble
+	double rangesq = -1.0;
+	if (pest_scenario.get_pestpp_options().get_sqp_rescale_search_dir())
+	{
+		const ParameterInfo& par_info = pest_scenario.get_ctl_parameter_info();
+		Parameters lbnd = par_info.get_low_bnd(dv_names);
+		Parameters ubnd = par_info.get_up_bnd(dv_names);
+		const ParamTransformSeq& par_transform = pest_scenario.get_base_par_tran_seq();
+		par_transform.ctl2numeric_ip(lbnd);
+		par_transform.ctl2numeric_ip(ubnd);
+		rangesq = 0.0;
+		for (int i = 0; i < dv_names.size(); i++)
+			rangesq += pow(ubnd[dv_names[i]] - lbnd[dv_names[i]], 2);
+		rangesq = pow(rangesq, 0.5);
+	}
+	//the step lengths: the positive sqp_alpha_mults
+	vector<double> alphas;
+	for (auto a : pest_scenario.get_pestpp_options().get_sqp_alpha_mults())
+		if ((a > 0.0) && (find(alphas.begin(), alphas.end(), a) == alphas.end()))
+			alphas.push_back(a);
+	sort(alphas.begin(), alphas.end());
+	if (alphas.size() == 0)
+		alphas.push_back(1.0);
+	Covariance backup_hessian = hessian;
+	map<string, string> cand_mode;
+	map<string, double> cand_alpha;
+	map<string, Eigen::VectorXd> cand_vec;
+	vector<string> cand_names;
+	for (auto& mode : order)
+	{
+		auto v_it = variants.find(mode);
+		if (v_it == variants.end())
+			continue;
+		Eigen::VectorXd search_d;
+		try
+		{
+			pair<Mat, bool> cmat = get_constraint_mat(dv_vals, obs_vals, working_set_tol);
+			vector<string> trial_cnames = cmat.first.get_row_names();
+			Eigen::MatrixXd trial_jco = cmat.first.e_ptr()->toDense();
+			hessian = v_it->second;
+			cached_reg_hessian_valid = false;
+			cached_unconstrained_valid = false;
+			used_hessian = Covariance();
+			search_d = calc_search_direction_vector(dv_vals, obs_vals, grad, &trial_jco, &trial_cnames).first;
+		}
+		catch (const exception& e)
+		{
+			hessian = backup_hessian;
+			message(1, "scaling " + pest_utils::lower_cp(mode) + " gave no step: " + string(e.what()));
+			continue;
+		}
+		hessian = backup_hessian;
+		double dir_norm = search_d.norm();
+		if ((rangesq > 0.0) && (dir_norm > rangesq))
+			search_d = rangesq * search_d / dir_norm;
+		for (auto a : alphas)
+		{
+			ss.str("");
+			ss << "bfgs_scale_" << pest_utils::lower_cp(mode) << "_sv:" << a;
+			string cname = ss.str();
+			cand_names.push_back(cname);
+			cand_mode[cname] = mode;
+			cand_alpha[cname] = a;
+			cand_vec[cname] = base_vec + a * search_d;
+		}
+	}
+	cached_reg_hessian_valid = false;
+	cached_unconstrained_valid = false;
+	used_hessian = Covariance();
+	if (cand_names.size() == 0)
+	{
+		message(1, "no scaling gave a step to try, using " + pest_utils::lower_cp(fallback));
+		return fallback;
+	}
+	ParameterEnsemble dv_trials(&pest_scenario, &rand_gen);
+	dv_trials.set_trans_status(ParameterEnsemble::transStatus::NUM);
+	dv_trials.reserve(cand_names, dv_names);
+	for (auto& cname : cand_names)
+		dv_trials.update_real_ip(cname, cand_vec.at(cname));
+	if (pest_scenario.get_pestpp_options().get_sqp_enforce_bounds())
+		dv_trials.enforce_bounds(performance_log, false);
+	ObservationEnsemble oe_trials = run_candidate_ensemble(dv_trials);
+	if ((oe_trials.shape().first == 0) || (oe_trials.shape().first != dv_trials.shape().first))
+	{
+		message(1, "the trial runs for the bfgs initial scalings did not come back, using " + pest_utils::lower_cp(fallback));
+		return fallback;
+	}
+	map<string, double> omap = get_obj_map(dv_trials, oe_trials);
+	map<string, map<string, double>> vmap = constraints.get_ensemble_violations_map(dv_trials, oe_trials, 0.0, true);
+	//the best trial of each scaling: one that meets the constraints beats one that does not,
+	//then the better objective (the smaller violation if none meets them)
+	map<string, string> best_of_mode;
+	map<string, double> best_obj, best_viol;
+	auto first_is_better = [&](double obj1, double viol1, double obj2, double viol2)
+	{
+		bool feas1 = viol1 <= 1.0E-6, feas2 = viol2 <= 1.0E-6;
+		if (feas1 != feas2)
+			return feas1;
+		if (!feas1)
+			return viol1 < viol2;
+		return (obj_sense == "minimize") ? (obj1 < obj2) : (obj1 > obj2);
+	};
+	for (auto& cname : dv_trials.get_real_names())
+	{
+		if (omap.find(cname) == omap.end())
+			continue;
+		double viol = 0.0;
+		for (const auto& v : vmap[cname])
+			viol += v.second;
+		const string& mode = cand_mode.at(cname);
+		if ((best_of_mode.find(mode) == best_of_mode.end()) ||
+			(first_is_better(omap.at(cname), viol, best_obj.at(mode), best_viol.at(mode))))
+		{
+			best_of_mode[mode] = cname;
+			best_obj[mode] = omap.at(cname);
+			best_viol[mode] = viol;
+		}
+	}
+	string picked;
+	for (auto& mode : order)
+	{
+		if (best_of_mode.find(mode) == best_of_mode.end())
+			continue;
+		//a later scaling has to be better, not just as good, to take the place of an earlier one
+		if ((picked.empty()) || (first_is_better(best_obj.at(mode), best_viol.at(mode), best_obj.at(picked), best_viol.at(picked))))
+			picked = mode;
+	}
+	if (picked.empty())
+	{
+		message(1, "no trial run for the bfgs initial scalings could be used, using " + pest_utils::lower_cp(fallback));
+		return fallback;
+	}
+	ss.str("");
+	ss << "   bfgs initial scaling trials (best step length of each):" << endl;
+	ss << "   " << left << setw(12) << "scaling" << right << setw(14) << "step length" << setw(18) << "objective" << setw(18) << "violation" << endl;
+	for (auto& mode : order)
+	{
+		if (best_of_mode.find(mode) == best_of_mode.end())
+			continue;
+		ss << "   " << left << setw(12) << pest_utils::lower_cp(mode) << right << setw(14) << cand_alpha.at(best_of_mode.at(mode))
+			<< setw(18) << best_obj.at(mode) << setw(18) << best_viol.at(mode) << endl;
+	}
+	frec << ss.str();
+	cout << ss.str();
+	message(1, "bfgs initial scaling chosen: " + pest_utils::lower_cp(picked));
+	return picked;
 }
 
 bool SeqQuadProgram::update_hessian(string how)
@@ -2682,7 +2936,44 @@ bool SeqQuadProgram::update_hessian(string how)
 	}
 
 	if (how == "BFGS")
-		return hessian_update_bfgs(step_k, y_k, old_hessian);
+	{
+		bfgs_scale_mode_override = "";
+		bool updated = hessian_update_bfgs(step_k, y_k, old_hessian);
+		string scale_mode = pest_utils::upper_cp(pest_scenario.get_pestpp_options().get_sqp_bfgs_initial_scaling());
+		//'auto': if this update is one that scales, make the hessian each scaling gives and
+		//keep the one whose step does best
+		if ((scale_mode == "AUTO") && updated && bfgs_scaled_last_update && !seek_ies)
+		{
+			vector<string> order = { "YY_SY", "SY_SS", "SY_YY", "IDENTITY" };
+			map<string, Covariance> variants;
+			//a scaling can leave the update skipped (the scaled hessian has no curvature along
+			//the step).  a run given that scaling carries on with the hessian it had, so that
+			//hessian is what gets tried for it.  scalings that end up skipped all share it, so
+			//it is tried once, under the first of them
+			string kept_mode;
+			for (auto& mode : order)
+			{
+				bfgs_scale_mode_override = mode;
+				if (hessian_update_bfgs(step_k, y_k, old_hessian))
+					variants[mode] = hessian;
+				else if (kept_mode.empty())
+				{
+					kept_mode = mode;
+					variants[mode] = old_hessian;
+					message(1, "scaling " + pest_utils::lower_cp(mode) + " skips this update, trying the hessian as it was");
+				}
+				else
+					message(1, "scaling " + pest_utils::lower_cp(mode) + " skips this update too, same hessian as " + pest_utils::lower_cp(kept_mode));
+			}
+			bfgs_scale_mode_override = "";
+			if (variants.size() > 0)
+			{
+				string picked = pick_bfgs_initial_scaling(variants, order);
+				hessian = variants.at(picked);
+			}
+		}
+		return updated;
+	}
 	else if (how == "SR1")
 		return hessian_update_sr1(step_k, y_k, old_hessian);
 	else
@@ -3038,15 +3329,14 @@ bool SeqQuadProgram::solve_iteration(bool& accept)
 
 		if (pest_scenario.get_pestpp_options().get_sqp_update_hessian())
 		{
-			if (pest_scenario.get_pestpp_options().get_sqp_reset_hessian_every() > 0)
+			//the reset replaces the update on the iterations it falls on, and only on those
+			int reset_every = pest_scenario.get_pestpp_options().get_sqp_reset_hessian_every();
+			if ((reset_every > 0) && ((iter + 1) % reset_every == 0))
 			{
-				if ((iter + 1) % pest_scenario.get_pestpp_options().get_sqp_reset_hessian_every() == 0)
-				{
-					message(1, "resetting hessian to identity");
-					Eigen::SparseMatrix<double> h(dv_names.size(), dv_names.size());
-					h.setIdentity();
-					hessian = Covariance(dv_names, h);
-				}
+				message(1, "resetting hessian to identity");
+				Eigen::SparseMatrix<double> h(dv_names.size(), dv_names.size());
+				h.setIdentity();
+				hessian = Covariance(dv_names, h);
 			}
 			else if (iter > 0 && is_good_search)
 				update_hessian(pest_scenario.get_pestpp_options().get_sqp_hessian_update_method());
@@ -3085,27 +3375,28 @@ bool SeqQuadProgram::should_terminate()
     double phi, ratio, viol;
     int count = 0;
     int nphired = 0;
-    best_phi_yet = 1.0e+300;
+    //the criteria below are written for a falling objective.  a maximise run is looked at as
+    //minus the objective, so "best" is the highest value and "reduction" is a rise
+    double sense = (obj_sense == "maximize") ? -1.0 : 1.0;
+    double best_signed = 1.0e+300;
+    best_phi_yet = sense * 1.0e+300;
     int best_idx_yet = -1;
     for (int i=0;i<best_phis.size();i++)
     {
-		if ((best_phis[i] < best_phi_yet) && (best_violations[i] == 0))
+		if ((sense * best_phis[i] < best_signed) && (best_violations[i] == 0))
 		{
+			best_signed = sense * best_phis[i];
 			best_phi_yet = best_phis[i];
 			best_violation_yet = best_violations[i];
 		}
-		
     }
-
 	for (int i = 0; i < best_phis.size(); i++)
 	{
-		if ((best_phis[i] <= best_phi_yet) && (best_violations[i] == 0))
+		if ((sense * best_phis[i] <= best_signed) && (best_violations[i] == 0))
 			nphired++;
 		else
 			nphired = 0;
-
 	}
-
     ss.str("");
     ss << "best phi, total violation progress" << endl;
 	ss << "   " << left << setw(5) << "iter"
@@ -3146,7 +3437,9 @@ bool SeqQuadProgram::should_terminate()
 
 		if (viol == 0.0)
 		{
-			ratio = (phi - best_phi_yet) / phi;
+			//how far this iteration is from the best one, as a fraction of its own size (the
+			//size, not the value, so an objective that is negative works the same)
+			ratio = ((sense * phi) - best_signed) / max(abs(phi), numeric_limits<double>::min());
 			if (ratio <= phiredstp)
 				count++;
 		}
@@ -3177,7 +3470,8 @@ bool SeqQuadProgram::should_terminate()
         message(1, "number of iterations since best yet mean phi > nphinored");
         nphinored_sat = true;
     }
-    if (best_phis[best_phis.size() - 1] < numeric_limits<double>::denorm_min())
+    //zero, not "below zero": an objective can be negative
+    if (abs(best_phis[best_phis.size() - 1]) < numeric_limits<double>::denorm_min())
     {
         message(1, "phi is zero, all done");
         return true;
@@ -3348,6 +3642,10 @@ Parameters SeqQuadProgram::calc_gradient_vector(const Parameters& _current_dv_va
 			grad = calc_gradient_vector_from_coeffs(_current_dv_values);
 		}
 	}
+	//the search direction, hessian update and trust region all minimise.  a maximise run is
+	//handled as minimising minus the objective, so its gradient changes sign here, once
+	if (obj_sense == "maximize")
+		grad *= -1.0;
 	Parameters pgrad = _current_dv_values;
 	pgrad.update_without_clear(dv_names, grad);
 
@@ -3501,21 +3799,11 @@ pair<Eigen::VectorXd, Eigen::VectorXd> SeqQuadProgram::_kkt_null_space(const Eig
 		performance_log->log_event(ss.str());
 	}
 
-	Eigen::LDLT<Eigen::MatrixXd> ldlt_AY(AY);
-	if (ldlt_AY.info() != Eigen::Success)
-	{
-		ss.str("");
-		ss << "   WARNING: LDLT failed for A*Y, falling back to SVD" << endl;
-		frec << ss.str();
-		performance_log->log_event(ss.str());
-
-		Eigen::BDCSVD<Eigen::MatrixXd> svd_AY(AY, Eigen::ComputeThinU | Eigen::ComputeThinV);
-		p_y = svd_AY.solve(scaled_constraint_diff);
-	}
-	else
-	{
-		p_y = ldlt_AY.solve(scaled_constraint_diff); //from Eq 18.19a pp. 538 Nocedal and Wright
-	}
+	//(A Y) p_y = -c, Eq 18.19a pp. 538 Nocedal and Wright: the constraints are held as
+	//c(x) >= 0 so the step has to satisfy A p = -c.  A*Y is square but not symmetric (it is
+	//R^T of the QR of A^T), so it gets a general solve, not an LDLT
+	Eigen::ColPivHouseholderQR<Eigen::MatrixXd> qr_AY(AY);
+	p_y = qr_AY.solve(-1.0 * scaled_constraint_diff);
 
 	// Check magnitude of p_y
 	const double max_p_norm = 1E+6;
@@ -3639,20 +3927,14 @@ pair<Eigen::VectorXd, Eigen::VectorXd> SeqQuadProgram::_kkt_null_space(const Eig
 		// Nocedal and Wright pg. 457 and 538
 		rhs = Y.transpose() * (curved_grad + G * search_d);
 		Eigen::MatrixXd AY_transpose = (scaled_constraint_jco * Y).transpose(); // (A*Y)^T, also m×m
-		Eigen::LDLT<Eigen::MatrixXd> ldlt_AYT(AY_transpose);
-		if (ldlt_AYT.info() != Eigen::Success)
-		{
-			Eigen::BDCSVD<Eigen::MatrixXd> svd_AYT(AY_transpose, Eigen::ComputeThinU | Eigen::ComputeThinV);
-			lm = svd_AYT.solve(rhs);
-		}
-		else
-		{
-			lm = ldlt_AYT.solve(rhs);
-		}
+		//not symmetric either: a general solve
+		Eigen::ColPivHouseholderQR<Eigen::MatrixXd> qr_AYT(AY_transpose);
+		lm = qr_AYT.solve(rhs);
 	}
-
+	//back to the multipliers of the constraints as they were given: the scaled rows are
+	//D A, and (D A)^T lm_scaled = A^T (D lm_scaled)
 	for (int i = 0; i < lm.size(); i++)
-		lm[i] /= row_scales[i];
+		lm[i] *= row_scales[i];
 
 	return pair<Eigen::VectorXd, Eigen::VectorXd>(search_d, lm);
 }
@@ -3731,7 +4013,9 @@ pair<Eigen::VectorXd, Eigen::VectorXd> SeqQuadProgram::_kkt_direct(const Eigen::
 
 	// Extract solution components
 	Eigen::VectorXd search_d = x.head(n);
-	Eigen::VectorXd lm = x.tail(m);
+	//the system solved is G p + A^T v = -g, A p = -c.  the multipliers used everywhere else
+	//satisfy A^T lm = g + G p (positive means the constraint stays), so lm = -v
+	Eigen::VectorXd lm = -1.0 * x.tail(m);
 
 	// Compute residual and error (shared code path)
 	Eigen::VectorXd residual = kkt_matrix * x - rhs;
@@ -4001,7 +4285,7 @@ FilterRec SeqQuadProgram::trust_region_step(Eigen::VectorXd& grad, map<string, d
 				const ParameterInfo& par_info = pest_scenario.get_ctl_parameter_info();
 				Parameters lbnd = par_info.get_low_bnd(dv_names);
 				Parameters ubnd = par_info.get_up_bnd(dv_names);
-				ParamTransformSeq par_transform = pest_scenario.get_base_par_tran_seq();
+				const ParamTransformSeq& par_transform = pest_scenario.get_base_par_tran_seq();
 				par_transform.ctl2numeric_ip(lbnd);
 				par_transform.ctl2numeric_ip(ubnd);
 
@@ -4168,6 +4452,9 @@ FilterRec SeqQuadProgram::trust_region_step(Eigen::VectorXd& grad, map<string, d
 	}
 
 	bool success;
+	//where the step starts from and its objective, before the pick moves the current point
+	Eigen::VectorXd current_vec = current_ctl_dv_values.get_data_eigen_vec(dv_names);
+	double obj_before = get_obj_value(current_ctl_dv_values, current_obs);
 	FilterRec result = pick_upgrade_and_update_current(dv_all, oe_all, cma_reset_archive, true);
 	if (result.viol_val > 0.0)
 		success = false;
@@ -4176,13 +4463,15 @@ FilterRec SeqQuadProgram::trust_region_step(Eigen::VectorXd& grad, map<string, d
 
 	if (success)
 	{
-		Eigen::VectorXd current_vec = prev_ctl_dv_values.get_data_eigen_vec(dv_names);
 		Eigen::VectorXd step_taken =
 			current_ctl_dv_values.get_data_eigen_vec(dv_names) - current_vec;
 
 		double predicted = compute_predicted_reduction(step_taken, grad);
-		double actual = get_obj_value(prev_ctl_dv_values, prev_ctl_dv_values == current_ctl_dv_values ? current_obs : current_obs)
-			- get_obj_value(current_ctl_dv_values, current_obs);
+		//the drop in the objective, or the rise for a maximise run (the gradient in the
+		//prediction is of minus the objective then)
+		double actual = obj_before - get_obj_value(current_ctl_dv_values, current_obs);
+		if (obj_sense == "maximize")
+			actual *= -1.0;
 
 		double rho = 0.0;
 		if (abs(predicted) > 1e-10)
@@ -4236,8 +4525,8 @@ Eigen::VectorXd SeqQuadProgram::solve_trust_region_subproblem_dogleg(const Eigen
 		alpha = radius / g.norm();
 	}
 	else {
-		alpha = pow(g.norm(), 3) / (radius * gBg);
-
+		// the minimiser of the model along -g: p_u = -(g.g / g.B.g) g (Nocedal & Wright Eq. 4.16)
+		alpha = g.squaredNorm() / gBg;
 		// Limit step to trust region boundary if needed
 		Eigen::VectorXd p_sd = -alpha * g;
 		if (p_sd.norm() > radius) {
@@ -4737,16 +5026,21 @@ Ensemble SeqQuadProgram::get_pi_ensemble(ParameterEnsemble& _dv, vector<string>&
 	pioe.reserve(realnames, pinames);
 	Eigen::MatrixXd piX(realnames.size(), pinames.size());
 
-	Parameters pars = pest_scenario.get_ctl_parameters();
-	ParamTransformSeq pts = pest_scenario.get_base_par_tran_seq();
+	const ParamTransformSeq& pts = pest_scenario.get_base_par_tran_seq();
+	// the realization goes on top of the matching base values (numeric or ctl), and numeric
+	// values come back to ctl values with fixed and tied pars put back in.  going back on
+	// the ctl pars themselves would take 10^ of every log par again each realization
+	bool is_num = _dv.get_trans_status() == ParameterEnsemble::transStatus::NUM;
+	Parameters base_pars = pest_scenario.get_ctl_parameters();
+	if (is_num)
+		pts.ctl2numeric_ip(base_pars);
 
 	int i = 0;
 	for (auto& real : realnames)
 	{
-		Eigen::VectorXd parvals = _dv.get_real_vector(real);
-		pars.update_without_clear(parnames, parvals);
-
-		if (_dv.get_trans_status() == ParameterEnsemble::transStatus::NUM)
+		Parameters pars = base_pars;
+		pars.update_without_clear(parnames, _dv.get_real_vector(real));
+		if (is_num)
 			pts.numeric2ctl_ip(pars);
 
 		int j = 0;
@@ -4983,7 +5277,7 @@ bool SeqQuadProgram::recalc_search_direction_vector(const string& rname, Paramet
 				const ParameterInfo& par_info = pest_scenario.get_ctl_parameter_info();
 				Parameters lbnd = par_info.get_low_bnd(dv_names);
 				Parameters ubnd = par_info.get_up_bnd(dv_names);
-				ParamTransformSeq par_transform = pest_scenario.get_base_par_tran_seq();
+				const ParamTransformSeq& par_transform = pest_scenario.get_base_par_tran_seq();
 				par_transform.ctl2numeric_ip(lbnd);
 				par_transform.ctl2numeric_ip(ubnd);
 
@@ -5165,7 +5459,7 @@ bool SeqQuadProgram::solve_new_ensemble()
 		const ParameterInfo& par_info = pest_scenario.get_ctl_parameter_info();
 		Parameters lbnd = par_info.get_low_bnd(dv_names);
 		Parameters ubnd = par_info.get_up_bnd(dv_names);
-		ParamTransformSeq par_transform = pest_scenario.get_base_par_tran_seq();
+		const ParamTransformSeq& par_transform = pest_scenario.get_base_par_tran_seq();
 		par_transform.ctl2numeric_ip(lbnd);
 		par_transform.ctl2numeric_ip(ubnd);
 
@@ -5282,6 +5576,9 @@ bool SeqQuadProgram::solve_new_ensemble()
 		is_good_search = true;
 		Eigen::VectorXd parent_dv_vec = dv.get_real_vector(selected_ls_parent);
 		prev_ctl_dv_values.update_without_clear(dv_names, parent_dv_vec);
+		//the step for the bfgs update is the step that was taken: the candidate can have been
+		//moved back onto a bound after its step was stored
+		step_k = current_ctl_dv_values.get_data_eigen_vec(dv_names) - parent_dv_vec;
 		constraint_jco = constraint_jco_en[selected_ls_parent];
 		current_constraint_mat = constraint_mat_en[selected_ls_parent].first;
 		cnames = cnames_en[selected_ls_parent];
@@ -5350,7 +5647,9 @@ bool SeqQuadProgram::seek_feasible()
 	set<string>snames(dv_names.begin(), dv_names.end());
 	set<string>::iterator send = snames.end();
 	ParameterInfo* pi = ies_pest_scenario.get_ctl_parameter_info_ptr_4_mod();
-	ParamTransformSeq pts = ies_pest_scenario.get_base_par_tran_seq_4_mod();
+	// a reference: the pars must be fixed in this throwaway scenario's own transforms (a
+	// Pest copy now owns its transforms, so this no longer reaches pest_scenario)
+	ParamTransformSeq& pts = ies_pest_scenario.get_base_par_tran_seq_4_mod();
 	TranFixed* tf_ptr = pts.get_fixed_ptr_4_mod();
 
 	Parameters& ctl_pars = ies_pest_scenario.get_ctl_parameters_4_mod();
@@ -5529,9 +5828,9 @@ bool SeqQuadProgram::seek_feasible()
 	if ((iter > 0) && (use_cma))
 	{
 		if (last_viol < filter.get_viol_tol())
-			cma.update_archives(*ies_pe_ptr, obj_map, total_viol_map, to_string(-iter), true);
+			cma.update_archives(*ies_pe_ptr, sqp_obj_for_ranking(obj_map, obj_sense == "maximize"), total_viol_map, to_string(-iter), true);
 		else
-			cma.update_archives(*ies_pe_ptr, obj_map, total_viol_map, to_string(-iter), true);
+			cma.update_archives(*ies_pe_ptr, sqp_obj_for_ranking(obj_map, obj_sense == "maximize"), total_viol_map, to_string(-iter), true);
 	}
 
 	return false;
@@ -5542,8 +5841,13 @@ Eigen::VectorXd SeqQuadProgram::solve_constrained_trust_region_step(const Eigen:
 	if (A.rows() == 0)
 		return solve_trust_region_subproblem_dogleg(B, g, radius);
 
-	Eigen::CompleteOrthogonalDecomposition<Eigen::MatrixXd> cod(A);
-	Eigen::MatrixXd Z = cod.matrixZ();
+	//a basis for the null space of A: the columns of Q past the rank, from the QR of A^T (the
+	//same way the null space kkt solve gets it).  matrixZ() of a complete orthogonal
+	//decomposition is not that basis
+	Eigen::ColPivHouseholderQR<Eigen::MatrixXd> qr(A.transpose());
+	int rank = qr.rank();
+	Eigen::MatrixXd Q = qr.householderQ();
+	Eigen::MatrixXd Z = Q.rightCols(Q.cols() - rank);
 
 	if (Z.cols() == 0)
 		return Eigen::VectorXd::Zero(B.rows());
@@ -5581,7 +5885,7 @@ double SeqQuadProgram::get_obj_value(Parameters& _current_ctl_dv_vals, Observati
 		else
 		{
 			Parameters pars = _current_ctl_dv_vals;
-			ParamTransformSeq pts = pest_scenario.get_base_par_tran_seq();
+			const ParamTransformSeq& pts = pest_scenario.get_base_par_tran_seq();
 			pts.ctl2numeric_ip(pars);
 			for (auto& dv_name : dv_names)
 				v += obj_func_coef_map[dv_name] * pars.get_rec(dv_name);
@@ -5630,7 +5934,7 @@ Eigen::VectorXd SeqQuadProgram::get_obj_vector(ParameterEnsemble& _dv, Observati
 	{
 		_dv.transform_ip(ParameterEnsemble::transStatus::NUM);
 		Parameters pars = pest_scenario.get_ctl_parameters();
-		ParamTransformSeq pts = pest_scenario.get_base_par_tran_seq();
+		const ParamTransformSeq& pts = pest_scenario.get_base_par_tran_seq();
 		pts.ctl2numeric_ip(pars);
 		Eigen::VectorXd real;
 		vector<string> vnames = _dv.get_var_names();
@@ -5931,7 +6235,7 @@ FilterRec SeqQuadProgram::pick_upgrade_and_update_current(ParameterEnsemble& dv_
 			
 		}
 		message(1, "updating CMA archive of size: ", cma.get_parent_num());
-		cma.update_archives(dv_candidates, obj_map, total_viol_map, to_string(iter), true);
+		cma.update_archives(dv_candidates, sqp_obj_for_ranking(obj_map, obj_sense == "maximize"), total_viol_map, to_string(iter), true);
 	}
 	else
 	{
@@ -5941,7 +6245,7 @@ FilterRec SeqQuadProgram::pick_upgrade_and_update_current(ParameterEnsemble& dv_
 			cma.set_parent_num(pest_scenario.get_pestpp_options().get_sqp_num_reals() / 4);
 		}
 		message(1, "updating CMA archive of size: ", cma.get_parent_num());
-		cma.update_archives(dv_candidates, obj_map, total_viol_map, to_string(iter), true);
+		cma.update_archives(dv_candidates, sqp_obj_for_ranking(obj_map, obj_sense == "maximize"), total_viol_map, to_string(iter), true);
 	}
 
 	bool is_violated = (selected.viol_val >= 1E-10);
@@ -7321,7 +7625,7 @@ ParameterEnsemble CovMatAdap::generate_population(Parameters& _curr_m, Parameter
 	if (all_adj_par_names.size() > parnames.size())
 	{
 		Parameters all_pars = pest_scenario_ptr->get_ctl_parameters();
-		ParamTransformSeq pts = pest_scenario_ptr->get_base_par_tran_seq();
+		const ParamTransformSeq& pts = pest_scenario_ptr->get_base_par_tran_seq();
 
 		if (new_reals.get_trans_status() == ParameterEnsemble::transStatus::NUM)
 			pts.ctl2numeric_ip(all_pars);

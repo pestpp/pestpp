@@ -453,7 +453,8 @@ void Mat::to_ascii(const string &filename)
 													 to write ASCII matrix");
 	}
 	out << setw(6) << nrow() << setw(6) << ncol() << setw(6) << icode << endl;
-	out << matrix.toDense() << endl;
+	// enough digits that from_ascii gets the same matrix back
+	out << setprecision(15) << matrix.toDense() << endl;
 	if (icode == 1)
 	{
 		out<< "* row and column names" << endl;
@@ -1608,6 +1609,10 @@ void Covariance::from_uncertainty_file(const string &filename, vector<string> &o
 		{
 			if (line.find("STANDARD_DEVIATION") != string::npos)
 			{
+				// std_multiplier applies to every std in this block, wherever it is listed in
+				// the block, so the variances are scaled once the block is read
+				double std_mlt = 1.0;
+				size_t block_start = triplet_list.size();
 				while (true)
 				{
 					if (!getline(in, line))
@@ -1623,7 +1628,6 @@ void Covariance::from_uncertainty_file(const string &filename, vector<string> &o
 					pest_utils::tokenize(line, tokens);
 					pest_utils::convert_ip(tokens[1], val);
 					name = tokens[0];
-					double std_mlt = 1.0;
 					if (name == "STD_MULTIPLIER")
 					{
 						std_mlt = val;
@@ -1632,9 +1636,12 @@ void Covariance::from_uncertainty_file(const string &filename, vector<string> &o
 					if (find(names.begin(), names.end(), name) != names.end())
 						throw runtime_error(name + " listed more than once in uncertainty file:" + filename);
 					names.push_back(tokens[0]);
-					triplet_list.push_back(Eigen::Triplet<double>(irow, jcol, (val * std_mlt)*(val * std_mlt)));
+					triplet_list.push_back(Eigen::Triplet<double>(irow, jcol, val * val));
 					irow++, jcol++;
 				}
+				for (size_t i = block_start; i < triplet_list.size(); i++)
+					triplet_list[i] = Eigen::Triplet<double>(triplet_list[i].row(), triplet_list[i].col(),
+						triplet_list[i].value() * std_mlt * std_mlt);
 
 			}
 			else if (line.find("COVARIANCE_MATRIX") != string::npos)
@@ -1653,20 +1660,25 @@ void Covariance::from_uncertainty_file(const string &filename, vector<string> &o
 					line.erase(remove(line.begin(), line.end(), '\''), line.end());
 					string upper_line = line;
 					pest_utils::upper_ip(upper_line);
-					if (upper_line.find("END") != string::npos) break;
-
 					tokens.clear();
 					pest_utils::tokenize(line, tokens);
+					if (tokens.size() == 0)
+						continue;
+					// the keyword is the first word on the line and has to match in full: a file
+					// name with 'end' or 'file' in it is not a keyword
 					word = pest_utils::upper_cp(tokens[0]);
-					if (word.find("FILE") != string::npos)
+					if (word == "END") break;
+					if (tokens.size() < 2)
+						throw runtime_error("Cov::from_uncertainty_file() error: no value for '" + tokens[0] + "' in covariance matrix block in uncertainty file:" + filename);
+					if (word == "FILE")
 						cov_filename = tokens[1];
-					else if (word.find("VARIANCE_MULTIPLIER") != string::npos)
+					else if (word == "VARIANCE_MULTIPLIER")
 						pest_utils::convert_ip(tokens[1], var_mult);
-					else if (word.find("FIRST_PARAMETER") != string::npos)
+					else if (word == "FIRST_PARAMETER")
 						start_par = pest_utils::upper_cp(tokens[1]);
-					else if (word.find("LAST_PARAMETER") != string::npos)
+					else if (word == "LAST_PARAMETER")
 						end_par = pest_utils::upper_cp(tokens[1]);
-					else if (word.find("PARAMETER_LIST_FILE"))
+					else if (word == "PARAMETER_LIST_FILE")
 						par_list_file = tokens[1];
 					else
 						throw runtime_error("Cov::from_uncertainty_file() error:unrecognized token:" + tokens[0] + " in covariance matrix block in uncertainty file:" + filename);
@@ -1919,7 +1931,8 @@ void Covariance::from_observation_weights(ofstream& frec, const vector<string>& 
 	{
 		pest_utils::upper_ip(obs_name);
 		obs_rec = obs_info.get_observation_rec_ptr(obs_name);
-		if (auto os_it = obs_std.find(obs_name); os_it != obs_std.end())
+		// a zero weight obs has no information, with or without a standard_deviation
+		if (auto os_it = obs_std.find(obs_name); (os_it != obs_std.end()) && (obs_rec->weight > 0.0))
 		{
 			triplet_list.push_back(Eigen::Triplet<double>(i, i, pow(os_it->second, 2)));
 			row_names.push_back(obs_name);
@@ -2038,7 +2051,7 @@ void Covariance::to_uncertainty_file(const string &filename)
 		int i=0;
 		for (vector<string>::iterator name = row_names.begin(); name != row_names.end(); ++name, i++)
 		{
-			out << "  " << setw(20) << left << *name << "  " << setw(20) << left << vec(i) << endl;
+			out << "  " << setw(20) << left << *name << "  " << setw(20) << left << setprecision(15) << sqrt(vec(i)) << endl;
 		}
 		out << "END STANDARD_DEVIATION" << endl;
 		out.close();
@@ -2047,7 +2060,7 @@ void Covariance::to_uncertainty_file(const string &filename)
 	{
 		out << "START COVARIANCE_MATRIX" << endl;
 		out << "  file emu_cov.mat" << endl;
-		out << " variance multiplier 1.0" << endl;
+		out << "  variance_multiplier 1.0" << endl;
 		out << "END COVARIANCE_MATRIX" << endl;
 		out.close();
 		to_ascii("emu_cov.mat");

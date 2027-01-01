@@ -27,6 +27,7 @@
 #include <chrono>
 #include <list>
 #include <thread>
+#include <algorithm>
 #include "network_package.h"
 #include "RunManagerAbstract.h"
 #include "RunStorage.h"
@@ -326,7 +327,6 @@ public:
 private:
 	std::string port;
 	static const int BACKLOG;
-	static const int MAX_FAILED_PINGS;
 	static const int N_PINGS_UNRESPONSIVE;
 	//static const int MIN_PING_INTERVAL_SECS;
 	static const int MAX_PING_INTERVAL_SECS;
@@ -515,8 +515,24 @@ public:
 	void set_panther_secret(const std::string& secret);
 	bool get_hmac_on() const { return hmac_on; }
 
+	/// panther_recv_timeout_secs: how long the master waits for the rest of a message an
+	/// agent has started sending.  an agent whose host dies part way through a message
+	/// leaves no closed connection behind, and without this the master waits for ever in
+	/// recv() and the whole batch stops.  0 turns it off.  applied to every agent socket,
+	/// including ones already connected
+	void set_recv_timeout_secs(int secs);
+	int get_recv_timeout_secs() const { return recv_timeout_secs; }
+
+	/// panther_max_missed_pings: how many pings in a row an agent can leave unanswered before
+	/// it is dropped and its run goes back in the queue.  a live agent answers pings even
+	/// while its model runs, so this only catches a frozen or unreachable agent
+	void set_max_missed_pings(int n) { max_missed_pings = std::max(1, n); }
+	int get_max_missed_pings() const { return max_missed_pings; }
+
 private:
 	bool hmac_on = false;
+	int recv_timeout_secs = 120;
+	int max_missed_pings = 10;
 	panther_auth::Key hmac_base_key{};
 	// handed out for a socket with no agent record while signing is on: it is never active,
 	// so NetPackage refuses the send rather than fall back to an unsigned message

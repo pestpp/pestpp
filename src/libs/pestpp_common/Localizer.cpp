@@ -724,13 +724,29 @@ unordered_map<string, pair<vector<string>, vector<string>>> Localizer::get_local
 
 
 
-	map<string, set<string>> listed_obs;
-	for (const auto& i : lmap)
+	//which obs each par can be paired with: one 0/1 mask over act_obs_names per localizer
+	//entry, and for each par in act_par_names the index of its mask (-1 = no obs at all).
+	//pars in the same localizer entry share a mask, so this stays small no matter how many
+	//pars and obs the localizer covers.  both are empty with no localizer: every pair is tested
+	vector<vector<char>> obs_masks;
+	vector<int> par_mask_idx;
+	if (lmap.size() > 0)
 	{
-		set<string> oset(i.second.first.begin(), i.second.first.end());
-		for (auto pname : i.second.second)
+		unordered_map<string, int> act_obs_idx, act_par_idx;
+		for (int i = 0; i < act_obs_names.size(); i++)
+			act_obs_idx[act_obs_names[i]] = i;
+		for (int i = 0; i < act_par_names.size(); i++)
+			act_par_idx[act_par_names[i]] = i;
+		par_mask_idx.assign(act_par_names.size(), -1);
+		obs_masks.reserve(lmap.size());
+		for (const auto& i : lmap)
 		{
-			listed_obs[pname] = oset;
+			obs_masks.emplace_back(act_obs_names.size(), 0);
+			vector<char>& mask = obs_masks.back();
+			for (const auto& oname : i.second.first)
+				mask[act_obs_idx.at(oname)] = 1;
+			for (const auto& pname : i.second.second)
+				par_mask_idx[act_par_idx.at(pname)] = obs_masks.size() - 1;
 		}
 	}
 
@@ -809,7 +825,7 @@ unordered_map<string, pair<vector<string>, vector<string>>> Localizer::get_local
 	for (int jpar = 0; jpar < npar; jpar++)
 		par_indices.push_back(jpar);
 	vector<Eigen::Triplet<double>> triplets;
-	AutoAdaLocThread worker(performance_log, &f_out, iter, ies_verbose, npar, nobs, par_indices, pe_diff, oe_diff, par_std, obs_std, act_par_names, act_obs_names, triplets,sigma_dist_use,listed_obs);
+	AutoAdaLocThread worker(performance_log, &f_out, iter, ies_verbose, npar, nobs, par_indices, pe_diff, oe_diff, par_std, obs_std, act_par_names, act_obs_names, triplets,sigma_dist_use,obs_masks,par_mask_idx);
 
 	int num_threads = pe.get_pest_scenario_ptr()->get_pestpp_options().get_ies_num_threads();
 
@@ -1010,8 +1026,8 @@ void aal_upgrade_thread_function(int id, AutoAdaLocThread &worker, exception_ptr
 
 AutoAdaLocThread::AutoAdaLocThread(PerformanceLog *_performance_log, ofstream *_f_out, int _iter, int _ies_verbose, int _npar, int _nobs, vector<int> &_par_indices,
 	Eigen::MatrixXd &_pe_diff, Eigen::MatrixXd &_oe_diff, Eigen::ArrayXd &_par_std, Eigen::ArrayXd &_obs_std, vector<string> &_par_names, vector<string> &_obs_names,
-	vector<Eigen::Triplet<double>> &_triplets, double _sigma_dist,map<string,set<string>> &_list_obs): pe_diff(_pe_diff), oe_diff(_oe_diff), par_indices(_par_indices), par_std(_par_std), obs_std(_obs_std),par_names(_par_names),
-	obs_names(_obs_names),triplets(_triplets), list_obs(_list_obs)
+	vector<Eigen::Triplet<double>> &_triplets, double _sigma_dist, const vector<vector<char>> &_obs_masks, const vector<int> &_par_mask_idx): pe_diff(_pe_diff), oe_diff(_oe_diff), par_indices(_par_indices), par_std(_par_std), obs_std(_obs_std),par_names(_par_names),
+	obs_names(_obs_names),triplets(_triplets), obs_masks(_obs_masks), par_mask_idx(_par_mask_idx)
 {
 	iter = _iter;
 	npar = _npar;
@@ -1021,8 +1037,6 @@ AutoAdaLocThread::AutoAdaLocThread(PerformanceLog *_performance_log, ofstream *_
 	f_out = _f_out;
 	sigma_dist = _sigma_dist;
 	par_count = 0;
-	for (int i = 0; i < obs_names.size(); i++)
-		idx2obs[i] = obs_names[i];
 
 }
 
@@ -1046,14 +1060,15 @@ void AutoAdaLocThread::work(int thread_id)
 	obs_ss.resize(nreals);
 	obs_ss_shift.resize(nreals);
 	Eigen::ArrayXd bg_cc_vec(nreals - 1);
-	set<string> sobs;
 	unique_lock<mutex> par_indices_guard(par_indices_lock, defer_lock);
 	unique_lock<mutex> oe_diff_gaurd(oe_diff_lock, defer_lock);
 	unique_lock<mutex> f_out_guard(f_out_lock, defer_lock);
 	unique_lock<mutex> triplets_guard(triplets_lock, defer_lock);
 	unique_lock<mutex>pfm_guard(pfm_lock, defer_lock);
 	unique_lock<mutex>par_names_guard(par_names_lock, defer_lock);
-	bool use_list_obs = true;
+	//the obs mask for the current par (null = all obs) and whether it has no obs at all
+	const vector<char>* obs_mask = nullptr;
+	bool no_listed_obs = false;
 	vector<Eigen::Triplet<double>> otrips;
 	while (true)
 	{
@@ -1115,22 +1130,17 @@ void AutoAdaLocThread::work(int thread_id)
 		}
 
         par_ss = pe_diff.col(jpar) * (1.0 / par_std[jpar]);
-        if (list_obs.size() > 0)
+        obs_mask = nullptr;
+        no_listed_obs = false;
+        if (par_mask_idx.size() > 0)
         {
-            // any missing par just gets no obs - thats the else branch
-            if (auto lo_it = list_obs.find(par_names[jpar]); lo_it != list_obs.end())
-                sobs = lo_it->second;
+            // a par that isnt in the localizer gets no obs
+            if (par_mask_idx[jpar] < 0)
+                no_listed_obs = true;
             else
-                sobs.clear();
-            use_list_obs = true;
-        }
-        else
-        {
-            use_list_obs = false;
+                obs_mask = &obs_masks[par_mask_idx[jpar]];
         }
 
-		
-		string oname;
 		bool no_obs = true;
 		otrips.clear();
 		for (int iobs = 0; iobs < nobs; iobs++)
@@ -1141,15 +1151,11 @@ void AutoAdaLocThread::work(int thread_id)
 				continue;
 			}
 
-			if ((use_list_obs) && (sobs.size() == 0))
+			if (no_listed_obs)
+				continue;
+			if ((obs_mask != nullptr) && (!(*obs_mask)[iobs]))
 				continue;
 			obs_ss = oe_diff.col(iobs);
-            oname = obs_names[iobs];
-
-			if ((sobs.size() > 0) && (sobs.find(oname) == sobs.end()))
-			{
-				continue;
-			}
 			obs_ss = obs_ss * (1.0 / obs_std[iobs]);
 			cc = (par_ss.transpose() * obs_ss)[0] * scale;
             (cc < 0.0) ? sign = -1. : sign = 1.;
@@ -1157,6 +1163,15 @@ void AutoAdaLocThread::work(int thread_id)
 			thres = bg_mean + (sign * sigma_dist * bg_std);
 			if (ies_verbose > 1)
 			{
+				//the background correlations for the csv: this par with the obs shifted
+				//(circularly) 1 to n-1 realizations.  they are a record only - the cutoff above
+				//uses the background mean and standard deviation in theory (0 and sqrt(1/(n-2)))
+				for (int k = 1; k < nreals; k++)
+				{
+					for (int i = 0; i < nreals; i++)
+						obs_ss_shift[i] = obs_ss[(i + k) % nreals];
+					bg_cc_vec[k - 1] = (par_ss.transpose() * obs_ss_shift)[0] * scale;
+				}
 				
 				while (true)
 				{

@@ -384,7 +384,8 @@ double GPutils::gamma_quantile(double a, double p)
 	return mid;
 }
 
-GPPrior GPutils::darg(double d_start, const Eigen::MatrixXd& X, GPKernel kernel, int samp_size)
+GPPrior GPutils::darg(double d_start, const Eigen::MatrixXd& X, GPKernel kernel, int samp_size,
+	double d_min, double d_max)
 {
 	GPPrior p;
 	Eigen::MatrixXd Xs = X;
@@ -440,6 +441,18 @@ GPPrior GPutils::darg(double d_start, const Eigen::MatrixXd& X, GPKernel kernel,
 	p.min = dmin / 2.0;
 	if (p.min < sqrt(dbl_eps()))
 		p.min = sqrt(dbl_eps());
+	//bounds given by the caller replace the ones from the design
+	if (d_min > 0.0)
+		p.min = d_min;
+	if (d_max > 0.0)
+		p.max = d_max;
+	if (p.min >= p.max)
+	{
+		stringstream ss;
+		ss << "GPutils::darg(): the lower bound for the lengthscale (" << p.min
+			<< ") is not below the upper bound (" << p.max << ")";
+		throw runtime_error(ss.str());
+	}
 	if (p.start < p.min)
 		p.start = p.min;
 	if (p.start > p.max)
@@ -1230,4 +1243,453 @@ void GPR::local_gp_predict(const Eigen::MatrixXd& Xtrain, const Eigen::VectorXd&
 	for (int t = 0; t < nthreads; t++)
 		if (eptrs[t])
 			rethrow_exception(eptrs[t]);
+}
+
+GPSepPrior gpr_sep_prior_from_string(const string& s)
+{
+	string c;
+	for (char ch : s)
+	{
+		if (ch == ' ' || ch == '-' || ch == '_')
+			continue;
+		c.push_back((char)tolower((unsigned char)ch));
+	}
+	if (c == "none" || c == "bounds" || c == "boundsonly")
+		return GPSepPrior::None;
+	if (c == "gamma")
+		return GPSepPrior::Gamma;
+	if (c == "shrink")
+		return GPSepPrior::Shrink;
+	throw runtime_error("gpr_sep_prior_from_string(): unrecognized prior '" + s +
+		"' (expected one of: none, gamma, shrink)");
+}
+
+string gpr_sep_prior_to_string(GPSepPrior p)
+{
+	switch (p)
+	{
+	case GPSepPrior::None: return "none";
+	case GPSepPrior::Gamma: return "gamma";
+	case GPSepPrior::Shrink: return "shrink";
+	}
+	return "gamma";
+}
+
+Eigen::MatrixXd GPSep::expand(const Eigen::MatrixXd& Xin) const
+{
+	int n = (int)Xin.rows();
+	Eigen::MatrixXd out = Eigen::MatrixXd::Zero(n, (int)col_input.size());
+	int c = 0;
+	for (int j = 0; j < m; j++)
+	{
+		if (!is_cat[j])
+		{
+			out.col(c) = Xin.col(j);
+			c++;
+			continue;
+		}
+		//one column per level seen in the design, plus one for any other value.  with
+		//1/sqrt(2) in the column of its level, the squared distance between two points is
+		//exactly 1 if their levels differ and 0 if they dont.  two values that were not in
+		//the design count as the same level as each other
+		const vector<double>& lv = levels[j];
+		int k = (int)lv.size();
+		const double w = 1.0 / sqrt(2.0);
+		for (int i = 0; i < n; i++)
+		{
+			int idx = k;
+			for (int l = 0; l < k; l++)
+				if (Xin(i, j) == lv[l])
+				{
+					idx = l;
+					break;
+				}
+			out(i, c + idx) = w;
+		}
+		c += k + 1;
+	}
+	return out;
+}
+
+Eigen::VectorXd GPSep::col_scale(const Eigen::VectorXd& dvec) const
+{
+	//what each column of the expanded design is multiplied by so that the d = 1 kernel on the
+	//result is the per-input kernel: 1/sqrt(d_j) for the squared exponential (d_j scales
+	//squared distance), 1/d_j for the others
+	Eigen::VectorXd sc((int)col_input.size());
+	for (int c = 0; c < sc.size(); c++)
+	{
+		double dj = dvec[col_input[c]];
+		sc[c] = (kernel == GPKernel::SquaredExponential) ? 1.0 / sqrt(dj) : 1.0 / dj;
+	}
+	return sc;
+}
+
+double GPSep::objective(const Eigen::VectorXd& logd, Eigen::VectorXd* grad)
+{
+	if (logd.size() != m)
+		throw runtime_error("GPSep::objective(): expected " + to_string(m) + " log lengthscales");
+	Eigen::VectorXd dv = logd.array().exp().matrix();
+	Eigen::VectorXd sc = col_scale(dv);
+	Eigen::MatrixXd Xs = E * sc.asDiagonal();
+	gp.build(Xs, Z, 1.0, g_cur, kernel);
+	fit.n_eval++;
+
+	double pen = gp.log_likelihood(nullptr, gab);
+	Eigen::VectorXd gl = Eigen::VectorXd::Zero(m); //gradient of the penalized log likelihood
+	if (opts.prior == GPSepPrior::Gamma && dab[0] > 0.0 && dab[1] > 0.0)
+	{
+		for (int j = 0; j < m; j++)
+		{
+			pen += GPutils::gamma_logpdf_rate(dv[j], dab[0], dab[1]);
+			gl[j] += (dab[0] - 1.0) - dab[1] * dv[j];
+		}
+	}
+	else if (opts.prior == GPSepPrior::Shrink && opts.shrink > 0.0)
+	{
+		for (int j = 0; j < m; j++)
+		{
+			double dev = logd[j] - logd_iso;
+			pen -= 0.5 * opts.shrink * dev * dev;
+			gl[j] -= opts.shrink * dev;
+		}
+	}
+
+	if (grad != nullptr)
+	{
+		//d(llik)/d(log d_j) = sum over pairs of W * dK/d(log d_j), with
+		//W = 0.5 (n/phi KiZ KiZ' - Ki).  in the scaled coordinates every kernel has
+		//dK/d(log d_j) = G * (scaled gap in input j)^2, where G is K itself for the squared
+		//exponential and -k'(r)/r for the others
+		int n = (int)Xs.rows();
+		const Eigen::MatrixXd& Ki = gp.get_Ki();
+		const Eigen::VectorXd& a = gp.get_KiZ();
+		Eigen::MatrixXd W = (0.5 * (double)n / gp.get_phi()) * (a * a.transpose()) - 0.5 * Ki;
+		Eigen::ArrayXXd Dsq = GPutils::distance(Xs, Xs).array().max(0.0);
+		Eigen::ArrayXXd G;
+		switch (kernel)
+		{
+		case GPKernel::SquaredExponential:
+			G = (-Dsq).exp();
+			break;
+		case GPKernel::Exponential:
+		{
+			Eigen::ArrayXXd r = Dsq.sqrt();
+			//points on top of each other have no gap in any input, so they add nothing
+			G = (r > 0.0).select((-r).exp() / r.max(numeric_limits<double>::min()), 0.0);
+			break;
+		}
+		case GPKernel::Matern32:
+		{
+			Eigen::ArrayXXd r = Dsq.sqrt();
+			G = 3.0 * (-sqrt(3.0) * r).exp();
+			break;
+		}
+		case GPKernel::Matern52:
+		{
+			Eigen::ArrayXXd r = Dsq.sqrt();
+			G = (5.0 / 3.0) * (1.0 + sqrt(5.0) * r) * (-sqrt(5.0) * r).exp();
+			break;
+		}
+		}
+		//a point has no gap to itself, so the diagonal adds nothing - but round-off leaves a
+		//tiny distance there, which the exponential kernel's 1/r turns into a huge number
+		G.matrix().diagonal().setZero();
+		Eigen::MatrixXd H = (W.array() * G).matrix();
+		//sum_ik H_ik (x_i - x_k)^2 for one column x is 2 (sum_i h_i x_i^2 - x' H x), h = H 1
+		Eigen::VectorXd h = H.rowwise().sum();
+		Eigen::MatrixXd HX = H * Xs;
+		Eigen::VectorXd q = 2.0 * (Xs.array().square().matrix().transpose() * h
+			- (Xs.array() * HX.array()).colwise().sum().matrix().transpose());
+		for (int c = 0; c < q.size(); c++)
+			gl[col_input[c]] += q[c];
+		*grad = -gl;
+	}
+	return -pen;
+}
+
+bool GPSep::search(const Eigen::VectorXd& lo, const Eigen::VectorXd& hi, int& n_iter)
+{
+	//bounded quasi-newton (bfgs) search on the log lengthscales, from the current d.
+	//minimizes objective().  returns whether it stopped because it converged
+	n_iter = 0;
+	Eigen::VectorXd t = d.array().log().matrix().cwiseMax(lo).cwiseMin(hi);
+	Eigen::VectorXd g;
+	double f = objective(t, &g);
+	Eigen::MatrixXd Hinv = Eigen::MatrixXd::Identity(m, m);
+	bool hinv_is_identity = true;
+	bool converged = false;
+	int n_small = 0;
+	for (int it = 0; it < opts.max_iter; it++)
+	{
+		//a lengthscale sitting on a bound that the search wants to push further out is held
+		vector<char> held(m, 0);
+		Eigen::VectorXd pg = g;
+		for (int j = 0; j < m; j++)
+			if ((t[j] <= lo[j] && g[j] > 0.0) || (t[j] >= hi[j] && g[j] < 0.0))
+			{
+				held[j] = 1;
+				pg[j] = 0.0;
+			}
+		if (pg.cwiseAbs().maxCoeff() < 1.0e-6 * (1.0 + fabs(f)))
+		{
+			converged = true;
+			break;
+		}
+		Eigen::VectorXd p = -(Hinv * pg);
+		for (int j = 0; j < m; j++)
+			if (held[j])
+				p[j] = 0.0;
+		if (p.dot(pg) >= 0.0)
+		{
+			Hinv = Eigen::MatrixXd::Identity(m, m);
+			hinv_is_identity = true;
+			p = -pg;
+		}
+
+		//backtracking line search.  the first step along the plain gradient is kept to at
+		//most one unit in log space
+		double step = hinv_is_identity ? min(1.0, 1.0 / pg.norm()) : 1.0;
+		Eigen::VectorXd tn, gn;
+		double fn = numeric_limits<double>::infinity();
+		bool ok = false;
+		for (int ls = 0; ls < 30; ls++)
+		{
+			tn = (t + step * p).cwiseMax(lo).cwiseMin(hi);
+			try
+			{
+				fn = objective(tn, &gn);
+			}
+			catch (...)
+			{
+				//the covariance was not positive definite there - shorten the step
+				fn = numeric_limits<double>::infinity();
+			}
+			if (isfinite(fn) && fn <= f + 1.0e-4 * g.dot(tn - t))
+			{
+				ok = true;
+				break;
+			}
+			step *= 0.5;
+		}
+		n_iter++;
+		if (!ok)
+		{
+			if (!hinv_is_identity)
+			{
+				Hinv = Eigen::MatrixXd::Identity(m, m);
+				hinv_is_identity = true;
+				continue;
+			}
+			//no downhill step left even along the gradient
+			break;
+		}
+
+		Eigen::VectorXd s = tn - t;
+		Eigen::VectorXd y = gn - g;
+		double sy = s.dot(y);
+		if (sy > 1.0e-10 * s.norm() * y.norm())
+		{
+			if (hinv_is_identity)
+				Hinv *= sy / y.dot(y);
+			double rho = 1.0 / sy;
+			Eigen::VectorXd Hy = Hinv * y;
+			Hinv += (rho * (1.0 + rho * y.dot(Hy))) * (s * s.transpose())
+				- rho * (Hy * s.transpose() + s * Hy.transpose());
+			hinv_is_identity = false;
+		}
+		double df = f - fn;
+		t = tn;
+		g = gn;
+		f = fn;
+		if (opts.verb > 0)
+			cout << "    gpr sep search: it=" << n_iter << " pen llik=" << -f << " step=" << step << endl;
+		if (df < 1.0e-9 * (1.0 + fabs(f)))
+		{
+			n_small++;
+			if (n_small >= 2)
+			{
+				converged = true;
+				break;
+			}
+		}
+		else
+			n_small = 0;
+	}
+	//leave the GP built at the result (a refused trial step may have been the last build)
+	d = t.array().exp().matrix();
+	objective(t, nullptr);
+	return converged;
+}
+
+void GPSep::build(const Eigen::MatrixXd& X_, const Eigen::VectorXd& Z_, GPKernel kernel_,
+	const Eigen::VectorXd& d_in, double g_in, const vector<int>& categorical,
+	const GPSepOptions& opts_, const Eigen::VectorXd& d_start)
+{
+	if (X_.rows() == 0 || X_.cols() == 0)
+		throw runtime_error("GPSep::build(): empty design");
+	if (Z_.size() != X_.rows())
+		throw runtime_error("GPSep::build(): the design has " + to_string(X_.rows()) +
+			" points but there are " + to_string(Z_.size()) + " responses");
+	m = (int)X_.cols();
+	kernel = kernel_;
+	opts = opts_;
+	Z = Z_;
+	fit = GPSepFit();
+	if (!categorical.empty() && (int)categorical.size() != m)
+		throw runtime_error("GPSep::build(): expected one category flag per input (" + to_string(m) +
+			"), got " + to_string(categorical.size()));
+	if (d_in.size() > 0 && d_in.size() != m)
+		throw runtime_error("GPSep::build(): expected one lengthscale per input (" + to_string(m) +
+			"), got " + to_string(d_in.size()));
+	if (d_start.size() > 0 && d_start.size() != m)
+		throw runtime_error("GPSep::build(): expected one starting lengthscale per input (" + to_string(m) +
+			"), got " + to_string(d_start.size()));
+	for (int j = 0; j < d_in.size(); j++)
+		if (!(d_in[j] > 0.0) || !isfinite(d_in[j]))
+			throw runtime_error("GPSep::build(): fixed lengthscales must all be > 0");
+	for (int j = 0; j < d_start.size(); j++)
+		if (!(d_start[j] > 0.0) || !isfinite(d_start[j]))
+			throw runtime_error("GPSep::build(): starting lengthscales must all be > 0");
+
+	is_cat.assign(m, 0);
+	levels.assign(m, vector<double>());
+	col_input.clear();
+	for (int j = 0; j < m; j++)
+	{
+		if (!categorical.empty() && categorical[j] != 0)
+		{
+			is_cat[j] = 1;
+			vector<double> lv(X_.col(j).data(), X_.col(j).data() + X_.rows());
+			sort(lv.begin(), lv.end());
+			lv.erase(unique(lv.begin(), lv.end()), lv.end());
+			levels[j] = lv;
+			for (size_t l = 0; l < lv.size() + 1; l++)
+				col_input.push_back(j);
+		}
+		else
+			col_input.push_back(j);
+	}
+	E = expand(X_);
+
+	GPPrior gprior = GPutils::garg(g_in, Z);
+	gab[0] = gprior.ab0;
+	gab[1] = gprior.ab1;
+	g_cur = gprior.start;
+	dab[0] = 0.0;
+	dab[1] = 0.0;
+	logd_iso = 0.0;
+
+	if (d_in.size() > 0)
+	{
+		//lengthscales given: build there, and estimate the nugget if asked
+		d = d_in;
+		objective(d.array().log().matrix(), nullptr);
+		if (gprior.mle)
+		{
+			gp.mle(false, gprior.min, gprior.max, gab, opts.verb);
+			g_cur = gp.get_g();
+		}
+		fit.llik = gp.log_likelihood(nullptr, nullptr);
+		fit.pen_llik = gp.log_likelihood(nullptr, gab);
+		return;
+	}
+
+	//the single lengthscale fit: where the search starts, what the shrink prior pulls toward,
+	//and the fit to compare the result with
+	fit.estimated = true;
+	GPPrior dp = GPutils::darg(0.0, E, kernel);
+	{
+		GP iso;
+		iso.build(E, Z, dp.start, gprior.start, kernel);
+		GPutils::optimize_parameters(iso, dp, gprior, opts.verb);
+		fit.d_iso = iso.get_d();
+		fit.g_iso = iso.get_g();
+		fit.llik_iso = iso.log_likelihood(nullptr, nullptr);
+	}
+	g_cur = fit.g_iso;
+
+	//bounds.  the upper one is wider than the single lengthscale gets (ten times, in units
+	//of length), so an input that does not matter can be switched off
+	double wide = (kernel == GPKernel::SquaredExponential) ? 100.0 : 10.0;
+	fit.d_min = (opts.d_min > 0.0) ? opts.d_min : dp.min;
+	fit.d_max = (opts.d_max > 0.0) ? opts.d_max : dp.max * wide;
+	if (fit.d_min >= fit.d_max)
+		throw runtime_error("GPSep::build(): the lower lengthscale bound must be below the upper one");
+	Eigen::VectorXd lo = Eigen::VectorXd::Constant(m, log(fit.d_min));
+	Eigen::VectorXd hi = Eigen::VectorXd::Constant(m, log(fit.d_max));
+
+	if (opts.prior == GPSepPrior::Gamma)
+	{
+		dab[0] = dp.ab0;
+		dab[1] = dp.ab1;
+	}
+	logd_iso = log(min(max(fit.d_iso, fit.d_min), fit.d_max));
+
+	if (d_start.size() > 0)
+		d = d_start;
+	else
+		d = Eigen::VectorXd::Constant(m, exp(logd_iso));
+
+	//lengthscales and nugget take turns until neither moves
+	for (int outer = 0; outer < 20; outer++)
+	{
+		int n_it = 0, git = 0;
+		fit.converged = search(lo, hi, n_it);
+		fit.n_iter += n_it;
+		if (!gprior.mle)
+			break;
+		gp.mle(false, gprior.min, gprior.max, gab, opts.verb, &git);
+		g_cur = gp.get_g();
+		if (n_it <= 1 && git <= 1)
+			break;
+	}
+
+	Eigen::VectorXd logd = d.array().log().matrix();
+	fit.pen_llik = -objective(logd, nullptr);
+	fit.llik = gp.log_likelihood(nullptr, nullptr);
+	for (int j = 0; j < m; j++)
+	{
+		if (logd[j] <= lo[j] + 1.0e-8)
+			fit.n_at_min++;
+		if (logd[j] >= hi[j] - 1.0e-8)
+			fit.n_at_max++;
+	}
+	if (opts.verb > 0)
+		cout << "    gpr sep fit: llik=" << fit.llik << " (single lengthscale " << fit.llik_iso << ") g="
+			<< g_cur << " its=" << fit.n_iter << " evals=" << fit.n_eval << endl;
+}
+
+void GPSep::predict(const Eigen::MatrixXd& Xref, Eigen::VectorXd& mean, Eigen::VectorXd& s2,
+	Eigen::MatrixXd* dmean, Eigen::MatrixXd* ds2) const
+{
+	if (Xref.cols() != m)
+		throw runtime_error("GPSep::predict(): prediction points have " + to_string(Xref.cols()) +
+			" inputs but the GP was fitted on " + to_string(m));
+	Eigen::VectorXd sc = col_scale(d);
+	Eigen::MatrixXd Xs = expand(Xref) * sc.asDiagonal();
+	if (dmean == nullptr && ds2 == nullptr)
+	{
+		gp.predict_lite(Xs, mean, s2);
+		return;
+	}
+	//the GP gives gradients with respect to the scaled columns; one more factor of the
+	//column scale gives them with respect to the inputs as given
+	Eigen::MatrixXd dm, ds;
+	gp.predict_lite(Xs, mean, s2, (dmean != nullptr) ? &dm : nullptr, (ds2 != nullptr) ? &ds : nullptr);
+	int nref = (int)Xref.rows();
+	if (dmean != nullptr)
+		dmean->setZero(nref, m);
+	if (ds2 != nullptr)
+		ds2->setZero(nref, m);
+	for (int c = 0; c < (int)col_input.size(); c++)
+	{
+		int j = col_input[c];
+		if (is_cat[j])
+			continue;
+		if (dmean != nullptr)
+			dmean->col(j) = dm.col(c) * sc[c];
+		if (ds2 != nullptr)
+			ds2->col(j) = ds.col(c) * sc[c];
+	}
 }

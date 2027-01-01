@@ -373,6 +373,22 @@ map<string,PestppOptions::ARG_STATUS> PestppOptions::parse_plusplus_line(const s
 	return arg_map;
 }
 
+void PestppOptions::set_opt_stack_size_from_arg(const string& org_value)
+{
+	//a number is the stack size.  anything else is the name of a file of generation and stack size
+	string v = pest_utils::strip_cp(org_value);
+	if ((v.size() > 0) && (v.find_first_not_of("+-0123456789") == string::npos))
+	{
+		convert_ip(v, opt_stack_size);
+		opt_stack_size_file = "";
+	}
+	else
+	{
+		opt_stack_size = 0;
+		opt_stack_size_file = v;
+	}
+}
+
 PestppOptions::ARG_STATUS PestppOptions::assign_value_by_key_legacy(string key, const string org_value)
 {
 	upper_ip(key);
@@ -713,7 +729,11 @@ PestppOptions::ARG_STATUS PestppOptions::assign_value_by_key_legacy(string key, 
 
 	else if (key == "OPT_STACK_SIZE")
 	{
-		convert_ip(value,opt_stack_size);
+		set_opt_stack_size_from_arg(org_value);
+	}
+	else if (key == "OPT_NUM_CHANCE_POINTS")
+	{
+		opt_num_chance_points = org_value;
 	}
 	else if (key == "OPT_PAR_STACK")
 	{
@@ -771,6 +791,10 @@ PestppOptions::ARG_STATUS PestppOptions::assign_value_by_key_legacy(string key, 
 	else if (key == "OPT_CHANCE_SHARE_DV_WEIGHT")
 	{
 		convert_ip(value, opt_chance_share_dv_weight);
+	}
+	else if (key == "OPT_CHANCE_SHARE_SIZE_WEIGHT")
+	{
+		convert_ip(value, opt_chance_share_size_weight);
 	}
 
 	else if (key == "OPT_ITER_DERINC_FAC")
@@ -1158,6 +1182,11 @@ bool PestppOptions::assign_ies_value_by_key(const string& key, const string& val
 	else if (key == "IES_PDC_SIGMA_DISTANCE")
 	{
 	convert_ip(value, ies_pdc_sigma_distance);
+	return true;
+	}
+	else if (key == "IES_PDC_MAHA")
+	{
+	ies_pdc_maha = pest_utils::parse_string_arg_to_bool(value);
 	return true;
 	}
 	else if (key == "IES_USE_MDA")
@@ -1624,6 +1653,16 @@ bool PestppOptions::assign_value_by_key_continued(const string& key, const strin
         return true;
 
     }
+    else if (key == "PANTHER_MAX_MISSED_PINGS")
+    {
+        convert_ip(value, panther_max_missed_pings);
+        return true;
+    }
+    else if (key == "PANTHER_RECV_TIMEOUT_SECS")
+    {
+        convert_ip(value, panther_recv_timeout_secs);
+        return true;
+    }
     else if (key == "PANTHER_MASTER_ECHO_INTERVAL_MILLISECONDS")
     {
         convert_ip(value, panther_echo_interval_milliseconds);
@@ -1858,6 +1897,16 @@ bool PestppOptions::assign_mou_value_by_key(const string& key, const string& val
         mou_use_multigen = pest_utils::parse_string_arg_to_bool(value);
         return true;
     }
+    else if (key == "MOU_ARCHIVE_STACK_EVAL")
+    {
+        mou_archive_stack_eval = pest_utils::parse_string_arg_to_bool(value);
+        return true;
+    }
+    else if (key == "MOU_CUMULATIVE_STACK")
+    {
+        mou_cumulative_stack = pest_utils::parse_string_arg_to_bool(value);
+        return true;
+    }
     else if (key == "MOU_SHUFFLE_FIXED_PARS")
     {
         mou_shuffle_fixed_pars = pest_utils::parse_string_arg_to_bool(value);
@@ -1925,6 +1974,11 @@ bool PestppOptions::assign_value_by_key_sqp(const string& key, const string& val
 	else if (key == "SQP_HESSIAN_UPDATE_METHOD")
 	{
 		sqp_hessian_update_method = org_value;
+		return true;
+	}
+	else if (key == "SQP_BFGS_INITIAL_SCALING")
+	{
+		sqp_bfgs_initial_scaling = org_value;
 		return true;
 	}
 	else if (key == "SQP_FILTER_TOL")
@@ -2143,6 +2197,8 @@ void PestppOptions::summary_legacy(ostream& os) const
     for (auto& file : panther_transfer_on_fail)
         os << file << endl;
     os << "panther_timeout_milliseconds: " << panther_timeout_milliseconds << endl;
+    os << "panther_recv_timeout_secs: " << panther_recv_timeout_secs << endl;
+    os << "panther_max_missed_pings: " << panther_max_missed_pings << endl;
     os << "panther_echo_interval_milliseconds: " << panther_echo_interval_milliseconds << endl;
     os << "panther_persistent_workers: " << panther_persistent_workers << endl;
 
@@ -2201,7 +2257,11 @@ os << endl << "...pestpp-swp options:" << endl;
 	os << "opt_coin_log: " << opt_coin_log << endl;
 	os << "opt_skip_final: " << opt_skip_final << endl;
 	os << "opt_std_weights: " << opt_std_weights << endl;
-	os << "opt_stack_size: " << opt_stack_size << endl;
+	if (opt_stack_size_file.size() > 0)
+		os << "opt_stack_size: " << opt_stack_size_file << endl;
+	else
+		os << "opt_stack_size: " << opt_stack_size << endl;
+	os << "opt_num_chance_points: " << opt_num_chance_points << endl;
 	os << "opt_par_stack: " << opt_par_stack << endl;
 	os << "opt_obs_stack: " << opt_obs_stack << endl;
 	os << "opt_decision_variable_groups: ";
@@ -2218,6 +2278,7 @@ os << endl << "...pestpp-swp options:" << endl;
 	os << endl;
 	os << "opt_risk: " << opt_risk << endl;
 	os << "opt_chance_share_dv_weight: " << opt_chance_share_dv_weight << endl;
+	os << "opt_chance_share_size_weight: " << opt_chance_share_size_weight << endl;
 	os << "opt_use_robust: " << opt_use_robust << endl;
 	os << "opt_iter_derinc_fac: " << opt_iter_derinc_fac << endl;
 	os << "opt_direction: " << opt_direction << endl;
@@ -2240,6 +2301,7 @@ os << endl << "...pestpp-swp options:" << endl;
 	os << "sqp_subset_size: " << sqp_subset_size << endl;
 	os << "sqp_update_hessian: " << sqp_update_hessian << endl;
 	os << "sqp_hessian_update_method: " << sqp_hessian_update_method << endl;
+	os << "sqp_bfgs_initial_scaling: " << sqp_bfgs_initial_scaling << endl;
 	os << "sqp_alpha_mults:" << endl;
 	for (auto m : sqp_alpha_mults)
 		os << "  " << m << endl;
@@ -2319,6 +2381,8 @@ os << endl << "...pestpp-swp options:" << endl;
 	}
 	os << "mou_simplex_mutation: " << mou_simplex_mutation << endl;
     os << "mou_use_multigen:" << mou_use_multigen << endl;
+    os << "mou_archive_stack_eval: " << mou_archive_stack_eval << endl;
+    os << "mou_cumulative_stack: " << mou_cumulative_stack << endl;
     os << "mou_shuffle_fixed_pars: " << mou_shuffle_fixed_pars << endl;
 	os << "mou_debug_dv_handling: " << mou_debug_dv_handling << endl;
 
@@ -2371,6 +2435,7 @@ os << endl << "...pestpp-swp options:" << endl;
 	os << "ies_drop_conflicts: " << ies_drop_conflicts << endl;
 	os << "ies_save_rescov:" << ies_save_rescov << endl;
 	os << "ies_pdc_sigma_distance: " << ies_pdc_sigma_distance << endl;
+	os << "ies_pdc_maha: " << ies_pdc_maha << endl;
 	os << "ies_use_mda: " << ies_use_mda << endl;
 	os << "ies_mda_init_fac: " << ies_mda_init_fac << endl;
 	os << "ies_mda_dec_fac: " << ies_mda_dec_fac << endl;
@@ -2504,6 +2569,7 @@ void PestppOptions::set_defaults_legacy()
 	set_opt_constraint_groups(vector<string>());
 	set_opt_risk(0.5);
 	set_opt_chance_share_dv_weight(0.5);
+	set_opt_chance_share_size_weight(0.0);
 	set_opt_use_robust(false);
 	set_opt_direction(1.0);
 	set_opt_iter_tol(0.001);
@@ -2512,6 +2578,8 @@ void PestppOptions::set_defaults_legacy()
 	set_opt_include_bnd_pi(true);
 	set_hotstart_resfile(string());
 	set_opt_stack_size(0);
+	set_opt_stack_size_file("");
+	set_opt_num_chance_points("");
 	set_opt_par_stack("");
 	set_opt_obs_stack("");
 	set_opt_chance_points("SINGLE");
@@ -2528,6 +2596,7 @@ void PestppOptions::set_defaults_legacy()
 	set_sqp_subset_size(-10);
 	set_sqp_update_hessian(true);
 	set_sqp_hessian_update_method("BFGS");
+	set_sqp_bfgs_initial_scaling("YY_SY");
 	set_sqp_alpha_mults(vector<double>{0.001, 0.005, 0.01, 0.1, 0.5, 1.0});
 	set_sqp_filter_tol(0.001);
 	set_sqp_working_set_tol(0.10);
@@ -2588,6 +2657,8 @@ void PestppOptions::set_defaults_legacy()
 	set_mou_simplex_factors(vector<double>{0.5, 0.6, 0.7, 0.8});
     set_mou_simplex_mutation(false);
     set_mou_use_multigen(false);
+    set_mou_archive_stack_eval(false);
+    set_mou_cumulative_stack(false);
     set_mou_shuffle_fixed_pars(false);
 	set_mou_debug_dv_handling(false);
 	
@@ -2638,6 +2709,7 @@ void PestppOptions::set_defaults_legacy()
 	set_ies_drop_conflicts(false);
 	set_ies_save_rescov(false);
 	set_ies_pdc_sigma_distance(-1.0);
+	set_ies_pdc_maha(false);
 	set_ies_use_mda(false);
 	set_ies_mda_init_fac(10);
 	set_ies_mda_dec_fac(0.5);
@@ -2726,6 +2798,8 @@ void PestppOptions::set_defaults_legacy()
     set_panther_transfer_on_finish(vector<string>{});
     set_panther_transfer_on_fail(vector<string>{});
     set_panther_timeout_milliseconds(-999);
+    set_panther_recv_timeout_secs(120);
+    set_panther_max_missed_pings(10);
     set_panther_echo_interval_milliseconds(1000);
     set_panther_persistent_workers(true);
 	set_panther_ping_interval_secs(60);
@@ -3169,6 +3243,9 @@ double draw_standard_normal(std::mt19937& rand_gen)
 	double scale = 1.0 / (rand_gen.max() - rand_gen.min() + 1.0);
 	double v1 = (rand_gen() - rand_gen.min()) * scale;
 	double v2 = (rand_gen() - rand_gen.min()) * scale;
+	// log(0) is -inf: on a zero draw (1 in 2^32) take the next one
+	while (v1 <= 0.0)
+		v1 = (rand_gen() - rand_gen.min()) * scale;
 	
 	double r = sqrt(-2.0 * log(v1));
 	return r * sin(2.0 * pi * v2);

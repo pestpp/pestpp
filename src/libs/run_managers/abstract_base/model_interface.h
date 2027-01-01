@@ -133,7 +133,8 @@ private:
 	vector<pair<char, char>> obs_tags;
 	pair<string, double> execute_fixed(const string& token, string& line, ifstream& f_out);
 	pair<string, double> execute_semi(const string& token, string& line, ifstream& f_out);
-	pair<string, double> execute_free(const string& token, string& line, ifstream& f_out);
+	pair<string, double> execute_free(const string& token, string& line, ifstream& f_out, const string& next_marker="");
+	void execute_tab(const string& token, string& line, ifstream& f_out);
 	void execute_primary(const string& token, string& line, ifstream& f_out);
 	bool execute_secondary(const string& token, string& line, ifstream& f_out,bool all_markers_so_far);
 	void execute_whitespace(const string& token, string& line, ifstream& f_out);

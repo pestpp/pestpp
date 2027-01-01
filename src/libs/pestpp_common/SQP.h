@@ -429,6 +429,12 @@ private:
 	Eigen::MatrixXd regularize_hessian(const Eigen::MatrixXd& H, const string& context);
 	bool try_modify_hessian();
 	bool hessian_update_bfgs(Eigen::VectorXd s_k, Eigen::VectorXd y_k, Covariance old_hessian);
+	// the first-update scaling of the bfgs hessian (sqp_bfgs_initial_scaling).  the override
+	// is set while 'auto' builds one hessian for each scaling; the flag says whether the last
+	// update was one that scales
+	string bfgs_scale_mode_override;
+	bool bfgs_scaled_last_update = false;
+	string pick_bfgs_initial_scaling(map<string, Covariance>& variants, const vector<string>& order);
 	bool hessian_update_sr1(Eigen::VectorXd s_k, Eigen::VectorXd y_k, Covariance old_hessian);
 	// Cached SVD of the dv-covariance (V*s^-1*U^T is the StoSAG pseudoinverse).  Forms
 	// dv_cov = dv_anoms^T*dv_anoms/(m-1) internally and caches the decomposition keyed on

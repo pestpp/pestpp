@@ -440,7 +440,7 @@ void Ensemble::draw(int num_reals, Covariance cov, Transformable &tran, const ve
 		}
 		if ((level>2) && (iv > 0))
 		{
-			cout << iv+1 << " invalid values found for " << draw_names[j] << endl;
+			cout << iv << " invalid values found for " << draw_names[j] << endl;
 
 		}
 	}
@@ -515,12 +515,13 @@ pair<Covariance,Covariance> Ensemble::get_empirical_cov_matrices(FileManager* fi
 {
 	//Eigen::MatrixXd rmat = get_obs_resid(oe, false); //dont apply ineq constraints
 	//ObservationEnsemble(Pest *_pest_scenario_ptr, Eigen::MatrixXd _reals, vector<string> _real_names, vector<string> _var_names);
-	Eigen::MatrixXd ercov = reals.transpose() * reals;
-	Covariance rcov(var_names, ercov.sparseView());
+	//the empirical covariance, and the schafer-strimmer (2005) shrinkage of its off-diagonals
+	//toward zero.  both are worked out from the mean-centred values, with n-1
 	Eigen::MatrixXd anom = get_eigen_anomalies();
-    anom = anom * (1.0/double(anom.rows()-1));
-	Eigen::VectorXd wij;
 	double num_reals = static_cast<double>(shape().first);
+	Eigen::MatrixXd ercov = (anom.transpose() * anom) / (num_reals - 1.0);
+	Covariance rcov(var_names, ercov.sparseView());
+	Eigen::VectorXd wij;
 	double wij_sum = 0;
 	double demon = 0;
 	for (int i = 0; i < ercov.rows(); i++)
@@ -544,7 +545,9 @@ pair<Covariance,Covariance> Ensemble::get_empirical_cov_matrices(FileManager* fi
 		}
 	}
 	double scale = (num_reals / ((num_reals - 1.) * (num_reals - 1.) * (num_reals - 1.))) * wij_sum;
-	scale = scale / demon;
+	//no off-diagonals to shrink means full shrinkage; the factor stays between 0 and 1
+	scale = (demon > 0.0) ? scale / demon : 1.0;
+	scale = min(1.0, max(0.0, scale));
 		
 	Covariance rcov_diag;
 	rcov_diag.from_diagonal(rcov);
@@ -572,7 +575,8 @@ Covariance Ensemble::get_diagonal_cov_matrix()
 	for (int j = 0; j < var_names.size(); j++)
 	{
 		//calc variance for this var_name
-		var = (reals.col(j).cwiseProduct(reals.col(j))).sum() / num_reals;
+		//from the anomalies, not the raw values (that was the mean square, not the variance)
+		var = (meandiff.col(j).cwiseProduct(meandiff.col(j))).sum() / max(num_reals - 1.0, 1.0);
 		//if (var == 0.0)
 		if (var <=1.0e-30)
 		{
@@ -731,7 +735,8 @@ void Ensemble::fill_moment_maps(map<string, double>& mean_map, map<string, doubl
 	Eigen::VectorXd mean = reals.colwise().mean();
 	Eigen::MatrixXd mean_diff = get_eigen_anomalies();
 	//std = mean_diff.array().pow(2).colwise().sum().sqrt();
-	Eigen::VectorXd std = (mean_diff.array() * mean_diff.array()).colwise().sum().sqrt() / sqrt((double)real_names.size());
+	//the sample standard deviation (n-1), the same as get_diagonal_cov_matrix()
+	Eigen::VectorXd std = (mean_diff.array() * mean_diff.array()).colwise().sum().sqrt() / sqrt((double)max((int)real_names.size() - 1, 1));
 	int i = 0;
 	for (auto& name : var_names)
 	{
@@ -1593,6 +1598,28 @@ pair<map<string,int>, map<string, int>> Ensemble::prepare_csv(const vector<strin
 		}
 	}
 
+	//a realization name used twice collapses to one entry below, so the matrix would be
+	//sized for fewer realizations than the csv holds and the reader would write past its end
+	{
+		vector<string> rnames;
+		if (csv_by_reals)
+			rnames = index_tokens;
+		else if (header_tokens.size() > 1)
+			rnames = vector<string>(header_tokens.begin() + 1, header_tokens.end());
+		set<string> seen, dups;
+		for (auto& rn : rnames)
+			if (!seen.insert(rn).second)
+				dups.insert(rn);
+		if (dups.size() > 0)
+		{
+			stringstream dss;
+			dss << dups.size() << " realization name(s) used more than once in the csv file:";
+			for (auto& d : dups)
+				dss << " " << d;
+			throw_ensemble_error(dss.str());
+		}
+	}
+
 	vector<string> header_names;
 	map<string, int> header_info,index_info;
 	hset.clear();
@@ -1752,10 +1779,19 @@ void Ensemble::append_other_rows(Ensemble &other, bool reset_org_real_names)
 	}
 	reals.conservativeResize(new_real_names.size(), var_names.size());
 
+	//the other ensemble can have the same columns in another order, so they are matched by name
+	vector<string> this_var_names = get_var_names();
+	bool same_order = (other.get_var_names() == this_var_names);
+	Eigen::MatrixXd other_reals;
+	if (!same_order)
+		other_reals = other.get_eigen(vector<string>(), this_var_names);
 	int iother = 0;
 	for (int i = real_names.size(); i < new_real_names.size(); i++)
 	{
-		reals.row(i) = other.get_real_vector(iother);
+		if (same_order)
+			reals.row(i) = other.get_real_vector(iother);
+		else
+			reals.row(i) = other_reals.row(iother);
 		iother++;
 	}
 	real_names = new_real_names;
@@ -2381,8 +2417,15 @@ void Ensemble::read_csv_by_vars(int num_reals, ifstream &csv, map<string, int> &
 			ss << "error converting token '" << tokens[0] << "' to <string> var_name on line " << lcount << ": " << line << endl << e.what();
 			throw runtime_error(ss.str());
 		}
-		//real_names.push_back(real_id);
-		var_idx = var_map[var_name];
+		//a row for a name not in the ensemble is skipped (as extra columns are when the csv
+		//is by reals).  var_map[] would have handed back column 0 and overwritten it
+		auto vit = var_map.find(var_name);
+		if (vit == var_map.end())
+		{
+			lcount++;
+			continue;
+		}
+		var_idx = vit->second;
 		for (auto &hi : header_info)
 		{
 			try
@@ -2467,7 +2510,7 @@ ParameterEnsemble::ParameterEnsemble(Pest* _pest_scenario_ptr):
 void ParameterEnsemble::draw_uniform(int num_reals, vector<string> par_names, PerformanceLog* plog, int level, ofstream& frec)
 {
 	var_names = par_names;
-	ParamTransformSeq ptrans = pest_scenario_ptr->get_base_par_tran_seq();
+	const ParamTransformSeq& ptrans = pest_scenario_ptr->get_base_par_tran_seq();
 	Parameters lb = pest_scenario_ptr->get_ctl_parameter_info().get_low_bnd(par_names);
 	Parameters ub = pest_scenario_ptr->get_ctl_parameter_info().get_up_bnd(par_names);
 	ptrans.ctl2numeric_ip(lb);
@@ -3260,6 +3303,13 @@ void ParameterEnsemble::save_fixed(vector<string>& fixed_names)
 	{
 		const Parameters& pars = pest_scenario_ptr->get_ctl_parameters();
 		v = pars.get_data_eigen_vec(fixed_names);
+		// held in model values (scale and offset on), like every other realization above
+		const ParameterInfo* pinfo = &pest_scenario_ptr->get_ctl_parameter_info();
+		for (int i = 0; i < fixed_names.size(); i++)
+		{
+			const ParameterRec* prec = pinfo->get_parameter_rec_ptr(fixed_names[i]);
+			v[i] = v[i] * prec->scale + prec->offset;
+		}
 		pfinfo.add_realization(BASE_REAL_NAME, v, fixed_names);
 		/*for (auto fname : fixed_names)
 		{
@@ -3292,7 +3342,7 @@ map<string,double> ParameterEnsemble::enforce_change_limits_and_bounds(Performan
 	Eigen::VectorXd other_real;
 	double init_norm, shrunk_norm;
 	map<string, double> norm_map;
-	ParamTransformSeq bts = pest_scenario_ptr->get_base_par_tran_seq();
+	const ParamTransformSeq& bts = pest_scenario_ptr->get_base_par_tran_seq();
 	
 	for (int i = 0; i < reals.rows(); i++)
 	{
@@ -3318,8 +3368,14 @@ map<string,double> ParameterEnsemble::enforce_change_limits_and_bounds(Performan
 			norm_map[rname] = 1.0;
 	}
 	map<string, double> bounds_norm_map = enforce_bounds(plog, false);
+	//the bounds map only has the realizations that were shrunk to a bound.  a lookup with []
+	//makes a 0 for every other name, which put a ratio of 0 on everything
 	for (auto& n : norm_map)
-		n.second = min(n.second, bounds_norm_map[n.first]);
+	{
+		auto b_it = bounds_norm_map.find(n.first);
+		if (b_it != bounds_norm_map.end())
+			n.second = min(n.second, b_it->second);
+	}
 	return norm_map;
 }
 
@@ -3343,7 +3399,7 @@ map<string,double> ParameterEnsemble::enforce_bounds(PerformanceLog* plog, bool 
 	double init_norm, shrunk_norm;
 	Parameters base = pest_scenario_ptr->get_ctl_parameters();
 	Eigen::VectorXd base_vec = base.get_data_eigen_vec(var_names);
-	ParamTransformSeq bts = pest_scenario_ptr->get_base_par_tran_seq();
+	const ParamTransformSeq& bts = pest_scenario_ptr->get_base_par_tran_seq();
 	
 	//fancy vector shrinking style enforcement
 	if (shrink)
@@ -3523,7 +3579,9 @@ void ParameterEnsemble::replace_col_vals_and_fixed(const vector<string>& other_v
 
 		vector<string> fixed_names(found.begin(),found.end());
 
-		pfinfo.set_fixed_names(fixed_names);
+		// add these to the fixed pars already held - set_fixed_names would clear the
+		// per-realization values of every other fixed par
+		pfinfo.add_fixed_names(fixed_names);
 		pfinfo.update_realizations(other_var_names, real_names, mat);
 
 		//update the other_varmap and the other mat
@@ -3652,7 +3710,9 @@ void ParameterEnsemble::to_binary_unordered(string file_name)
 			p = pair<string, string>(real_names[irow], fname);
 			if (pfinfo.get_fixed_value(fname,real_names[irow],fvalue))
 			{
-				data = fvalue;
+				//the stored values of fixed pars have scale and offset applied, the file holds
+				//control file values (as the ordered writers save them)
+				data = (fvalue - pi.get_parameter_rec_ptr(fname)->offset) / pi.get_parameter_rec_ptr(fname)->scale;
 				
 			}
 			else
@@ -4135,7 +4195,9 @@ void ParameterEnsemble::to_dense_unordered(string file_name)
 
 			if (pfinfo.get_fixed_value(fname,real_names[irow],fvalue))
 			{
-				data = fvalue;
+				//the stored values of fixed pars have scale and offset applied, the file holds
+				//control file values (as the ordered writers save them)
+				data = (fvalue - pi.get_parameter_rec_ptr(fname)->offset) / pi.get_parameter_rec_ptr(fname)->scale;
 				
 			}
 			else
@@ -4982,7 +5044,6 @@ vector<int> ObservationEnsemble::update_from_runs(map<string, int>& real_run_ids
 
 	//update the obs ensemble in place from the run manager
 
-	set<int> failed_runs = run_mgr_ptr->get_failed_run_ids();
 	vector<int> failed_real_idxs;
 	run_mgr_pe = ParameterEnsemble(pest_scenario_ptr, rand_gen_ptr);
 	vector<string> par_names = pest_scenario_ptr->get_ctl_parameters().get_keys();
@@ -5007,7 +5068,10 @@ vector<int> ObservationEnsemble::update_from_runs(map<string, int>& real_run_ids
 	vector<pair<int,int>> resolved = resolve_run_positions(real_run_ids, key_names, real_names.size());
 	for (auto &rr : resolved)
 	{
-		if (failed_runs.find(rr.second) != failed_runs.end())
+		//ask about this run only. get_failed_run_ids() reads the status of every run in storage, and
+		//mou calls this function once per population member for the nested stacks - with 900 members
+		//and 28,000 runs that was 26 million status reads and hours of processing
+		if (run_mgr_ptr->n_run_failures_exceeded(rr.second))
 		{
 			failed_real_idxs.push_back(rr.first);
 		}
@@ -5825,6 +5889,18 @@ void FixedParInfo::fill_fixed(map<string, double>& fixed_map, vector<string>& rn
 }
 
 
+
+void FixedParInfo::add_fixed_names(const vector<string>& _fixed_names)
+{
+	for (auto& name : _fixed_names)
+	{
+		if (fixed_info.find(name) != fixed_info.end())
+			continue;
+		fixed_names.push_back(name);
+		fixed_info[name] = map<string, double>();
+	}
+	initialized = true;
+}
 
 /**
  * @brief Initialize.

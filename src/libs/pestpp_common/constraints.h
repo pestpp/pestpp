@@ -67,8 +67,8 @@ public:
 	void initialize(vector<string>& ctl_ord_dec_var_names, double _dbl_max);
 
 	void presolve_report(int iter, Parameters& current_pars, Observations& current_obs);
-	void stack_summary(int iter, Observations& shifted_obs, bool echo = false, string header = string());
-	void presolve_chance_report(int iter, Observations& current_obs, bool echo=false, string header = string());
+	void stack_summary(int iter, Observations& shifted_obs, bool echo = false, string header = string(), string member = string());
+	void presolve_chance_report(int iter, Observations& current_obs, bool echo=false, string header = string(), string member = string());
 	void presolve_chance_report(int iter, Observations& current_obs, ObservationEnsemble* ensemble_oe, double risk_val, bool echo = false, string header = string());
 	void postsolve_obs_constraints_report(Observations& old_obs, Observations& new_obs, string tag, int iter,
 		map<string, string> status_map=map<string,string>(), map<string, double> price_map=map<string,double>());
@@ -87,7 +87,15 @@ public:
 	//queue up chance related runs
 	void add_runs(int iter, Parameters& current_pars, Observations& current_obs, RunManagerAbstract* run_mgr_ptr);
 
-	void add_runs(int iter, ParameterEnsemble& current_pe, Observations& current_obs, RunManagerAbstract* run_mgr_ptr);
+	//keep_existing_stacks: the stacks of members that already have one are kept and the new ones are
+	//added to them (opt_chance_points = pareto).  otherwise the new stacks replace what was there
+	void add_runs(int iter, ParameterEnsemble& current_pe, Observations& current_obs, RunManagerAbstract* run_mgr_ptr, bool keep_existing_stacks = false);
+	//the members that have a stack of their own
+	vector<string> get_stacked_member_names();
+	//drop the stacks of members that aren't in member_names
+	void keep_only_member_stacks(const set<string>& member_names);
+	//record a stacked member's own (unshifted) run, for members whose stack is run after they were
+	void set_stack_member_sim(const string& member_name, Observations& sim, const vector<string>& obs_obj_names);
 
 	//queue up chance related runs at several points in dev var space
 	//void add_runs_at_multiple_points(RunManagerAbstract* run_mgr_ptr, ParameterEnsemble& pe, vector<string> only_reals = vector<string>());
@@ -155,7 +163,7 @@ public:
 	{
 		if (get_use_robust()) return false;
 		const PestppOptions& o = pest_scenario.get_pestpp_options();
-		bool has_stacks = (o.get_opt_stack_size() > 0) || (!o.get_opt_par_stack().empty()) || (!o.get_opt_obs_stack().empty());
+		bool has_stacks = (o.get_opt_stack_size() > 0) || (!o.get_opt_stack_size_file().empty()) || (!o.get_opt_par_stack().empty()) || (!o.get_opt_obs_stack().empty());
 		return !((!get_std_weights()) && has_stacks);
 	}
 
@@ -231,8 +239,12 @@ private:
 	OutputFileWriter& of_wr;
 	int stack_size;   // starts at opt_stack_size, then re-set to the loaded stack's row count
 	bool stack_runs_processed;
+	bool keep_existing_stacks;   // set by add_runs(): dont clear the member stacks when the new ones are processed
 	double dbl_max;
     map<int,bool> chance_schedule;
+	//opt_stack_size as a file: generation and stack size.  full_stack_pe is the whole stack
+	map<int, int> stack_size_schedule;
+	ParameterEnsemble full_stack_pe;
 
 
 	Covariance obscov;
@@ -248,6 +260,8 @@ private:
 	//to place stacked members in constraint/objective space when sharing stacks with members
 	//that aren't in the stack
 	map<string, Observations> stack_member_sim_map;
+	Parameters stack_member_dv_pars(const Parameters& pars);
+	Observations stack_member_out_sim(const Observations& sim, const vector<string>& obs_obj_names);
 	//members whose stacks have runs flagged by check_stack_outliers(), with the names of the flagged
 	//stack runs.  used to warn when those stacks are shared with members that aren't in the stack
 	map<string, set<string>> stack_outlier_members;
@@ -266,6 +280,9 @@ private:
 	map<string, double> prior_constraint_offset;
 	map<string, double> prior_constraint_stdev;
 	map<string, double> post_constraint_offset;
+	//with a stack for each member (opt_chance_points = all): the stack stdev and the shift each
+	//member got the last time it was risk-shifted, by member then constraint, for the summary table
+	map<string, map<string, pair<double, double>>> member_chance_info;
 	map<string, double> post_constraint_stdev;
 
 	map<string, int> stack_pe_run_map;
@@ -292,6 +309,8 @@ private:
 
 	//error handlers
 	void throw_constraints_error(string message, bool should_throw = true);
+	//split a nested stack row name "<stack real>||<member>"; throws on a malformed name
+	pair<string, string> split_nested_stack_name(const string& n, const string& which);
 	void throw_constraints_error(string message, const vector<string>& messages, bool should_throw = true);
 	void throw_constraints_error(string message, const set<string>& messages, bool should_throw = true);
 
@@ -320,6 +339,8 @@ private:
     void augment_constraint_mat_with_pi(Mat& mat, vector<string>& pi_names);
 
     void initialize_chance_schedule(ofstream& frec);
+	void initialize_stack_size_schedule(ofstream& frec);
+	int get_scheduled_stack_size(int iter);
 
 	pair<Eigen::MatrixXd, Eigen::VectorXd> compute_constraint_aware_covariance(ParameterEnsemble& dv, ObservationEnsemble& oe,	const vector<string>& working_set_constraints, const Eigen::MatrixXd& objective_cov);
 	Eigen::VectorXd compute_constraint_weights(ObservationEnsemble& oe, const vector<string>& working_set_constraints, int n_reals);

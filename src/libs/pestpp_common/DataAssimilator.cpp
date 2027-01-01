@@ -710,7 +710,7 @@ void generate_global_ensembles(DataAssimilator& da, ofstream& fout_rec, Paramete
 		da.initialize_pe(*da.get_parcov_ptr());
 		curr_pe = da.get_pe();
 		Parameters pars = pest_scenario_ptr->get_ctl_parameters();
-		ParamTransformSeq pts = pest_scenario_ptr->get_base_par_tran_seq();
+		const ParamTransformSeq& pts = pest_scenario_ptr->get_base_par_tran_seq();
 		if (curr_pe.get_trans_status() != ParameterEnsemble::transStatus::NUM)
 			throw runtime_error("parameter ensemble not in numeric transform status");
 		pts.ctl2numeric_ip(pars);

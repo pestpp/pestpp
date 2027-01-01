@@ -218,30 +218,42 @@ bool DaCycleDriver::begin_cycle()
 		}
 	}
 	//check for entries in the obs cycle table
-	if (auto oci_it = obs_cycle_info.find(icycle); oci_it != obs_cycle_info.end())
+	//and the weight cycle table, which can be given with or without an obs cycle table
+	auto oci_it = obs_cycle_info.find(icycle);
+	auto wci_it = weight_cycle_info.find(icycle);
+	if ((oci_it != obs_cycle_info.end()) || (wci_it != weight_cycle_info.end()))
 	{
-		performance_log->log_event("updating obs using da obs cycle table info");
-		const map<string, double>& cycle_map = oci_it->second;
-		map<string, double> weight_cycle_map;
-		if (auto wci_it = weight_cycle_info.find(icycle); wci_it != weight_cycle_info.end())
+		performance_log->log_event("updating obs using da obs and weight cycle table info");
+		map<string, double> cycle_map, weight_cycle_map;
+		if (oci_it != obs_cycle_info.end())
+			cycle_map = oci_it->second;
+		if (wci_it != weight_cycle_info.end())
 			weight_cycle_map = wci_it->second;
 		ObservationInfo oi = parent_scenario.get_ctl_observation_info();
 		childPest.set_observation_info(oi);
-		for (auto tbl_obs_name : obs_in_tbl)
+		set<string> zeroed;
+		if (oci_it != obs_cycle_info.end())
 		{
-			//if this obs is not in this cycle, give it a zero weight
-			if (cycle_map.find(tbl_obs_name) == cycle_map.end())
+			for (auto tbl_obs_name : obs_in_tbl)
 			{
-				oi.set_weight(tbl_obs_name, 0.0);
+				//if this obs is not in this cycle, give it a zero weight
+				if (cycle_map.find(tbl_obs_name) == cycle_map.end())
+				{
+					oi.set_weight(tbl_obs_name, 0.0);
+					zeroed.insert(tbl_obs_name);
+				}
+				else
+				{
+					childPest.get_ctl_observations_4_mod().update_rec(tbl_obs_name,
+						cycle_map.at(tbl_obs_name));
+				}
 			}
-			else
-			{
-				childPest.get_ctl_observations_4_mod().update_rec(tbl_obs_name,
-					cycle_map.at(tbl_obs_name));
-				//check if this obs is in this cycle's weight info
-				if (auto wm_it = weight_cycle_map.find(tbl_obs_name); wm_it != weight_cycle_map.end())
-					oi.set_weight(tbl_obs_name, wm_it->second);
-			}
+		}
+		//this cycle's weights.  an obs the obs cycle table leaves out of this cycle stays at zero
+		for (const auto& wm : weight_cycle_map)
+		{
+			if (zeroed.find(wm.first) == zeroed.end())
+				oi.set_weight(wm.first, wm.second);
 		}
 		childPest.set_observation_info(oi);
 	}
@@ -309,7 +321,11 @@ bool DaCycleDriver::begin_cycle()
 	da.reset(new DataAssimilator(childPest, file_manager, output_file_writer, performance_log,
 		run_mgr_ptr));
 	da->initialize_dynamic_states();
-	std::mt19937 rand_gen = da->get_rand_gen();
+	//each cycle gets its own random stream.  a copy of the da generator is seeded the same
+	//way every cycle, so noise redrawn for a da_weight_cycle_table was the same draws each
+	//cycle: a fixed bias per realization instead of independent noise
+	std::mt19937 rand_gen(derived_random_seed(childPest.get_pestpp_options().get_random_seed(),
+		"da_cycle_" + to_string(icycle)));
 
 	vector<string> act_par_names = childPest.get_ctl_ordered_adj_par_names();
 	performance_log->log_event("instantiating cycle parameter ensemble instance");
@@ -336,11 +352,16 @@ bool DaCycleDriver::begin_cycle()
 			curr_noise.get_eigen(cycle_curr_oe.get_real_names(), obs_names),
 			cycle_curr_oe.get_real_names(), obs_names);
 		//correct for obs cycle table
-		if ((parent_scenario.get_pestpp_options().get_da_weight_cycle_table().size() > 0) &&
+		//the measurements in each cycle are separate measurements, so each cycle with obs or
+		//weights from a cycle table gets its own noise draw.  rand_gen above is seeded from the
+		//random seed and the cycle number only, so a cycle's draw is the same from run to run
+		//and does not depend on what was drawn in the cycles before it
+		if (((parent_scenario.get_pestpp_options().get_da_weight_cycle_table().size() > 0) ||
+			(parent_scenario.get_pestpp_options().get_da_obs_cycle_table().size() > 0)) &&
 			(!parent_scenario.get_pestpp_options().get_ies_no_noise()))
 		{
-			cout << "...'da_weight_cycle_table' passed, redrawing noise realizations" << endl;
-			frec << "...'da_weight_cycle_table' passed, redrawing noise realizations" << endl;
+			cout << "...da cycle table passed, redrawing noise realizations for this cycle" << endl;
+			frec << "...da cycle table passed, redrawing noise realizations for this cycle" << endl;
 			da->initialize_obscov();
 			cycle_curr_noise.draw(cycle_curr_oe.shape().first, *da->get_obscov_ptr(),
 				performance_log, verbose_level, frec);

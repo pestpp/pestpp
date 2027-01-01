@@ -48,6 +48,8 @@ using namespace pest_utils;
 int main(int argc, char* argv[])
 {
 
+	//the rec file, once it is known, so an error that stops the run is written there too
+	string fatal_rec_file;
 #ifndef _DEBUG
 	try {
 #endif
@@ -150,6 +152,7 @@ int main(int argc, char* argv[])
         }
 
         ofstream &fout_rec = file_manager.rec_ofstream();
+        fatal_rec_file = file_manager.build_filename("rec", true);
         PerformanceLog performance_log(file_manager.open_ofile_ext("log"));
 
 
@@ -235,6 +238,8 @@ int main(int argc, char* argv[])
                     pest_scenario.get_pestpp_options().get_panther_ping_interval_secs());
             // hmac signing of panther messages - a no-op when panther_secret is not set
             dynamic_cast<RunManagerPanther*>(run_manager_ptr)->set_panther_secret(pest_scenario.get_pestpp_options().get_panther_secret());
+            dynamic_cast<RunManagerPanther*>(run_manager_ptr)->set_recv_timeout_secs(pest_scenario.get_pestpp_options().get_panther_recv_timeout_secs());
+            dynamic_cast<RunManagerPanther*>(run_manager_ptr)->set_max_missed_pings(pest_scenario.get_pestpp_options().get_panther_max_missed_pings());
             // host failure screening is a master-side policy, so it is set here rather than threaded
             // through the constructor's already long parameter list
             dynamic_cast<RunManagerPanther*>(run_manager_ptr)->set_max_failed_run_delta(
@@ -343,7 +348,7 @@ int main(int argc, char* argv[])
 	}
 	catch (exception &e)
 	{
-		cout << "Error condition prevents further execution: " << endl << e.what() << endl;
+		pest_utils::report_fatal_error(fatal_rec_file, e.what());
 
 		//cout << "press enter to continue" << endl;
 		//char buf[256];
@@ -352,7 +357,7 @@ int main(int argc, char* argv[])
 	}
 	catch (...)
 	{
-		cout << "Error condition prevents further execution" << endl;
+		pest_utils::report_fatal_error(fatal_rec_file, "unknown error");
 		return 1;
 	}
 #endif

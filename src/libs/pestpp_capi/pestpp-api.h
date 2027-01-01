@@ -1359,6 +1359,18 @@ PESTPP_API pestpp_status pestpp_gp_create(const double* X, int n, int m, const d
                                           int kernel, double d, double g, int verb,
                                           pestpp_gp_handle* out);
 
+/* pestpp_gp_create() with bounds for the lengthscale estimate. d_min and d_max > 0 replace the
+   bounds taken from the design (half the smallest and the largest distance between two
+   training points, squared for the squared exponential kernel); <= 0 keeps the design's. The
+   prior on d is set from the upper bound in use. The bounds do nothing when d is held fixed.
+   d_min not below d_max is PESTPP_ERROR.
+
+   With many on/off inputs every pair of points is far apart and the design's upper bound can
+   be too short; a d_max a few times the largest distance lets d go past it. */
+PESTPP_API pestpp_status pestpp_gp_create_bounded(const double* X, int n, int m, const double* Z,
+                                                  int kernel, double d, double g, double d_min,
+                                                  double d_max, int verb, pestpp_gp_handle* out);
+
 /* Free the model. The handle is dead afterwards; passing it anywhere, including here again,
    returns PESTPP_INVALID_HANDLE rather than crashing. */
 PESTPP_API pestpp_status pestpp_gp_destroy(pestpp_gp_handle gp);
@@ -1384,6 +1396,58 @@ PESTPP_API pestpp_status pestpp_gp_predict(pestpp_gp_handle gp, const double* Xr
    shape as pestpp_get_last_error(): pass buf=NULL to learn `needed` (with the NUL). */
 PESTPP_API pestpp_status pestpp_gp_get_last_error(pestpp_gp_handle gp, char* buf, int buf_len,
                                                   int* needed);
+
+/* How the per-input lengthscales are held back when pestpp_gp_sep_create() estimates them. */
+typedef enum {
+    PESTPP_GP_PRIOR_NONE   = 0,   /* bounds only */
+    PESTPP_GP_PRIOR_GAMMA  = 1,   /* the gamma prior the single lengthscale gets, on each one */
+    PESTPP_GP_PRIOR_SHRINK = 2    /* pull each log lengthscale toward the single lengthscale fit */
+} pestpp_gp_sep_prior;
+
+/* Fit a full GP with one lengthscale per input (laGP's "separable" GP):
+
+       squared exponential: k = exp(-sum_j (x_j - x'_j)^2 / d_j)
+       the others:          k(r), r = sqrt(sum_j ((x_j - x'_j) / d_j)^2)
+
+   so with every d_j equal it is the pestpp_gp_create() model. A large d_j means input j
+   hardly matters.
+
+   d is NULL to estimate the lengthscales, or m values, all > 0, to hold them fixed. g works
+   as in pestpp_gp_create(). categorical is NULL, or m flags: a non-zero flag marks a category
+   input, which counts as 0 between two points with the same value and 1 otherwise, whatever
+   the values are. For a 0/1 input that is what the plain distance already gives, so the flag
+   only matters for inputs with more than two levels. Gradients are zero for a category input.
+
+   The estimate is a bounded quasi-newton search on log(d_j), taking turns with the nugget. It
+   starts from the single lengthscale fit unless d_start (m values, all > 0) is given. prior is
+   a pestpp_gp_sep_prior; shrink is the strength of PESTPP_GP_PRIOR_SHRINK (0 is no pull, and
+   it is ignored by the other priors). d_min and d_max bound every lengthscale; <= 0 takes the
+   bound from the design's pairwise distances - the upper one ten times wider (in units of
+   length) than the single lengthscale gets, so an input can be switched off. max_iter caps
+   the search iterations per pass.
+
+   The handle works with pestpp_gp_predict(), pestpp_gp_get_info(), pestpp_gp_destroy() and
+   pestpp_gp_get_last_error(). pestpp_gp_get_info() reports the geometric mean of the
+   lengthscales as d. */
+PESTPP_API pestpp_status pestpp_gp_sep_create(const double* X, int n, int m, const double* Z,
+                                              int kernel, const double* d, double g,
+                                              const int* categorical, int prior, double shrink,
+                                              double d_min, double d_max, const double* d_start,
+                                              int max_iter, int verb, pestpp_gp_handle* out);
+
+/* The m lengthscales of a pestpp_gp_sep_create() model - the estimates if they were estimated. */
+PESTPP_API pestpp_status pestpp_gp_sep_get_d(pestpp_gp_handle gp, double* d, int m);
+
+/* What the fit did. estimated is 0 when the lengthscales were given, and then only llik and
+   pen_llik are filled. d_iso, g_iso and llik_iso are the single lengthscale fit the search
+   starts from; llik is the log likelihood of the result and pen_llik the same with the prior
+   (what the search maximized). n_at_min and n_at_max count lengthscales that finished on a
+   bound. Any out-param may be NULL. */
+PESTPP_API pestpp_status pestpp_gp_sep_get_fit(pestpp_gp_handle gp, int* estimated,
+                                               int* converged, int* n_iter, int* n_eval,
+                                               double* d_iso, double* g_iso, double* llik_iso,
+                                               double* llik, double* pen_llik, double* d_min,
+                                               double* d_max, int* n_at_min, int* n_at_max);
 
 /* Local approximate GP (laGPy's laGP()) - stateless, so there is no handle: for each of the
    nref points it picks its own sub-design from the n training points, fits a GP on that and

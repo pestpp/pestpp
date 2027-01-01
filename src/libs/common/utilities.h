@@ -280,6 +280,15 @@ private:
 bool run_command(const std::string& cmd_string,
 	thread_flag* terminate = nullptr, bool should_echo = true, int sleep_ms = 10);
 
+/** Report an error that stops the program: on the screen, and appended to the rec file when one
+ * is known.  A run whose screen output is not kept (agents started by a script, a scheduler)
+ * still records in the rec file why it stopped.
+ *
+ * @param rec_filename the rec file to append to; empty if it is not known yet
+ * @param what the error message; empty for an error with no message
+ */
+void report_fatal_error(const std::string& rec_filename, const std::string& what);
+
 /** Run a sequence of shell commands to completion, honouring a cooperative cancel flag.
  *
  * The OS-specific half of "call the forward model", lifted out of ModelInterface::run() so the
