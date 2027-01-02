@@ -30,7 +30,6 @@
 #include "RestartController.h"
 #include "PerformanceLog.h"
 #include "debug.h"
-#include "DifferentialEvolution.h"
 #include "RunManagerExternal.h"
 
 #include "linear_analysis.h"
@@ -53,10 +52,15 @@ using namespace pest_utils;
  */
 int main(int argc, char* argv[])
 {
+	//the rec file, once it is known, so an error that stops the run is written there too
+	string fatal_rec_file;
 #ifndef _DEBUG
 	try
 	{
 #endif
+		//-v / --version: the version number alone on stdout, before any banner
+		if (CmdLine::version_only(argc, argv))
+			return 0;
 		string version = PESTPP_VERSION;
 		cout << endl << endl;
 		cout << "             pestpp-opt - a tool for chance-constrained linear programming" << endl << endl;// , version " << version << endl << endl;
@@ -66,6 +70,9 @@ int main(int argc, char* argv[])
         string start_string = get_time_string();
 
 		CmdLine cmdline(argc, argv);
+		// -v/--version has already printed the version; nothing else is set up
+		if (cmdline.version_requested)
+			return 0;
 
         if (quit_file_found())
         {
@@ -144,6 +151,7 @@ int main(int argc, char* argv[])
 		file_manager.open_default_files();
 		
 		ofstream &fout_rec = file_manager.rec_ofstream();
+		fatal_rec_file = file_manager.build_filename("rec", true);
 		PerformanceLog performance_log(file_manager.open_ofile_ext("log"));
 
 		
@@ -177,6 +185,9 @@ int main(int argc, char* argv[])
 			exit(0);
 		}
 
+		// sequentialLP::initialize_and_check() clears iter_summary_flag now, so the exe and the
+		// c api both get it. still here because it has to be false before the scenario report
+		// below, which runs first.
 		pest_scenario.get_pestpp_options_ptr()->set_iter_summary_flag(false);
 
 		//if base jco arg read from control file, reset restart controller
@@ -222,6 +233,14 @@ int main(int argc, char* argv[])
                 pest_scenario.get_pestpp_options().get_panther_echo_interval_milliseconds(),
                 pest_scenario.get_pestpp_options().get_panther_persistent_workers(),
 				pest_scenario.get_pestpp_options().get_panther_ping_interval_secs());
+			// hmac signing of panther messages - a no-op when panther_secret is not set
+			dynamic_cast<RunManagerPanther*>(run_manager_ptr)->set_panther_secret(pest_scenario.get_pestpp_options().get_panther_secret());
+			dynamic_cast<RunManagerPanther*>(run_manager_ptr)->set_recv_timeout_secs(pest_scenario.get_pestpp_options().get_panther_recv_timeout_secs());
+			dynamic_cast<RunManagerPanther*>(run_manager_ptr)->set_max_missed_pings(pest_scenario.get_pestpp_options().get_panther_max_missed_pings());
+			// host failure screening is a master-side policy, so it is set here rather than threaded
+			// through the constructor's already long parameter list
+			dynamic_cast<RunManagerPanther*>(run_manager_ptr)->set_max_failed_run_delta(
+			    pest_scenario.get_pestpp_options().get_panther_agent_max_failed_run_delta());
 		}
 
 		else if (cmdline.runmanagertype == CmdLine::RunManagerType::EXTERNAL)
@@ -423,7 +442,7 @@ int main(int argc, char* argv[])
 	}
 	catch (exception &e)
 	{
-		cout << "Error condition prevents further execution: " << endl << e.what() << endl;
+		pest_utils::report_fatal_error(fatal_rec_file, e.what());
 		//cout << "press enter to continue" << endl;
 		//char buf[256];
 		//OperSys::gets_s(buf, sizeof(buf));
@@ -431,7 +450,7 @@ int main(int argc, char* argv[])
 	}
 	catch (...)
 	{
-		cout << "Error condition prevents further execution" << endl;
+		pest_utils::report_fatal_error(fatal_rec_file, "unknown error");
 		return 1;
 	}
 #endif

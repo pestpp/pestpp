@@ -209,12 +209,14 @@ public:
 };
 
 
+struct OptionSpec;  // one option's metadata + accessors, defined in pest_options_registry.cpp
+
 class PestppOptions {
 public:
-	enum SVD_PACK { EIGEN, PROPACK, REDSVD };
+	enum SVD_PACK { EIGEN, PROPACK, REDSVD, BDCSVD };
 	enum MAT_INV { Q12J, JTQJ };
-	enum GLOBAL_OPT { NONE, OPT_DE, OPT_MOEA};
-	enum GLMNormalForm { IDENT,DIAG, PRIOR, HP };
+	enum class ToolType { GLM, IES, DA, MOU, SQP, OPT, SWEEP, GSA };
+	enum GLMNormalForm { IDENT,DIAG, PRIOR, HP, JACOBI };
 	enum ARG_STATUS {ARG_ACCEPTED, ARG_DUPLICATE, ARG_NOTFOUND, ARG_INVALID};
 	PestppOptions() { use_da_args=false; }
 
@@ -222,9 +224,50 @@ public:
 
 	//void parce_line(const string &line);
 	map<string,ARG_STATUS> parse_plusplus_line(const string &line);
-	vector<string> notfound_args;
+	// public entry points now delegate to the registry (defined in pest_options_registry.cpp)
 	ARG_STATUS assign_value_by_key(string key, const string org_value);
 	void rectify_ies_da_args();
+
+	// the option registry: the single source of truth for the ++ options, driving parsing,
+	// defaults, and summary. Implemented in pest_options_registry.cpp. The *_legacy
+	// implementations are retained as an equivalence reference checked by self_verify().
+	static const std::vector<OptionSpec>& get_option_registry();
+	void set_defaults_registry();
+	void summary_registry(std::ostream& os) const;
+	ARG_STATUS assign_value_by_key_registry(std::string key, const std::string org_value);
+	ARG_STATUS assign_registry_impl(std::string key, const std::string org_value, bool check_duplicate);
+	ARG_STATUS assign_value_by_key_legacy(string key, const string org_value);
+	void set_defaults_legacy();
+	void summary_legacy(std::ostream& os) const;
+	bool is_valid_arg(const std::string& key) const;
+	std::set<std::string> get_registered_args() const;
+	static bool self_verify(std::ostream& os);
+
+	// generic programmatic option access. set_option is the parse path without the duplicate
+	// guard, so an option can be changed repeatedly at runtime; it records provenance so
+	// is_user_set() and tool-default logic see the change.
+	ARG_STATUS set_option(const std::string& name, const std::string& org_value);
+	std::string get_option(const std::string& name) const;
+	bool is_user_set(const std::string& name) const;
+
+	// mutability metadata + init-only change detection. An init-only option is consumed once
+	// during setup and cannot change the current run afterward; once an algorithm calls
+	// mark_options_initialized(), a set_option on such an option is recorded as a warning
+	// rather than silently taking no effect.
+	bool is_init_only(const std::string& name) const;
+	/** @brief Why an option was retired, or "" if it is still live.
+	 *
+	 * Public because BOTH parse paths need it and neither can recover it from an exception:
+	 * parse_plusplus_line() catches everything and records ARG_INVALID, so a '++' line would
+	 * otherwise report "invalid value" for an option whose value was never the problem.
+	 */
+	static std::string get_retired_message(const std::string& name);
+	std::string get_option_scope(const std::string& name) const;
+	void mark_options_initialized() { options_initialized = true; }
+	void reset_options_initialized() { options_initialized = false; init_only_change_warnings.clear(); }
+	bool get_options_initialized() const { return options_initialized; }
+	std::vector<std::string> get_init_only_change_warnings() const { return init_only_change_warnings; }
+	void clear_init_only_change_warnings() { init_only_change_warnings.clear(); }
 
 	bool assign_value_by_key_sqp(const string& key, const string& value, const string& org_value);
 	bool assign_mou_value_by_key(const string& key, const string& value, const string& org_value);
@@ -232,16 +275,10 @@ public:
 	bool assign_ies_value_by_key(const string& key, const string& value, const string& org_value);
 	bool assign_value_by_key_continued(const string& key, const string& value, const string& org_value);
 
-	int get_max_n_super() const { return max_n_super; }
-	double get_super_eigthres() const { return super_eigthres; }
-	int get_n_iter_base() const { return n_iter_base; }
-	int get_n_iter_super() const { return n_iter_super; }
 	SVD_PACK get_svd_pack() const { return svd_pack; }
-	double get_super_relparmax() const { return super_relparmax; }
 	int get_max_run_fail() const { return max_run_fail; }
 
 
-	int get_max_super_frz_iter()const { return max_super_frz_iter; }
 	int get_max_reg_iter()const { return max_reg_iter; }
 	const vector<double>& get_base_lambda_vec() const { return base_lambda_vec; }
 	void set_base_lambda_vec(vector<double> _vals) { base_lambda_vec = _vals; }
@@ -250,26 +287,8 @@ public:
 	bool get_iter_summary_flag() const { return iter_summary_flag; }
 	bool get_der_forgive() const { return der_forgive; }
 	void set_der_forgive(bool _flag) { der_forgive = _flag; }
-	GLOBAL_OPT get_global_opt() const { return global_opt; }
-	double get_de_f() const { return de_f; }
-	void set_de_f(double _val) { de_f = _val; }
-	double get_de_cr() const { return de_cr; }
-	void set_de_cr(double _val) { de_cr = _val; }
-	int get_de_npopulation() const { return de_npopulation; }
-	void set_de_npopulation(int _val) { de_npopulation = _val; }
-	int get_de_max_gen() const { return de_max_gen; }
-	void set_de_max_gen(int _val ) { de_max_gen = _val; }
-	bool get_de_dither_f() const { return de_dither_f; }
-	void set_de_dither_f(bool _val) {de_dither_f = _val; }
-	void set_global_opt(const GLOBAL_OPT _global_opt) { global_opt = _global_opt; }
-	void set_max_n_super(int _max_n_super) { max_n_super = _max_n_super; }
-	void set_super_eigthres(double _super_eigthres) { super_eigthres = _super_eigthres; }
-	void set_n_iter_base(int _n_iter_base) { n_iter_base = _n_iter_base; }
-	void set_n_iter_super(int _n_iter_super) { n_iter_super = _n_iter_super; }
 	void set_svd_pack(const SVD_PACK _svd_pack) { svd_pack = _svd_pack; }
-	void set_super_relparmax(double _super_relparmax) { super_relparmax = _super_relparmax; };
 	void set_max_run_fail(int _max_run_fail) { max_run_fail = _max_run_fail; }
-	void set_max_super_frz_iter(int n) { max_super_frz_iter = n; }
 	void set_max_reg_iter(int n) { max_reg_iter = n; }
 	void set_iter_summary_flag(const bool _iter_summary_flag) { iter_summary_flag = _iter_summary_flag; }
 	void set_uncert_flag(bool _flag) { uncert = _flag; }
@@ -294,8 +313,12 @@ public:
 	void set_glm_debug_real_fail(bool _flag) { glm_debug_real_fail = _flag; }
 	bool get_glm_accept_mc_phi() const { return glm_accept_mc_phi; }
 	void set_glm_accept_mc_phi(bool _flag) { glm_accept_mc_phi = _flag; }
-	bool get_glm_rebase_super() const { return glm_rebase_super; }
-	void set_glm_rebase_super(bool _flag) { glm_rebase_super = _flag; }
+	double get_glm_irls_eps() const { return glm_irls_eps; }
+	void set_glm_irls_eps(double _eps) { glm_irls_eps = _eps; }
+	int get_glm_irls_start_iter() const { return glm_irls_start_iter; }
+	void set_glm_irls_start_iter(int _iter) { glm_irls_start_iter = _iter; }
+	int get_glm_irls_max_dev() const { return glm_irls_max_dev; }
+	void set_glm_irls_max_dev(int _n) { glm_irls_max_dev = _n; }
     bool get_glm_iter_mc() const { return glm_iter_mc; }
     void set_glm_iter_mc(bool _flag) { glm_iter_mc = _flag; }
     bool get_glm_debug_high_2nd_iter_phi() const {return glm_debug_high_2nd_iter_phi;}
@@ -351,6 +374,15 @@ public:
 	void set_opt_constraint_groups(vector<string> _grps) { opt_constraint_groups = _grps; }
 	double get_opt_risk()const { return opt_risk; }
 	void set_opt_risk(double _risk) { opt_risk = _risk; }
+	double get_opt_chance_share_dv_weight()const { return opt_chance_share_dv_weight; }
+	void set_opt_chance_share_dv_weight(double _w) { opt_chance_share_dv_weight = _w; }
+	double get_opt_chance_share_size_weight()const { return opt_chance_share_size_weight; }
+	void set_opt_chance_share_size_weight(double _w) { opt_chance_share_size_weight = _w; }
+	//robust optimization: pair each decision-variable realization with its own uncertain
+	//parameter realization and optimize over that ensemble. pestpp-sqp only, and mutually
+	//exclusive with opt_risk - a robust run does no risk shifting at all.
+	bool get_opt_use_robust()const { return opt_use_robust; }
+	void set_opt_use_robust(bool _flag) { opt_use_robust = _flag; }
 	double get_opt_direction()const { return opt_direction; }
 	void set_opt_direction(double _direction) { opt_direction = _direction; }
 	double get_opt_iter_tol()const { return opt_iter_tol; }
@@ -365,6 +397,12 @@ public:
 	void set_opt_std_weights(bool _opt_std_weights) { opt_std_weights = _opt_std_weights; }
 	int get_opt_stack_size()const { return opt_stack_size; }
 	void set_opt_stack_size(int _size) { opt_stack_size = _size; }
+	//opt_stack_size can also be the name of a file of generation and stack size (pestpp-mou)
+	string get_opt_stack_size_file()const { return opt_stack_size_file; }
+	void set_opt_stack_size_file(string _file) { opt_stack_size_file = _file; }
+	void set_opt_stack_size_from_arg(const string& org_value);
+	string get_opt_num_chance_points()const { return opt_num_chance_points; }
+	void set_opt_num_chance_points(string _num) { opt_num_chance_points = _num; }
 	string get_opt_par_stack()const { return opt_par_stack; }
 	void set_opt_par_stack(string _stack) { opt_par_stack = _stack; }
 	string get_opt_obs_stack()const { return opt_obs_stack; }
@@ -395,6 +433,8 @@ public:
 	void set_sqp_update_hessian(bool _flag) { sqp_update_hessian = _flag; }
 	string get_sqp_hessian_update_method()const { return sqp_hessian_update_method; }
 	void set_sqp_hessian_update_method(string _how) { sqp_hessian_update_method = _how; }
+	string get_sqp_bfgs_initial_scaling()const { return sqp_bfgs_initial_scaling; }
+	void set_sqp_bfgs_initial_scaling(string _how) { sqp_bfgs_initial_scaling = _how; }
 	vector<double> get_sqp_alpha_mults() const { return sqp_alpha_mults; } 
 	void set_sqp_alpha_mults(vector<double> _mults) { sqp_alpha_mults = _mults; }
 	double get_sqp_filter_tol() const { return sqp_filter_tol; }
@@ -478,8 +518,6 @@ public:
 	void set_mou_de_f(double _val) { mou_de_f = _val; }
 	int get_mou_save_population_every() const { return mou_save_population_every; }
 	void set_mou_save_population_every(int every) { mou_save_population_every = every; }
-	double get_mou_pso_omega() const { return mou_pso_omega; }
-	void set_mou_pso_omega(double val) { mou_pso_omega = val; }
 	vector<double> get_mou_pso_social_const() const { return mou_pso_social_const; }
 	void set_mou_pso_social_const(vector<double> _vals) { mou_pso_social_const = _vals; }
 	vector<double> get_mou_pso_cognitive_const() const { return mou_pso_cognitive_const; }
@@ -498,22 +536,12 @@ public:
 	void set_mou_pso_dv_bound_handling(string name) { mou_pso_dv_bound_handling = name; }
 	int get_mou_max_nn_search() const { return mou_max_nn_search;}
 	void set_mou_max_nn_search(int val) { mou_max_nn_search = val; }
-	string get_mou_outer_repo_obs_file() const { return mou_outer_repo_obs_file; }
-	void set_mou_outer_repo_obs_file(string name) { mou_outer_repo_obs_file = name; }
-	double get_mou_hypervolume_extreme() const { return mou_hypervolume_extreme; }
-	void set_mou_hypervolume_extreme(double val) { mou_hypervolume_extreme = val; }
-	int get_mou_infill_size() const { return mou_infill_size; }
-	void set_mou_infill_size(int size) { mou_infill_size = size; }
 	double get_mou_ppd_beta() const { return mou_ppd_beta; }
 	void set_mou_ppd_beta(double val) { mou_ppd_beta = val; }
 	double get_mou_fit_epsilon() const { return mou_fit_epsilon; }
 	void set_mou_fit_epsilon(double val) { mou_fit_epsilon = val; }
 	double get_mou_fit_gamma() const { return mou_fit_gamma; }
 	void set_mou_fit_gamma(double val) { mou_fit_gamma = val; }
-	int get_mou_resample_every()const { return mou_resample_every; }
-	void set_mou_resample_every(int _every) { mou_resample_every = _every; }
-	string get_mou_resample_command()const { return mou_resample_command; }
-	void set_mou_resample_command(string _rescmd) { mou_resample_command = _rescmd; }
 	string get_mou_population_schedule() const {return mou_population_schedule;}
     void set_mou_population_schedule(string fname) {mou_population_schedule = fname;}
 	int get_mou_simplex_reflections() const { return mou_simplex_reflections; }
@@ -524,6 +552,10 @@ public:
     void set_mou_simplex_mutation(bool _flag) {mou_simplex_mutation = _flag;}
     bool get_mou_use_multigen() const {return mou_use_multigen;}
     void set_mou_use_multigen(bool _flag) {mou_use_multigen = _flag;}
+    bool get_mou_archive_stack_eval() const {return mou_archive_stack_eval;}
+    void set_mou_archive_stack_eval(bool _flag) {mou_archive_stack_eval = _flag;}
+    bool get_mou_cumulative_stack() const {return mou_cumulative_stack;}
+    void set_mou_cumulative_stack(bool _flag) {mou_cumulative_stack = _flag;}
     bool get_mou_shuffle_fixed_pars() const {return mou_shuffle_fixed_pars;}
     void set_mou_shuffle_fixed_pars(bool _flag) {mou_shuffle_fixed_pars = _flag;}
 	bool get_mou_debug_dv_handling() const { return mou_debug_dv_handling; }
@@ -557,6 +589,23 @@ public:
 	void set_ies_num_reals(int _ies_num_reals) { ies_num_reals = _ies_num_reals; }
 	double get_ies_bad_phi() const { return ies_bad_phi; }
 	void set_ies_bad_phi(double _ies_bad_phi) { ies_bad_phi = _ies_bad_phi; }
+	/**
+	 * @brief How often to ask workers for partial results, in MINUTES. 0 (default) is off.
+	 *
+	 * Preemption: while a batch runs, the master periodically asks the workers what they have
+	 * so far and abandons any run already violating a nominated 'drop_violations' observation.
+	 * Setting this without nominating at least one non-zero-weighted observation is refused -
+	 * there would be nothing to judge a partial result against, and the polling would cost
+	 * worker time for no possible benefit.
+	 *
+	 * PANTHER only; the serial run manager has no worker to ask.
+	 */
+	/// How often, in MINUTES, to ask running agents for whatever model outputs they can read
+	/// so far. Zero disables it. Independent of 'drop_violations': partial results are worth
+	/// having on their own, and are only judged when the tool has nominated something to
+	/// judge them against.
+	void set_request_partial_obs_interval(double val) { request_partial_obs_interval = val; }
+	double get_request_partial_obs_interval() const { return request_partial_obs_interval; }
 	double get_ies_bad_phi_sigma() const { return ies_bad_phi_sigma; }
 	void set_ies_bad_phi_sigma(double _ies_bad_phi_sigma) { ies_bad_phi_sigma = _ies_bad_phi_sigma; }
 	bool get_ies_include_base() const { return ies_include_base; }
@@ -633,6 +682,8 @@ public:
 	void set_ies_save_rescov(bool _flag) { ies_save_rescov = _flag; }
 	double get_ies_pdc_sigma_distance() const { return ies_pdc_sigma_distance; }
 	void set_ies_pdc_sigma_distance(double distance) { ies_pdc_sigma_distance = distance; }
+	bool get_ies_pdc_maha() const { return ies_pdc_maha; }
+	void set_ies_pdc_maha(bool _flag) { ies_pdc_maha = _flag; }
 	bool get_ies_use_mda() const { return ies_use_mda; }
 	void set_ies_use_mda(bool _flag) { ies_use_mda = _flag; }
 	double get_ies_mda_init_fac() const { return ies_mda_init_fac; }
@@ -645,6 +696,26 @@ public:
 	void set_ies_upgrades_in_memory(bool _flag) { ies_upgrades_in_memory = _flag; }
 	bool get_ies_ordered_binary() const { return ies_ordered_binary; }
 	void set_ies_ordered_binary(bool _flag) { ies_ordered_binary = _flag; }
+    bool get_ies_use_enif() const { return ies_use_enif; }
+    void set_ies_use_enif(bool _flag) { ies_use_enif = _flag; }
+    double get_ies_enif_ridge() const { return ies_enif_ridge; }
+    void set_ies_enif_ridge(double _flag) { ies_enif_ridge = _flag; }
+    bool get_ies_enif_resid_inflate() const { return ies_enif_resid_inflate; }
+    void set_ies_enif_resid_inflate(bool _flag) { ies_enif_resid_inflate = _flag; }
+    string get_ies_enif_graph() const { return ies_enif_graph; }
+    void set_ies_enif_graph(string _s) { ies_enif_graph = _s; }
+    double get_ies_enif_h_lasso() const { return ies_enif_h_lasso; }
+    void set_ies_enif_h_lasso(double _f) { ies_enif_h_lasso = _f; }
+    double get_ies_enif_shrink() const { return ies_enif_shrink; }
+    void set_ies_enif_shrink(double _f) { ies_enif_shrink = _f; }
+    bool get_ies_enif_current_prec() const { return ies_enif_current_prec; }
+    void set_ies_enif_current_prec(bool _f) { ies_enif_current_prec = _f; }
+    string get_ies_enif_prec_file() const { return ies_enif_prec_file; }
+    void set_ies_enif_prec_file(string _s) { ies_enif_prec_file = _s; }
+    bool get_ies_localizer_combine_common() const { return ies_localizer_combine_common; }
+    void set_ies_localizer_combine_common(bool _f) { ies_localizer_combine_common = _f; }
+    bool get_ies_enif_save_h() const { return ies_enif_save_h; }
+    void set_ies_enif_save_h(bool _f) { ies_enif_save_h = _f; }
     double get_ies_multimodal_alpha() const { return ies_multimodal_alpha; }
     void set_ies_multimodal_alpha(double _flag) { ies_multimodal_alpha = _flag; }
     double get_ies_multimodal_weight_exponent() const { return ies_multimodal_weight_exponent; }
@@ -657,6 +728,16 @@ public:
     vector<int> get_ies_n_iter_reinflate() const {return ies_n_iter_reinflate;}
     void set_ies_reinflate_factor(vector<double> reinflate_factor)  { ies_reinflate_factor = reinflate_factor;}
     vector<double> get_ies_reinflate_factor() const {return ies_reinflate_factor;}
+    void set_ies_reinflate_solver(vector<string> solvers)  { ies_reinflate_solver = solvers;}
+    vector<string> get_ies_reinflate_solver() const {return ies_reinflate_solver;}
+    void set_ies_reinflate_multimodal_alpha(vector<double> alphas)  { ies_reinflate_multimodal_alpha = alphas;}
+    vector<double> get_ies_reinflate_multimodal_alpha() const {return ies_reinflate_multimodal_alpha;}
+    void set_ies_reinflate_structnoise_frac(vector<double> fracs)  { ies_reinflate_structnoise_frac = fracs;}
+    vector<double> get_ies_reinflate_structnoise_frac() const {return ies_reinflate_structnoise_frac;}
+    void set_ies_structnoise_deweight(bool _flag) { ies_structnoise_deweight = _flag; }
+    bool get_ies_structnoise_deweight() const { return ies_structnoise_deweight; }
+    void set_ies_structnoise_em(bool _flag) { ies_structnoise_em = _flag; }
+    bool get_ies_structnoise_em() const { return ies_structnoise_em; }
     void set_ies_aal_indicator_pars(vector<string> pars)  { ies_aal_indicator_pars = pars;}
     vector<string> get_ies_aal_indicator_pars() const {return ies_aal_indicator_pars;}
     void set_ies_run_realname(string name) {ies_run_realname = name;}
@@ -739,8 +820,44 @@ public:
     void set_condor_submit_file(string _condor_submit_file) { condor_submit_file = _condor_submit_file; }
     void set_panther_agent_restart_on_error(bool _flag) { panther_agent_restart_on_error = _flag; }
     bool get_panther_agent_restart_on_error() const { return panther_agent_restart_on_error; }
+    /// Whether the dynamic regularization target may be relaxed to what the previous iteration
+    /// actually achieved. ON by default. It can only ever relax a target, and only where
+    /// FRACPHIM is the binding term AND phi has stalled - so a run converging toward an
+    /// attainable phimlim cannot be changed by it. Set false for the pre-2026 trajectory,
+    /// in which an unreachable phimlim drove the weight to WFMIN and silently disabled
+    /// regularization.
+    void set_reg_use_achievable_target(bool _flag) { reg_use_achievable_target = _flag; }
+    bool get_reg_use_achievable_target() const { return reg_use_achievable_target; }
+    /// A command the AGENT runs when the master asks for partial results, immediately before
+    /// the output files are read. For models that buffer their output and need a nudge - a
+    /// flush, a checkpoint dump - before a mid-run read means anything. Empty (the default)
+    /// means no command, which is the behaviour every existing control file already has.
+    void set_panther_worker_partial_obs_command(const string& _cmd) { panther_worker_partial_obs_command = _cmd; }
+    string get_panther_worker_partial_obs_command() const { return panther_worker_partial_obs_command; }
+    /// a file the agent reads the tail of when the master asks for partial results, and sticks
+    /// the last line onto the reply so the master can report what the model is actually doing.
+    ///
+    /// a file instead of the model's stdout, on purpose. the agent's message loop and the model
+    /// run are on different threads, so capturing stdout would mean a shared buffer and a lock -
+    /// with a file you dont need either, since the run thread never touches it and the message
+    /// thread only reads. it also works out better: point it at whatever log the model already
+    /// writes (a modflow .lst, a solver log) and you get the line that actually means something
+    /// instead of whatever happened to go to the console.
+    ///
+    /// agent only. the master never reads it, so setting it on a master does nothing rather
+    /// than being an error - usually the same control file gets handed to both.
+    ///
+    /// empty (the default) means no status reporting, which is what every control file out
+    /// there does today.
+    void set_panther_worker_status_file(const string& _fname) { panther_worker_status_file = _fname; }
+    string get_panther_worker_status_file() const { return panther_worker_status_file; }
+    // shared secret for hmac-signed panther messages. empty = off (the old, unsigned protocol)
+    void set_panther_secret(const string& _secret) { panther_secret = _secret; }
+    string get_panther_secret() const { return panther_secret; }
     void set_panther_agent_no_ping_timeout_secs(int _timeout_secs) { panther_agent_no_ping_timeout_secs = _timeout_secs; }
     int get_panther_agent_no_ping_timeout_secs() const { return panther_agent_no_ping_timeout_secs; }
+    void set_panther_agent_max_failed_run_delta(int _d) { panther_agent_max_failed_run_delta = _d; }
+    int get_panther_agent_max_failed_run_delta() const { return panther_agent_max_failed_run_delta; }
     void set_panther_debug_loop(bool _flag) { panther_debug_loop = _flag; }
     bool get_panther_debug_loop() const { return panther_debug_loop; }
     void set_panther_debug_fail_freeze(bool _flag) { panther_debug_fail_freeze = _flag; }
@@ -755,6 +872,10 @@ public:
     void set_panther_echo_interval_milliseconds(int _value) {panther_echo_interval_milliseconds = _value;}
     const int get_panther_echo_interval_milliseconds() const { return panther_echo_interval_milliseconds;}
     const int get_panther_timeout_milliseconds() const { return panther_timeout_milliseconds;}
+    void set_panther_recv_timeout_secs(int _value) {panther_recv_timeout_secs = _value;}
+    int get_panther_recv_timeout_secs() const { return panther_recv_timeout_secs;}
+    void set_panther_max_missed_pings(int _value) {panther_max_missed_pings = _value;}
+    int get_panther_max_missed_pings() const { return panther_max_missed_pings;}
     void set_panther_persistent_workers(bool _flag) {panther_persistent_workers = _flag;}
     const bool get_panther_persistent_workers() const {return panther_persistent_workers;}
 	const int get_panther_ping_interval_secs() const { return panther_ping_interval_secs;}
@@ -769,6 +890,10 @@ public:
 	//void set_use_dat_args(bool _flag) { use_da_args = _flag; }
 
 	void set_defaults();
+	// per-tool default overrides, centralized from the individual program main()s. Only
+	// overrides options the user did not set (is_user_set), so it is idempotent and does not
+	// clobber a caller's value. Logs each reset to f_rec.
+	void apply_tool_defaults(ToolType tool, std::ostream& f_rec);
 	void summary(ostream& os) const;
 
 private:
@@ -776,15 +901,11 @@ private:
 	set<string> passed_args;
 	set<string> passed_da_ies_args;
 	bool use_da_args;
+	bool options_initialized = false;
+	std::vector<std::string> init_only_change_warnings;
 	bool forgive_unknown_args;
-	int n_iter_base;
-	int n_iter_super;
-	int max_n_super;
-	double super_eigthres;
 	SVD_PACK svd_pack;
-	double super_relparmax;
 	int max_run_fail;
-	int max_super_frz_iter;
 	int max_reg_iter;
 	int glm_num_reals;
 	GLMNormalForm glm_normal_form;
@@ -792,7 +913,13 @@ private:
 	bool glm_debug_lamb_fail;
 	bool glm_debug_real_fail;
 	bool glm_accept_mc_phi;
-	bool glm_rebase_super;
+	//irls (l1) reweighting of the regularization prior info: eps > 0 turns it on and is the
+	//residual floor, start_iter is the first iteration whose end gets reweighted.  max_dev >= 0
+	//solves for the floor each reweight so at most that many equations sit above it, with eps
+	//as the minimum floor
+	double glm_irls_eps;
+	int glm_irls_start_iter;
+	int glm_irls_max_dev;
 	bool glm_iter_mc;
 	bool glm_debug_high_2nd_iter_phi;
 	bool glm_hp_lambdas;
@@ -837,13 +964,6 @@ private:
 	bool sweep_base_run;
 	bool sweep_include_regul_phi;
 
-	GLOBAL_OPT global_opt;
-	string moea_name;
-	double de_f;
-	double de_cr;
-	int de_npopulation;
-	int de_max_gen;
-	bool de_dither_f;
 
 	string opt_obj_func;
     string org_opt_obj_func;
@@ -853,6 +973,9 @@ private:
 	vector<string> opt_external_var_groups;
 	vector<string> opt_constraint_groups;
 	double opt_risk;
+	double opt_chance_share_dv_weight;
+	double opt_chance_share_size_weight;
+	bool opt_use_robust;
 	double opt_direction;
 	double opt_iter_tol;
 	int opt_recalc_fosm_every;
@@ -860,6 +983,8 @@ private:
 	bool opt_include_bnd_pi;
 	bool opt_std_weights;
 	int opt_stack_size;
+	string opt_stack_size_file;
+	string opt_num_chance_points;
 	string opt_par_stack;
 	string opt_obs_stack;
 	string opt_chance_points;
@@ -875,6 +1000,7 @@ private:
 	bool sqp_update_hessian;
 	int sqp_num_refined_search_pts;
 	string sqp_hessian_update_method;
+	string sqp_bfgs_initial_scaling;
 	vector<double> sqp_alpha_mults;
 	double sqp_filter_tol;
 	double sqp_working_set_tol;
@@ -920,7 +1046,6 @@ private:
 	string mou_mating_selector;
 	double mou_de_f;
 	int mou_save_population_every;
-	double mou_pso_omega;
 	vector<double> mou_pso_social_const;
 	vector<double> mou_pso_cognitive_const;
 	double mou_pso_alpha;
@@ -932,17 +1057,14 @@ private:
 	double mou_ppd_beta;
 	double mou_fit_gamma;
 	double mou_fit_epsilon;
-	string mou_outer_repo_obs_file;
 	int mou_max_nn_search;
-	int mou_infill_size;
-	double mou_hypervolume_extreme;
-	int mou_resample_every;
-	string mou_resample_command;
 	string mou_population_schedule;
 	int mou_simplex_reflections;
 	vector<double> mou_simplex_factors;
 	bool mou_simplex_mutation;
 	bool mou_use_multigen;
+	bool mou_archive_stack_eval;
+	bool mou_cumulative_stack;
 	bool mou_shuffle_fixed_pars;
 	bool mou_debug_dv_handling;
 
@@ -961,6 +1083,7 @@ private:
 	int ies_num_reals;	
 	double ies_bad_phi;
 	double ies_bad_phi_sigma;
+	double request_partial_obs_interval;
 	bool ies_include_base;
 	bool ies_use_empirical_prior;
 	bool ies_group_draws;
@@ -996,12 +1119,30 @@ private:
 	bool ies_drop_conflicts;
 	bool ies_save_rescov;
 	double ies_pdc_sigma_distance;
+	bool ies_pdc_maha;
 	bool ies_use_mda;
 	double ies_mda_init_fac;
 	double ies_mda_dec_fac;
 	string ies_loc_type;
 	bool ies_upgrades_in_memory;
 	bool ies_ordered_binary;
+	bool ies_use_enif;
+	double ies_enif_ridge;
+	bool ies_enif_resid_inflate;
+	string ies_enif_graph;
+	double ies_enif_h_lasso;
+	double ies_enif_shrink;
+	//hessian built from the CURRENT ensemble (precision re-estimated on the graph each
+	//iteration, or the ensemble covariance in place of parcov) instead of the prior.  only
+	//meaningful with ies_use_approx, where the prior enters the step through the hessian alone
+	bool ies_enif_current_prec;
+	//a sparse prior precision read from file (values, not just the pattern) in place of
+	//one estimated from the prior ensemble; the file is also the graph
+	string ies_enif_prec_file;
+	//merge localizer columns (or rows) with the same nonzero pattern into one local solve,
+	//the way a parameter group column already is one
+	bool ies_localizer_combine_common;
+	bool ies_enif_save_h;
 	double ies_multimodal_alpha;
 	double ies_multimodal_weight_exponent;
 	double ies_multimodal_phi_weight;
@@ -1010,6 +1151,11 @@ private:
 	bool ies_phi_factors_by_real;
 	vector<int> ies_n_iter_reinflate;
     vector<double> ies_reinflate_factor;
+    vector<string> ies_reinflate_solver;
+    vector<double> ies_reinflate_multimodal_alpha;
+    vector<double> ies_reinflate_structnoise_frac;
+    bool ies_structnoise_deweight;
+    bool ies_structnoise_em;
     bool ies_updatebyreals;
     vector<string> ies_aal_indicator_pars;
     string ies_run_realname;
@@ -1046,13 +1192,20 @@ private:
 
 
 	bool panther_agent_restart_on_error;
+	bool reg_use_achievable_target;
+	string panther_worker_partial_obs_command;
+	string panther_worker_status_file;
+	string panther_secret;
 	int panther_agent_no_ping_timeout_secs;
+	int panther_agent_max_failed_run_delta;
 	bool panther_debug_loop;
 	bool debug_check_paren_consistency;		
 	bool panther_debug_fail_freeze;
 	bool panther_echo;
 	vector<string> panther_transfer_on_finish, panther_transfer_on_fail;
     int panther_timeout_milliseconds;
+    int panther_recv_timeout_secs;
+    int panther_max_missed_pings;
     int panther_echo_interval_milliseconds;
     bool panther_persistent_workers;
 	int panther_ping_interval_secs;
@@ -1081,10 +1234,17 @@ public:
 	double splitswh;
 	PestMode pestmode;
 	PestppOptions::ARG_STATUS assign_value_by_key(const string key, const string org_value, ofstream& f_rec);
+	// generic programmatic access to the * control data values, matching the PestppOptions
+	// surface. set_option skips the duplicate guard so a value (e.g. noptmax) can be changed
+	// repeatedly at runtime; get_option/is_user_set mirror the option-object accessors.
+	PestppOptions::ARG_STATUS set_option(const std::string& name, const std::string& value);
+	std::string get_option(const std::string& name) const;
+	bool is_user_set(const std::string& name) const;
 	ControlInfo() { ; }
 	void set_defaults();
 
 private:
+	PestppOptions::ARG_STATUS assign_value_by_key_impl(std::string key, const std::string org_value, std::ostream& f_rec, bool check_duplicate);
 	set<string> passed_args;
 };
 ostream& operator<< (ostream& os, const ControlInfo& val);
@@ -1102,9 +1262,54 @@ private:
 };
 ostream& operator<< (ostream& os, const SVDInfo& val);
 
+/** @brief A distinct, reproducible seed for a NAMED random stream.
+ *
+ * Every stream in pest++ is seeded from ++random_seed, which makes a run reproducible - but
+ * several tools kept two generators and handed BOTH the same seed, so the "independent"
+ * stream emitted exactly the same sequence as the primary one. Two streams that are secretly
+ * one stream cannot be reasoned about: whatever consumes them is correlated in a way nothing
+ * in the code says.
+ *
+ * This mixes the stream's name into the user's seed, so the streams are distinct from each
+ * other and from run to run only when the user changes the seed. Same seed in, same run out.
+ * The PRIMARY stream of each tool deliberately keeps the raw seed, so existing runs reproduce
+ * exactly as before.
+ */
+unsigned int derived_random_seed(unsigned int base_seed, const std::string& stream_name);
+
 double draw_standard_normal(std::mt19937& rand_gen);
 vector<double> uniform_draws(int num_reals, double lower_bound, double upper_bound, std::mt19937& rand_gen);
 vector<int> uniform_int_draws(int num_reals, int lower_bound, int upper_bound, std::mt19937& rand_gen);
+
+/** @brief Shuffle in place, reproducibly on every platform.
+ *
+ * std::shuffle must NOT be used anywhere results are compared across platforms.  std::mt19937
+ * is specified bit-for-bit by the standard, but std::shuffle is not: libc++, libstdc++ and the
+ * MSVC CRT consume the engine differently, so identical engine state yields a COMPLETELY
+ * different permutation - not a last-bit difference, a different answer.  That is what made
+ * pestpp-mou irreproducible across platforms while pestpp-ies, which draws its subset through
+ * uniform_int_draws(), was fine.
+ *
+ * Fisher-Yates over the raw integer stream via uniform_int_draws(): integer arithmetic only, so
+ * the same seed gives the same permutation everywhere.
+ */
+template <typename T>
+void portable_shuffle(std::vector<T>& vals, std::mt19937& rand_gen)
+{
+	for (size_t i = vals.size(); i > 1; --i)
+	{
+		// The draw is inlined rather than calling uniform_int_draws(1, 0, i-1, rand_gen),
+		// which returns a std::vector BY VALUE: shuffling an n-element vector then costs n
+		// heap allocations, and this sits inside mou's innermost generator loops. A profile
+		// of a stuck pestpp-mou showed the allocation, not the algorithm, dominating.
+		//
+		// Bit-identical to that call by construction - it computes
+		// (rand_gen() % (upper - lower + 1)) + lower, which with lower=0, upper=i-1 is
+		// exactly rand_gen() % i - so permutations, and therefore results, do not change.
+		int j = (int)(rand_gen() % (unsigned int)i);
+		std::swap(vals[i - 1], vals[(size_t)j]);
+	}
+}
 
 
 

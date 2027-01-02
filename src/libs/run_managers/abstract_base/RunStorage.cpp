@@ -42,13 +42,115 @@ using namespace std;
 const double RunStorage::no_data = -9999.0;
 
 /**
+ * @brief everything we know about a stream operation that failed, in one message.
+ *
+ * see the header for why. short version - these show up in ci and dont reproduce, so the
+ * message we throw right when it happens is the only evidence anybody is ever going to get.
+ * "stream not good" wasnt enough to tell a short file from a bad offset from a disk error, and
+ * three separate go-arounds on this died right there.
+ *
+ * gets the file size through its own ifstream instead of buf_stream. by the time we get called
+ * buf_stream is already in a bad state, so seeking it to measure the file would either fail too
+ * or, worse, clear the very state we are trying to report.
+ */
+string RunStorage::stream_diagnostic(const string &where, int run_id,
+	std::streamoff expected_pos) const
+{
+	stringstream ss;
+	try
+	{
+		const int saved_errno = errno;
+		ss << "RunStorage::" << where << "() stream not good";
+		ss << " [file='" << filename << "'";
+
+		// which bit is set tells you a lot by itself. just eof means we asked for bytes past the
+		// end, so the file is short. bad means the os said no.
+		ss << " state=";
+		if (buf_stream.good()) ss << "good";
+		else
+		{
+			if (buf_stream.eof())  ss << "eof|";
+			if (buf_stream.fail()) ss << "fail|";
+			if (buf_stream.bad())  ss << "bad|";
+		}
+		ss << " open=" << (buf_stream.is_open() ? "yes" : "no");
+
+		if (run_id >= 0)
+			ss << " run_id=" << run_id;
+		if (expected_pos >= 0)
+			ss << " target_pos=" << (long long)expected_pos;
+
+		// the record sizes, so you can tell a bad offset from an actual io problem
+		ss << " beg_run0=" << (long long)beg_run0
+		   << " run_byte_size=" << (long long)run_byte_size;
+
+		// the counter out of the header, read without going through get_nruns() - that one
+		// throws on a bad stream, and something that throws while explaining an error is no
+		// help at all.
+		long long nruns = -1, fsize = -1;
+		{
+			ifstream probe(filename, ios_base::in | ios_base::binary);
+			if (probe.good())
+			{
+				probe.seekg(0, ios_base::end);
+				fsize = (long long)probe.tellg();
+				probe.clear();
+				probe.seekg(sizeof(std::int64_t) * 0, ios_base::beg);
+				std::int64_t tmp = -1;
+				probe.read(reinterpret_cast<char*>(&tmp), sizeof(tmp));
+				if (probe)
+					nruns = (long long)tmp;
+			}
+		}
+		ss << " file_size=" << (fsize < 0 ? string("?") : to_string(fsize));
+		ss << " header_nruns=" << (nruns < 0 ? string("?") : to_string(nruns));
+
+		// do the comparison here instead of making whoever reads this do it. if the file is
+		// smaller than the offset we asked for then the file is short, and the question is who
+		// didnt write it - not why the read failed.
+		if ((fsize >= 0) && (expected_pos >= 0))
+		{
+			ss << " short_by=";
+			if (expected_pos < fsize) ss << "0(offset is within the file)";
+			else ss << (long long)(expected_pos - fsize + 1);
+		}
+		if ((fsize >= 0) && (run_byte_size > 0) && (beg_run0 > 0))
+		{
+			long long records = (long long)((fsize - beg_run0) / run_byte_size);
+			ss << " records_in_file=" << records;
+			if ((nruns >= 0) && (records != nruns))
+				ss << " MISMATCH(counter says " << nruns << ", file holds " << records << ")";
+		}
+
+		// only report errno when badbit is set, meaning the os actually refused. a short read
+		// sets eof/fail without touching errno, so printing it there just shows whatever
+		// unrelated call failed last - "errno=2(No such file or directory)" against a file that
+		// is obviously open and readable, which is worse than saying nothing.
+		if (buf_stream.bad() && (saved_errno != 0))
+			ss << " errno=" << saved_errno << "(" << strerror(saved_errno) << ")";
+		ss << "]";
+	}
+	catch (...)
+	{
+		// if this throws while explaining an error you lose the original error completely
+		return "RunStorage::" + where + "() stream not good [diagnostic unavailable]";
+	}
+	return ss.str();
+}
+
+/**
  * @brief Run storage.
  *
  * @param _filename Description.
  *
  * @return Description.
  */
-RunStorage::RunStorage(const string &_filename) :filename(_filename), run_byte_size(0)
+// zero beg_run0 and the byte sizes here instead of leaving it to reset()/init_restart(). they
+// feed the get_stream_pos() math, so before they were set up we were making an offset out of
+// uninitialized memory. the new error message caught this right away and printed
+// "beg_run0=49807605984", which would only ever confuse whoever read it.
+RunStorage::RunStorage(const string &_filename) :filename(_filename), beg_run0(0),
+	run_byte_size(0), run_par_byte_size(0), run_data_byte_size(0)
 {
 }
 
@@ -88,7 +190,7 @@ void RunStorage::reset(const vector<string> &_par_names, const vector<string> &_
 	buf_stream.open(filename.c_str(), ios_base::out |  ios_base::binary);
     if (!buf_stream)
     {
-        throw runtime_error("RunStorage::reset() stream not good");
+        throw runtime_error(stream_diagnostic("reset"));
     }
 	buf_stream.close();
 
@@ -103,7 +205,7 @@ void RunStorage::reset(const vector<string> &_par_names, const vector<string> &_
 	//assert(buf_stream.good() == true);
 	if (!buf_stream)
 	{
-		throw runtime_error("RunStorage::reset() stream not good");
+		throw runtime_error(stream_diagnostic("reset"));
 	}
 	// calculate the number of bytes required to store parameter names
 	vector<int8_t> serial_pnames(Serialization::serialize(par_names));
@@ -116,6 +218,9 @@ void RunStorage::reset(const vector<string> &_par_names, const vector<string> &_
 	run_data_byte_size = run_par_byte_size + obs_names.size() * sizeof(double);
 	//compute the amount of memory required to store a single model run
 	// run_byte_size = size of run_status + size of info_txt + size of info_value + size of parameter oand observation data
+	// NOTE: info_txt_length * sizeof(double) is more than the info_txt and info_value need
+	// (info_txt_length + sizeof(double)).  Leave it: the extra space is relied on - pyemu's
+	// RunStor.update() writes a one byte flag directly after the observation data of each run.
 	run_byte_size =  sizeof(std::int8_t) + info_txt_length*sizeof(char) * sizeof(double) + run_data_byte_size;
 	std::int64_t  run_size_64 = run_byte_size;
 	beg_run0 = 4 * sizeof(std::int64_t) + serial_pnames.size() + serial_onames.size();
@@ -136,7 +241,7 @@ void RunStorage::reset(const vector<string> &_par_names, const vector<string> &_
 	buf_stream.flush();
     if (!buf_stream)
     {
-        throw runtime_error("RunStorage::reset() stream not good");
+        throw runtime_error(stream_diagnostic("reset", end_of_runs, get_stream_pos(end_of_runs)));
     }
 }
 
@@ -160,7 +265,7 @@ void RunStorage::init_restart(const std::string &_filename)
 	buf_stream.open(filename.c_str(), ios_base::out | ios_base::in | ios_base::binary | ios_base::ate);
     if (!buf_stream)
     {
-        throw runtime_error("RunStorage::init_restart() stream not good");
+        throw runtime_error(stream_diagnostic("init_restart"));
     }
 	// read header
 	buf_stream.seekg(0, ios_base::beg);
@@ -229,7 +334,7 @@ void RunStorage::init_restart(const std::string &_filename)
 	}
     if (!buf_stream)
     {
-        throw runtime_error("RunStorage::init_restart() stream not good");
+        throw runtime_error(stream_diagnostic("init_restart", end_of_runs, get_stream_pos(end_of_runs)));
     }
 }
 
@@ -253,7 +358,7 @@ int RunStorage::get_nruns()
 	int n_runs = n_runs_64;
     if (!buf_stream)
     {
-        throw runtime_error("RunStorage::get_nruns() stream not good");
+        throw runtime_error(stream_diagnostic("get_nruns", -1, 0));
     }
     if (n_runs < 0)
     {
@@ -302,7 +407,7 @@ int RunStorage::increment_nruns()
 	buf_stream.flush();
     if (!buf_stream)
     {
-        throw runtime_error("RunStorage::increment_nruns() stream not good");
+        throw runtime_error(stream_diagnostic("increment_nruns", -1, 0));
     }
 	return n_runs;
 }
@@ -350,6 +455,11 @@ streamoff RunStorage::get_stream_pos(int run_id)
 	buf_stream.write(reinterpret_cast<char*>(info_txt_buf.data()), sizeof(char)*info_txt_buf.size());
 	buf_stream.write(reinterpret_cast<char*>(&info_value), sizeof(double));
 	buf_stream.write(reinterpret_cast<const char*>(&model_pars[0]), model_pars.size()*sizeof(double));
+	//and the observation block, explicitly as no_data. Leaving it unwritten made it a hole in
+	//the file, and a hole reads back as ZEROS - a perfectly plausible observation value, so a
+	//record read before its run completed handed back numbers nothing could tell were absent.
+	vector<double> no_data_obs(obs_names.size(), Observations::no_data);
+	buf_stream.write(reinterpret_cast<const char*>(no_data_obs.data()), no_data_obs.size()*sizeof(double));
 	//add flag for double buffering
 	std::int8_t buf_status = 0;
 	int end_of_runs = get_nruns();
@@ -358,7 +468,7 @@ streamoff RunStorage::get_stream_pos(int run_id)
 	buf_stream.flush();
      if (!buf_stream)
      {
-         throw runtime_error("RunStorage::add_run() stream not good");
+         throw runtime_error(stream_diagnostic("add_run", end_of_runs, get_stream_pos(end_of_runs)));
      }
 	return run_id;
  }
@@ -384,6 +494,9 @@ streamoff RunStorage::get_stream_pos(int run_id)
 	buf_stream.write(reinterpret_cast<char*>(info_txt_buf.data()), sizeof(char)*info_txt_buf.size());
 	buf_stream.write(reinterpret_cast<char*>(&info_value), sizeof(double));
 	buf_stream.write(reinterpret_cast<const char*>(&model_pars(0)), model_pars.size()*sizeof(model_pars(0)));
+	//and the observation block as no_data, for the reason given in the overload above
+	vector<double> no_data_obs(obs_names.size(), Observations::no_data);
+	buf_stream.write(reinterpret_cast<const char*>(no_data_obs.data()), no_data_obs.size()*sizeof(double));
 	//add flag for double buffering
 	std::int8_t buf_status = 0;
 	int end_of_runs = get_nruns();
@@ -392,7 +505,7 @@ streamoff RunStorage::get_stream_pos(int run_id)
 	buf_stream.flush();
      if (!buf_stream)
      {
-         throw runtime_error("RunStorage::add_run() stream not good");
+         throw runtime_error(stream_diagnostic("add_run", end_of_runs, get_stream_pos(end_of_runs)));
      }
 	return run_id;
  }
@@ -432,13 +545,13 @@ void RunStorage::copy(const RunStorage &rhs_rs)
 	buf_stream.open(filename.c_str(), ios_base::out | ios_base::binary | std::ofstream::trunc);
     if (!buf_stream)
     {
-        throw runtime_error("RunStorage::copy() stream not good");
+        throw runtime_error(stream_diagnostic("copy"));
     }
 	buf_stream.close();
 	buf_stream.open(filename.c_str(), ios_base::out | ios_base::in | ios_base::binary);
     if (!buf_stream)
     {
-        throw runtime_error("RunStorage::copy() stream not good");
+        throw runtime_error(stream_diagnostic("copy"));
     }
 
 	// copy rhs runstorage information
@@ -449,12 +562,12 @@ void RunStorage::copy(const RunStorage &rhs_rs)
 	beg_run0 = rhs_rs.beg_run0;
 	run_byte_size = rhs_rs.run_byte_size;
 	run_par_byte_size = rhs_rs.run_par_byte_size;
-	run_data_byte_size = rhs_rs.run_par_byte_size;
+	run_data_byte_size = rhs_rs.run_data_byte_size;
 	par_names = rhs_rs.par_names;
 	obs_names = rhs_rs.obs_names;
     if (!buf_stream)
     {
-        throw runtime_error("RunStorage::copy() stream not good");
+        throw runtime_error(stream_diagnostic("copy"));
     }
 }
 
@@ -502,7 +615,7 @@ void RunStorage::update_run(int run_id, const Parameters &pars, const Observatio
 	buf_stream.flush();
     if (!buf_stream)
     {
-        throw runtime_error("RunStorage::update_run() stream not good");
+        throw runtime_error(stream_diagnostic("update_run", run_id, get_stream_pos(run_id)));
     }
 }
 
@@ -513,6 +626,27 @@ void RunStorage::update_run(int run_id, const Parameters &pars, const Observatio
  * @param run_id Description.
  * @param obs Description.
  */
+void RunStorage::update_run_partial(int run_id, const Observations &obs)
+{
+	check_rec_id(run_id);
+	vector<double> obs_data(obs.get_data_vec(obs_names));
+	size_t n_pars = par_names.size();
+
+	buf_stream.seekp(get_stream_pos(run_id), ios_base::beg);
+	// step OVER the status byte rather than writing it - that is the whole point
+	buf_stream.seekp(sizeof(std::int8_t), ios_base::cur);
+	//skip over info_txt and info_value fields
+	buf_stream.seekp(sizeof(char)*info_txt_length + sizeof(double), ios_base::cur);
+	//skip over parameter section
+	buf_stream.seekp(n_pars * sizeof(double), ios_base::cur);
+	buf_stream.write(reinterpret_cast<char*>(obs_data.data()), obs_data.size() * sizeof(double));
+	buf_stream.flush();
+	if (!buf_stream)
+	{
+		throw runtime_error(stream_diagnostic("update_run_partial", run_id, get_stream_pos(run_id)));
+	}
+}
+
 void RunStorage::update_run(int run_id, const Observations &obs)
 {
 
@@ -554,7 +688,7 @@ void RunStorage::update_run(int run_id, const Observations &obs)
 	buf_stream.flush();
     if (!buf_stream)
     {
-        throw runtime_error("RunStorage::update_run() stream not good");
+        throw runtime_error(stream_diagnostic("update_run", run_id, get_stream_pos(run_id)));
     }
 }
 
@@ -598,7 +732,7 @@ void RunStorage::update_run(int run_id, const vector<char> serial_data)
 	buf_stream.flush();
     if (!buf_stream)
     {
-        throw runtime_error("RunStorage::update_run() stream not good");
+        throw runtime_error(stream_diagnostic("update_run", run_id, get_stream_pos(run_id)));
     }
 }
 
@@ -623,7 +757,7 @@ void RunStorage::update_run_failed(int run_id)
 	}
     if (!buf_stream)
     {
-        throw runtime_error("RunStorage::update_run_failed() stream not good");
+        throw runtime_error(stream_diagnostic("update_run_failed", run_id, get_stream_pos(run_id)));
     }
 }
 
@@ -649,7 +783,7 @@ void RunStorage::set_run_nfailed(int run_id, int nfail)
 	buf_stream.flush();
     if (!buf_stream)
     {
-        throw runtime_error("RunStorage::set_run_nfailed() stream not good");
+        throw runtime_error(stream_diagnostic("set_run_nfailed", run_id, get_stream_pos(run_id)));
     }
 }
 
@@ -670,7 +804,7 @@ std::int8_t RunStorage::get_run_status_native(int run_id)
 	buf_stream.read(reinterpret_cast<char*>(&r_status), sizeof(r_status));
     if (!buf_stream)
     {
-        throw runtime_error("RunStorage::get_run_status_native() stream not good");
+        throw runtime_error(stream_diagnostic("get_run_status_native", run_id, get_stream_pos(run_id)));
     }
 	return r_status;
 }
@@ -698,6 +832,11 @@ int RunStorage::get_run_status(int run_id)
  */
 void RunStorage::get_info(int run_id, int &run_status, string &info_txt, double &info_value)
 {
+	// Bounds-checked like the other record accessors. Without this, an out-of-range id seeks
+	// past the end of the storage file and READS ANYWAY - the stream reports the failure only
+	// afterwards, and the info_txt read lands in a buffer sized for a record that is not
+	// there. That surfaced as an access violation on windows rather than an error.
+	check_rec_id(run_id);
 
 	std::int8_t  r_status;
 	vector<char> info_txt_buf;
@@ -713,7 +852,7 @@ void RunStorage::get_info(int run_id, int &run_status, string &info_txt, double 
 	info_txt = info_txt_buf.data();
     if (!buf_stream)
     {
-        throw runtime_error("RunStorage::get_run_info() stream not good");
+        throw runtime_error(stream_diagnostic("get_run_info", run_id, get_stream_pos(run_id)));
     }
 }
 
@@ -748,7 +887,7 @@ int RunStorage::get_run(int run_id, Parameters &pars, Observations &obs, string 
 	}
     if (!buf_stream)
     {
-        throw runtime_error("RunStorage::get_run() stream not good");
+        throw runtime_error(stream_diagnostic("get_run", run_id, get_stream_pos(run_id)));
     }
 	return status;
 }
@@ -787,7 +926,7 @@ int RunStorage::get_run(int run_id, double *pars, size_t npars, double *obs, siz
 {
     if (!buf_stream.good())
     {
-        throw runtime_error("RunStorage::get_run() stream not good");
+        throw runtime_error(stream_diagnostic("get_run", run_id, get_stream_pos(run_id)));
     }
 	std::int8_t r_status;
 	vector<char> info_txt_buf;
@@ -821,7 +960,7 @@ int RunStorage::get_run(int run_id, double *pars, size_t npars, double *obs, siz
 	info_txt = info_txt_buf.data();
     if (!buf_stream)
     {
-        throw runtime_error("RunStorage::get_run() stream not good");
+        throw runtime_error(stream_diagnostic("get_run", run_id, get_stream_pos(run_id)));
     }
 	return status;
 }
@@ -862,7 +1001,7 @@ int RunStorage::get_run(int run_id, vector<double> &pars_vec, vector<double> &ob
 	info_txt = info_txt_buf.data();
     if (!buf_stream)
     {
-        throw runtime_error("RunStorage::get_run() stream not good");
+        throw runtime_error(stream_diagnostic("get_run", run_id, get_stream_pos(run_id)));
     }
 	return status;
 }
@@ -922,7 +1061,7 @@ vector<char> RunStorage::get_serial_pars(int run_id)
 	buf_stream.read(serial_data.data(), serial_data.size());
     if (!buf_stream)
     {
-        throw runtime_error("RunStorage::get_serial_pars() stream not good");
+        throw runtime_error(stream_diagnostic("get_serial_pars", run_id, get_stream_pos(run_id)));
     }
 	return serial_data;
 }
@@ -958,7 +1097,7 @@ int  RunStorage::get_parameters(int run_id, Parameters &pars)
 	int status = r_status;
     if (!buf_stream)
     {
-        throw runtime_error("RunStorage::get_parameters() stream not good");
+        throw runtime_error(stream_diagnostic("get_parameters", run_id, get_stream_pos(run_id)));
     }
 	return status;
 }
@@ -997,7 +1136,7 @@ int  RunStorage::get_observations(int run_id, Observations &obs)
 	obs.update(obs_names, obs_data);
     if (!buf_stream)
     {
-        throw runtime_error("RunStorage::get_observations() stream not good");
+        throw runtime_error(stream_diagnostic("get_observations", run_id, get_stream_pos(run_id)));
     }
 	return status;
 }
@@ -1034,7 +1173,7 @@ int  RunStorage::get_observations_vec(int run_id, vector<double> &obs_data)
 	int status = r_status;
     if (!buf_stream)
     {
-        throw runtime_error("RunStorage::get_observations_vec() stream not good");
+        throw runtime_error(stream_diagnostic("get_observations_vec", run_id, get_stream_pos(run_id)));
     }
 	return status;
 }
@@ -1051,7 +1190,7 @@ void RunStorage::free_memory()
 	}
     if (!buf_stream)
     {
-        throw runtime_error("RunStorage::free_memory() stream not good");
+        throw runtime_error(stream_diagnostic("free_memory"));
     }
 }
 
@@ -1076,7 +1215,9 @@ void RunStorage::check_rec_size(const vector<char> &serial_data) const
 void RunStorage::check_rec_id(int run_id)
 {
 	int n_runs = get_nruns();
-	if ( run_id + 1 > n_runs)
+	// negative ids used to get through here and on to a seek before the first run. a run id
+	// can come straight off the network, so both ends are checked
+	if ((run_id < 0) || (run_id + 1 > n_runs))
 	{
 		ostringstream msg;
 		msg << "Error in RunStorage routine: run id = " << run_id << " is not valid.  Valid values are 0 to " << n_runs - 1 << endl;

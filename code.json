@@ -3,7 +3,7 @@
     "name": "pestpp",
     "organization": "U.S. Geological Survey and Intera",
     "description": "model-independent parameter estimation, uncertainty analysis, and optimization tools",
-    "version": "5.3",
+    "version": "6.0.1",
     "status": "Release",
 
     "permissions": {
@@ -11,21 +11,21 @@
       "licenses": [
         {
           "name": "Public Domain, CC0-1.0",
-          "URL": "https://github.com/DOI-USGS/pestpp/blob/main/LICENSE.md"
+          "URL": "https://github.com/pestpp/pestpp/blob/develop/LICENSE.md"
 	}
       ]
     },
 
-    "homepageURL": "https://github.com/DOI-USGS/pestpp",
-    "downloadURL": "https://github.com/DOI-USGS/pestpp/archive/refs/heads/main.zip",
-    "disclaimerURL": "https://github.com/DOI-USGS/pestpp/raw/main/DISCLAIMER.md",
-    "repositoryURL": "https://github.com/DOI-USGS/pestpp.git",
+    "homepageURL": "https://github.com/pestpp/pestpp",
+    "downloadURL": "https://github.com/pestpp/pestpp/archive/refs/heads/develop.zip",
+    "disclaimerURL": "https://github.com/pestpp/pestpp/raw/develop/DISCLAIMER.md",
+    "repositoryURL": "https://github.com/pestpp/pestpp.git",
     "vcs": "git",
 
     "laborHours": 10000,
 
     "tags": [
-      "model-indepdendent",
+      "model-independent",
       "hydrology",
       "parameter estimation",
       "uncertainty analysis"
@@ -41,7 +41,7 @@
     },
 
     "date": {
-      "metadataLastUpdated": "2026-07-24"
+      "metadataLastUpdated": "2026-12-15"
     }
   }
 ]

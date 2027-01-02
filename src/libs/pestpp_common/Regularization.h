@@ -28,7 +28,7 @@ class DynamicRegularization
 {
 public:
 	/*DynamicRegularization(bool _use_dynamic_reg = false, bool _grp_weight_adj = false, double _phi_m_lim = 0,
-		double _phi_m_accept = 0, double _frac_phi_m = 1, double _wf_min = 1e-10, double _wf_max = 1e10,
+		double _phi_m_accept = 0, double _frac_phi_m = 0.2, double _wf_min = 1e-10, double _wf_max = 1e10,
 		double _wffac = 0, double _wftol = 1000, double _wf_init = 1.0, int _max_reg_iter=20);*/
 	DynamicRegularization() { ; }
 	DynamicRegularization(const DynamicRegularization &rhs);
@@ -48,6 +48,20 @@ public:
 	virtual double get_grp_weight_fact(const std::string &grp_name) const;
 	virtual void set_weight(double _tikhonov_weight) {tikhonov_weight = _tikhonov_weight;}
 	virtual void set_max_reg_iter(int _max_reg_iter) { max_reg_iter = _max_reg_iter; }
+	// The rest of the dials. They arrive from the control file's '* regularization' section
+	// and had no setters, which meant the only way to explore this algorithm's behaviour was to
+	// edit a control file and start a new process - no way to sweep phimlim within one session,
+	// and no way to drive it from the API at all.
+	virtual void set_phimlim(double v) { phi_m_lim = v; }
+	virtual void set_phimaccept(double v) { phi_m_accept = v; }
+	virtual void set_fracphim(double v) { frac_phi_m = v; }
+	virtual void set_wfmin(double v) { wf_min = v; }
+	virtual void set_wfmax(double v) { wf_max = v; }
+	virtual void set_wffac(double v) { wffac = v; }
+	virtual void set_wftol(double v) { wftol = v; }
+	virtual void set_wfinit(double v) { wf_init = v; }
+	/// IREGADJ in the control file, where it is an int and only the value 1 turns it on.
+	virtual void set_adj_grp_weights(bool v) { adj_grp_weights = v; }
 	virtual void set_regul_grp_weights(const std::unordered_map<std::string, double> &_regul_grp_weights) { regul_grp_weights = _regul_grp_weights; }
 	static DynamicRegularization get_unit_reg_instance();
 	static DynamicRegularization get_zero_reg_instance(); //{ return DynamicRegularization(true, false, 0,0,0,0,0,0,0,0); }
@@ -56,18 +70,19 @@ public:
 	virtual void set_defaults();
 	virtual void set_zero();
 protected:
-	bool use_dynamic_reg;
-	bool adj_grp_weights;
-	int max_reg_iter;
-	double phi_m_lim;
-	double phi_m_accept;
-	double frac_phi_m;
-	double wf_min;
-	double wf_max;
-	double wffac;
-	double wftol;
-	double wf_init;
-	double tikhonov_weight;
+	// initialised here so that a default-constructed object can be copied safely
+	bool use_dynamic_reg = false;
+	bool adj_grp_weights = false;
+	int max_reg_iter = 0;
+	double phi_m_lim = 0.0;
+	double phi_m_accept = 0.0;
+	double frac_phi_m = 0.0;
+	double wf_min = 0.0;
+	double wf_max = 0.0;
+	double wffac = 0.0;
+	double wftol = 0.0;
+	double wf_init = 0.0;
+	double tikhonov_weight = 0.0;
 	std::unordered_map<std::string, double> regul_grp_weights;
 	set<string> passed_args;
 };

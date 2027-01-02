@@ -353,6 +353,12 @@ map<string,PestppOptions::ARG_STATUS> PestppOptions::parse_plusplus_line(const s
 			continue;
 		}
 			
+		//a RETIRED option is refused by name, before the catch-all below turns every
+		//exception into ARG_INVALID.  "invalid value" is actively misleading here: the value
+		//was never the problem, and the caller needs to be told what replaced the option.
+		string retired_msg = PestppOptions::get_retired_message(spair.first);
+		if (retired_msg.size() > 0)
+			throw runtime_error(retired_msg);
 		try
 		{
 			stat = assign_value_by_key(spair.first, spair.second);
@@ -367,7 +373,23 @@ map<string,PestppOptions::ARG_STATUS> PestppOptions::parse_plusplus_line(const s
 	return arg_map;
 }
 
-PestppOptions::ARG_STATUS PestppOptions::assign_value_by_key(string key, const string org_value)
+void PestppOptions::set_opt_stack_size_from_arg(const string& org_value)
+{
+	//a number is the stack size.  anything else is the name of a file of generation and stack size
+	string v = pest_utils::strip_cp(org_value);
+	if ((v.size() > 0) && (v.find_first_not_of("+-0123456789") == string::npos))
+	{
+		convert_ip(v, opt_stack_size);
+		opt_stack_size_file = "";
+	}
+	else
+	{
+		opt_stack_size = 0;
+		opt_stack_size_file = v;
+	}
+}
+
+PestppOptions::ARG_STATUS PestppOptions::assign_value_by_key_legacy(string key, const string org_value)
 {
 	upper_ip(key);
 
@@ -385,21 +407,15 @@ PestppOptions::ARG_STATUS PestppOptions::assign_value_by_key(string key, const s
 	arg_map[key] = value;
 		
 
-	if (key=="MAX_N_SUPER"){
-		convert_ip(value, max_n_super);
-
-	}
-	else if ((key=="SUPER_EIGTHRESH") || (key=="SUPER_EIGTHRES"))
+	//deprecated with svd-assist - accepted and ignored so that old control files still read.
+	//both paths must agree: self_verify() compares them option by option, so the registry
+	//entries print the same thing.
+	if ((key=="MAX_N_SUPER") || (key=="SUPER_EIGTHRESH") || (key=="SUPER_EIGTHRES") ||
+		(key=="N_ITER_BASE") || (key=="N_ITER_SUPER"))
 	{
-		passed_args.insert("SUPER_EIGTHRESH");
-		passed_args.insert("SUPER_EIGTHRES");
-		convert_ip(value, super_eigthres);
-	}
-	else if (key=="N_ITER_BASE"){
-		convert_ip(value, n_iter_base);
-	}
-	else if (key=="N_ITER_SUPER"){
-		convert_ip(value, n_iter_super);
+		string nm = (key=="SUPER_EIGTHRES") ? "SUPER_EIGTHRESH" : key;
+		cout << "++" << nm << " is deprecated and no longer supported (svd-assist has been "
+			"removed from pestpp-glm)...ignoring" << endl;
 	}
 	else if (key=="SVD_PACK"){
 
@@ -412,6 +428,8 @@ PestppOptions::ARG_STATUS PestppOptions::assign_value_by_key(string key, const s
 			svd_pack = REDSVD;
 		else if ((value == "EIGEN") || (value == "JACOBI"))
 			svd_pack = EIGEN;
+		else if (value == "BDCSVD")
+			svd_pack = BDCSVD;
 		else
 		{
 			//throw PestParsingError(line, "Invalid ++svd_pack: \"" + value + "\"");
@@ -419,13 +437,11 @@ PestppOptions::ARG_STATUS PestppOptions::assign_value_by_key(string key, const s
 		}
 	}
 		
-	else if (key == "SUPER_RELPARMAX"){
-		convert_ip(value, super_relparmax);
+	else if ((key == "SUPER_RELPARMAX") || (key == "MAX_SUPER_FRZ_ITER")){
+		cout << "++" << key << " is deprecated and no longer supported (svd-assist has been "
+			"removed from pestpp-glm)...ignoring" << endl;
 	}
-	else if (key == "MAX_SUPER_FRZ_ITER"){
-		convert_ip(value, max_super_frz_iter);
-	}
-		
+
 	else if (key == "MAX_RUN_FAIL"){
 		convert_ip(value, max_run_fail);
 	}
@@ -520,9 +536,22 @@ PestppOptions::ARG_STATUS PestppOptions::assign_value_by_key(string key, const s
 	{
 		glm_accept_mc_phi = pest_utils::parse_string_arg_to_bool(value);
 	}
+	else if (key == "GLM_IRLS_EPS")
+	{
+		convert_ip(value, glm_irls_eps);
+	}
+	else if (key == "GLM_IRLS_START_ITER")
+	{
+		convert_ip(value, glm_irls_start_iter);
+	}
+	else if (key == "GLM_IRLS_MAX_DEV")
+	{
+		convert_ip(value, glm_irls_max_dev);
+	}
 	else if (key == "GLM_REBASE_SUPER")
-	{	
-		glm_rebase_super = pest_utils::parse_string_arg_to_bool(value);
+	{
+		cout << "++GLM_REBASE_SUPER is deprecated and no longer supported (svd-assist has been "
+			"removed from pestpp-glm)...ignoring" << endl;
 	}
 	else if (key == "OVERDUE_RESCHED_FAC"){
 		convert_ip(value, overdue_reched_fac);
@@ -600,6 +629,8 @@ PestppOptions::ARG_STATUS PestppOptions::assign_value_by_key(string key, const s
 			glm_normal_form = GLMNormalForm::PRIOR;
 		else if (value == "HP")
 			glm_normal_form = GLMNormalForm::HP;
+		else if (value == "JACOBI")
+			glm_normal_form = GLMNormalForm::JACOBI;
 	}
 
 	else if (key == "GLM_DEBUG_DER_FAIL")
@@ -644,36 +675,36 @@ PestppOptions::ARG_STATUS PestppOptions::assign_value_by_key(string key, const s
 		cout << "++MAT_INV is deprecated (JtQJ is the only form now supported) and no longer supported...ignoring" << endl;
 	}
 
+	//retired with the pestpp-glm differential evolution implementation - see
+	//retired_option_message() in pest_options_registry.cpp, which carries the same refusal for
+	//the registry path.  Both paths must agree: self_verify() compares them option by option.
 	else if (key == "GLOBAL_OPT")
 	{
-	if (value == "DE") global_opt = OPT_DE;
-	else if (value == "MOEA") global_opt = OPT_MOEA;
-	else
-		throw runtime_error(value + "is not a supported global optimization option");
+		throw runtime_error("++global_opt has been retired - use pestpp-mou");
 	}
 	else if (key == "MOEA_NAME")
 	{
-	convert_ip(value, moea_name);
+		throw runtime_error("++moea_name has been retired - use ++mou_generator in pestpp-mou");
 	}
 	else if (key == "DE_F")
 	{
-		convert_ip(value, de_f);
+		throw runtime_error("++de_f has been retired with the pestpp-glm differential evolution implementation - use pestpp-mou");
 	}
 	else if (key == "DE_CR")
 	{
-		convert_ip(value, de_cr);
+		throw runtime_error("++de_cr has been retired with the pestpp-glm differential evolution implementation - use pestpp-mou");
 	}
 	else if (key == "DE_POP_SIZE")
 	{
-		convert_ip(value, de_npopulation);
+		throw runtime_error("++de_pop_size has been retired with the pestpp-glm differential evolution implementation - use pestpp-mou");
 	}
 	else if (key == "DE_MAX_GEN")
 	{
-		convert_ip(value, de_max_gen);
+		throw runtime_error("++de_max_gen has been retired with the pestpp-glm differential evolution implementation - use pestpp-mou");
 	}
 	else if (key == "DE_DITHER_F")
 	{
-		de_dither_f = pest_utils::parse_string_arg_to_bool(value);
+		throw runtime_error("++de_dither_f has been retired with the pestpp-glm differential evolution implementation - use pestpp-mou");
 	}
 	else if ((key == "OPT_OBJ_FUNC") || (key == "OPT_OBJECTIVE_FUNCTION"))
 	{
@@ -698,7 +729,11 @@ PestppOptions::ARG_STATUS PestppOptions::assign_value_by_key(string key, const s
 
 	else if (key == "OPT_STACK_SIZE")
 	{
-		convert_ip(value,opt_stack_size);
+		set_opt_stack_size_from_arg(org_value);
+	}
+	else if (key == "OPT_NUM_CHANCE_POINTS")
+	{
+		opt_num_chance_points = org_value;
 	}
 	else if (key == "OPT_PAR_STACK")
 	{
@@ -745,9 +780,21 @@ PestppOptions::ARG_STATUS PestppOptions::assign_value_by_key(string key, const s
 		}
 	}
 
+	else if (key == "OPT_USE_ROBUST")
+	{
+		opt_use_robust = pest_utils::parse_string_arg_to_bool(value);
+	}
 	else if (key == "OPT_RISK")
 	{
 		convert_ip(value, opt_risk);
+	}
+	else if (key == "OPT_CHANCE_SHARE_DV_WEIGHT")
+	{
+		convert_ip(value, opt_chance_share_dv_weight);
+	}
+	else if (key == "OPT_CHANCE_SHARE_SIZE_WEIGHT")
+	{
+		convert_ip(value, opt_chance_share_size_weight);
 	}
 
 	else if (key == "OPT_ITER_DERINC_FAC")
@@ -983,6 +1030,13 @@ bool PestppOptions::assign_ies_value_by_key(const string& key, const string& val
 	convert_ip(value, ies_bad_phi_sigma);
 	return true;
 	}
+	else if ((key == "REQUEST_PARTIAL_OBS_INTERVAL") || (key == "PREEMPTION_POLL_INTERVAL_MINUTES"))
+	{
+	passed_args.insert("REQUEST_PARTIAL_OBS_INTERVAL");
+	passed_args.insert("PREEMPTION_POLL_INTERVAL_MINUTES");
+	convert_ip(value, request_partial_obs_interval);
+	return true;
+	}
 	else if ((key == "IES_INCLUDE_BASE") || (key == "IES_ADD_BASE"))
 	{
 	passed_args.insert("IES_INCLUDE_BASE");
@@ -1130,6 +1184,11 @@ bool PestppOptions::assign_ies_value_by_key(const string& key, const string& val
 	convert_ip(value, ies_pdc_sigma_distance);
 	return true;
 	}
+	else if (key == "IES_PDC_MAHA")
+	{
+	ies_pdc_maha = pest_utils::parse_string_arg_to_bool(value);
+	return true;
+	}
 	else if (key == "IES_USE_MDA")
 	{
 	ies_use_mda = pest_utils::parse_string_arg_to_bool(value);
@@ -1162,6 +1221,59 @@ bool PestppOptions::assign_ies_value_by_key(const string& key, const string& val
 	ies_ordered_binary = pest_utils::parse_string_arg_to_bool(value);
 	return true;
 	}
+    else if (key == "IES_USE_ENIF")
+    {
+        ies_use_enif = pest_utils::parse_string_arg_to_bool(value);
+        return true;
+    }
+    else if (key == "IES_ENIF_RIDGE")
+    {
+        convert_ip(value,ies_enif_ridge);
+        return true;
+    }
+    else if (key == "IES_ENIF_RESID_INFLATE")
+    {
+        ies_enif_resid_inflate = pest_utils::parse_string_arg_to_bool(value);
+        return true;
+    }
+    else if (key == "IES_ENIF_GRAPH")
+    {
+        //org_value, not value: filenames are case sensitive and `value` has
+        //already been upper-cased
+        ies_enif_graph = org_value;
+        return true;
+    }
+    else if (key == "IES_ENIF_H_LASSO")
+    {
+        convert_ip(value,ies_enif_h_lasso);
+        return true;
+    }
+    else if (key == "IES_ENIF_CURRENT_PREC")
+    {
+        ies_enif_current_prec = pest_utils::parse_string_arg_to_bool(value);
+        return true;
+    }
+    else if (key == "IES_ENIF_PREC_FILE")
+    {
+        //org_value: filenames are case sensitive
+        ies_enif_prec_file = org_value;
+        return true;
+    }
+    else if (key == "IES_LOCALIZER_COMBINE_COMMON")
+    {
+        ies_localizer_combine_common = pest_utils::parse_string_arg_to_bool(value);
+        return true;
+    }
+    else if (key == "IES_ENIF_SHRINK")
+    {
+        convert_ip(value,ies_enif_shrink);
+        return true;
+    }
+    else if (key == "IES_ENIF_SAVE_H")
+    {
+        ies_enif_save_h = pest_utils::parse_string_arg_to_bool(value);
+        return true;
+    }
     else if (key == "IES_MULTIMODAL_ALPHA")
     {
         convert_ip(value,ies_multimodal_alpha);
@@ -1216,6 +1328,53 @@ bool PestppOptions::assign_ies_value_by_key(const string& key, const string& val
         {
             ies_reinflate_factor.push_back(convert_cp<double>(fac));
         }
+        return true;
+    }
+    else if (key == "IES_REINFLATE_SOLVER")
+    {
+        //kept as given (lower cased); the entries are checked against ies/esmda/enif at
+        //initialize, not here, so a bad entry reports with the rest of the setup errors
+        vector<string> tok;
+        tokenize(value, tok, ",");
+        ies_reinflate_solver.clear();
+        for (const auto& s : tok)
+        {
+            ies_reinflate_solver.push_back(lower_cp(strip_cp(s)));
+        }
+        return true;
+    }
+    else if (key == "IES_REINFLATE_MULTIMODAL_ALPHA")
+    {
+        //checked against [0,1] at initialize, with the rest of the setup errors
+        vector<string> tok;
+        tokenize(value, tok, ",");
+        ies_reinflate_multimodal_alpha.clear();
+        for (const auto& a : tok)
+        {
+            ies_reinflate_multimodal_alpha.push_back(convert_cp<double>(a));
+        }
+        return true;
+    }
+    else if (key == "IES_REINFLATE_STRUCTNOISE_FRAC")
+    {
+        //checked (< 0 error, > 1 warning) at initialize, with the rest of the setup errors
+        vector<string> tok;
+        tokenize(value, tok, ",");
+        ies_reinflate_structnoise_frac.clear();
+        for (const auto& f : tok)
+        {
+            ies_reinflate_structnoise_frac.push_back(convert_cp<double>(f));
+        }
+        return true;
+    }
+    else if (key == "IES_STRUCTNOISE_DEWEIGHT")
+    {
+        ies_structnoise_deweight = pest_utils::parse_string_arg_to_bool(value);
+        return true;
+    }
+    else if (key == "IES_STRUCTNOISE_EM")
+    {
+        ies_structnoise_em = pest_utils::parse_string_arg_to_bool(value);
         return true;
     }
     else if (key == "IES_UPDATE_BY_REALS")
@@ -1360,9 +1519,42 @@ bool PestppOptions::assign_value_by_key_continued(const string& key, const strin
 		return true;
 	}
 
+	if (key == "REG_USE_ACHIEVABLE_TARGET")
+	{
+		reg_use_achievable_target = pest_utils::parse_string_arg_to_bool(value);
+		return true;
+	}
+
+	if (key == "PANTHER_WORKER_PARTIAL_OBS_COMMAND")
+	{
+		// org_value, not value: a shell command must keep its case
+		panther_worker_partial_obs_command = org_value;
+		return true;
+	}
+
+	if (key == "PANTHER_WORKER_STATUS_FILE")
+	{
+		// org_value, not value: a path must keep its case
+		panther_worker_status_file = org_value;
+		return true;
+	}
+
+	if (key == "PANTHER_SECRET")
+	{
+		// org_value, not value: the secret must keep its case
+		panther_secret = org_value;
+		return true;
+	}
+
 	if (key == "PANTHER_AGENT_NO_PING_TIMEOUT_SECS")
 	{
 		convert_ip(value, panther_agent_no_ping_timeout_secs);
+		return true;
+	}
+
+	if (key == "PANTHER_AGENT_MAX_FAILED_RUN_DELTA")
+	{
+		convert_ip(value, panther_agent_max_failed_run_delta);
 		return true;
 	}
 	else if (key == "ADDITIONAL_INS_DELIMITERS")
@@ -1460,6 +1652,16 @@ bool PestppOptions::assign_value_by_key_continued(const string& key, const strin
         convert_ip(value, panther_timeout_milliseconds);
         return true;
 
+    }
+    else if (key == "PANTHER_MAX_MISSED_PINGS")
+    {
+        convert_ip(value, panther_max_missed_pings);
+        return true;
+    }
+    else if (key == "PANTHER_RECV_TIMEOUT_SECS")
+    {
+        convert_ip(value, panther_recv_timeout_secs);
+        return true;
     }
     else if (key == "PANTHER_MASTER_ECHO_INTERVAL_MILLISECONDS")
     {
@@ -1572,11 +1774,6 @@ bool PestppOptions::assign_mou_value_by_key(const string& key, const string& val
 		convert_ip(value, mou_save_population_every);
 		return true;
 	}
-	else if (key == "MOU_PSO_OMEGA")
-	{
-		convert_ip(value, mou_pso_omega);
-		return true;
-	}
 	else if (key == "MOU_PSO_SOCIAL_CONST")
 	{
 		mou_pso_social_const.clear();
@@ -1641,34 +1838,9 @@ bool PestppOptions::assign_mou_value_by_key(const string& key, const string& val
 		mou_pso_dv_bound_handling = upper_cp(strip_cp(value));
 		return true;
 	}
-	else if (key == "MOU_OUTER_REPO_OBS_FILE")
-	{
-		mou_outer_repo_obs_file = org_value;
-		return true;
-		}
 	else if (key == "MOU_MAX_NN_SEARCH")
 	{
 		convert_ip(value, mou_max_nn_search);
-		return true;
-		}
-	else if (key == "MOU_HYPERVOLUME_EXTREME")
-	{
-		convert_ip(value, mou_hypervolume_extreme);
-		return true;
-		}
-	else if (key == "MOU_INFILL_SIZE")
-	{
-		convert_ip(value, mou_infill_size);
-		return true;
-		}
-	else if (key == "MOU_RESAMPLE_EVERY")
-	{
-		convert_ip(value, mou_resample_every);
-		return true;
-		}
-	else if (key == "MOU_RESAMPLE_COMMAND")
-	{
-		mou_resample_command = value;
 		return true;
 		}
 	else if (key == "MOU_PPD_BETA")
@@ -1723,6 +1895,16 @@ bool PestppOptions::assign_mou_value_by_key(const string& key, const string& val
     else if (key == "MOU_USE_MULTIGEN_POPULATION")
     {
         mou_use_multigen = pest_utils::parse_string_arg_to_bool(value);
+        return true;
+    }
+    else if (key == "MOU_ARCHIVE_STACK_EVAL")
+    {
+        mou_archive_stack_eval = pest_utils::parse_string_arg_to_bool(value);
+        return true;
+    }
+    else if (key == "MOU_CUMULATIVE_STACK")
+    {
+        mou_cumulative_stack = pest_utils::parse_string_arg_to_bool(value);
         return true;
     }
     else if (key == "MOU_SHUFFLE_FIXED_PARS")
@@ -1792,6 +1974,11 @@ bool PestppOptions::assign_value_by_key_sqp(const string& key, const string& val
 	else if (key == "SQP_HESSIAN_UPDATE_METHOD")
 	{
 		sqp_hessian_update_method = org_value;
+		return true;
+	}
+	else if (key == "SQP_BFGS_INITIAL_SCALING")
+	{
+		sqp_bfgs_initial_scaling = org_value;
 		return true;
 	}
 	else if (key == "SQP_FILTER_TOL")
@@ -1905,8 +2092,14 @@ bool PestppOptions::assign_value_by_key_sqp(const string& key, const string& val
 	}
 	else if (key == "SQP_RISK")
 	{
-		convert_ip(value, sqp_risk);
-		return true;
+		//retired: sqp_risk used to be BOTH a risk value and the switch that selected
+		//ensemble-based shifting, so it silently overrode opt_risk. There is no
+		//behaviour-preserving translation - the robust mode that replaced it does not
+		//shift at all - so this asks rather than guesses.
+		throw runtime_error("++sqp_risk has been retired. For chance-constrained sqp use "
+			"++opt_risk (the same option mou and pestpp-opt use). For robust optimization "
+			"over paired decision-variable/parameter realizations use ++opt_use_robust(true), "
+			"which does no risk shifting and cannot be combined with opt_risk.");
 	}
 	else if (key == "SQP_POWELL_DAMPING_FACTOR")
 	{
@@ -1943,7 +2136,7 @@ bool PestppOptions::assign_value_by_key_sqp(const string& key, const string& val
 }
 
 
-void PestppOptions::summary(ostream& os) const
+void PestppOptions::summary_legacy(ostream& os) const
 {
 
 	os << endl << "    PEST++ OPTIONS: " << endl << endl;
@@ -1955,6 +2148,8 @@ void PestppOptions::summary(ostream& os) const
 		os << "redsvd" << endl;
 	if (svd_pack == EIGEN)
 		os << "eigen" << endl;
+	if (svd_pack == BDCSVD)
+		os << "bdcsvd" << endl;
 	os << "lambda_scale_fac: ";
 	for (auto s : lambda_scale_vec)
 		os << s << ",";
@@ -1986,6 +2181,11 @@ void PestppOptions::summary(ostream& os) const
 	
 	os << "panther_echo: " << panther_echo << endl;
 	os << "panther_agent_restart_on_error: " << panther_agent_restart_on_error << endl;
+	os << "panther_worker_partial_obs_command: " << panther_worker_partial_obs_command << endl;
+	os << "panther_worker_status_file: " << panther_worker_status_file << endl;
+	// never echo the secret itself
+	os << "panther_secret: " << (panther_secret.empty() ? "" : "<set>") << endl;
+	os << "reg_use_achievable_target: " << reg_use_achievable_target << endl;
 	os << "panther_agent_no_ping_timeout_secs: " << panther_agent_no_ping_timeout_secs << endl;
 	os << "panther_debug_loop: " << panther_debug_loop << endl;
 	os << "debug_check_par_en_consistency: " << debug_check_paren_consistency << endl;
@@ -1997,18 +2197,14 @@ void PestppOptions::summary(ostream& os) const
     for (auto& file : panther_transfer_on_fail)
         os << file << endl;
     os << "panther_timeout_milliseconds: " << panther_timeout_milliseconds << endl;
+    os << "panther_recv_timeout_secs: " << panther_recv_timeout_secs << endl;
+    os << "panther_max_missed_pings: " << panther_max_missed_pings << endl;
     os << "panther_echo_interval_milliseconds: " << panther_echo_interval_milliseconds << endl;
     os << "panther_persistent_workers: " << panther_persistent_workers << endl;
 
     os << endl;
 
 	os << "...pestpp-glm specific options:" << endl;
-	os << "max_n_super: " << max_n_super << endl;
-	os << "super_eigthresh: " << super_eigthres << endl;
-	os << "n_iter_base: " << n_iter_base << endl;
-	os << "n_iter_super: " << n_iter_super << endl;;
-	os << "super_relparmax: " << super_relparmax << endl;
-	os << "max_super_frz_iter: " << max_super_frz_iter << endl;	
 	os << "max_reg_iter: " << max_reg_iter << endl;
 	os << "lambdas: ";
 	for (auto l : base_lambda_vec)
@@ -2033,6 +2229,8 @@ void PestppOptions::summary(ostream& os) const
 		norm_str = "PRIOR";
 	else if (glm_normal_form == GLMNormalForm::HP)
 		norm_str = "HP";
+	else if (glm_normal_form == GLMNormalForm::JACOBI)
+		norm_str = "JACOBI";
 	os << "glm_normal_form: " << norm_str << endl;
 	os << "glm_hp_lambdas:" << glm_hp_lambdas << endl;
 	os << "glm_panther_lambdas" << glm_panther_lambdas << endl;
@@ -2040,31 +2238,13 @@ void PestppOptions::summary(ostream& os) const
 	os << "glm_debug_lamb_fail: " << glm_debug_lamb_fail << endl;
 	os << "glm_debug_real_fail: " << glm_debug_real_fail << endl;
 	os << "glm_accept_mc_phi: " << glm_accept_mc_phi << endl;
-	os << "glm_rebase_super: " << glm_rebase_super << endl;
+	os << "glm_irls_eps: " << glm_irls_eps << endl;
+	os << "glm_irls_start_iter: " << glm_irls_start_iter << endl;
+	os << "glm_irls_max_dev: " << glm_irls_max_dev << endl;
 	os << "glm_iter_mc: " << glm_iter_mc << endl;
 	os << "glm_high_2nd_iter_phi: " << glm_debug_high_2nd_iter_phi << endl;
 
-//	if (global_opt == OPT_DE)
-//	{
-//		os << "global_opt: de" << endl;
-//		os << "de_f: " << de_f << endl;
-//		os << "de_cr: " << de_cr << endl;
-//		os << "de_pop_size: " << de_npopulation << endl;
-//		os << "de_max_gen: " << de_max_gen << endl;
-//		os << "de_dither_f: " << de_dither_f << endl;
-//	}
-//
-//	if (global_opt == OPT_MOEA)
-//	{
-//		os << "global_opt: MOEA" << endl;
-//		os << "de_f: " << de_f << endl;
-//		os << "de_cr: " << de_cr << endl;
-//		os << "de_pop_size: " << de_npopulation << endl;
-//		os << "de_max_gen: " << de_max_gen << endl;
-//		os << "de_dither_f: " << de_dither_f << endl;
-//	}
-
-	os << endl << "...pestpp-swp options:" << endl;
+os << endl << "...pestpp-swp options:" << endl;
 	os << "sweep_parameter_csv_file: " << sweep_parameter_csv_file << endl;
 	os << "sweep_output_csv_file: " << sweep_output_csv_file << endl;
 	os << "sweep_chunk: " << sweep_chunk << endl;
@@ -2077,7 +2257,11 @@ void PestppOptions::summary(ostream& os) const
 	os << "opt_coin_log: " << opt_coin_log << endl;
 	os << "opt_skip_final: " << opt_skip_final << endl;
 	os << "opt_std_weights: " << opt_std_weights << endl;
-	os << "opt_stack_size: " << opt_stack_size << endl;
+	if (opt_stack_size_file.size() > 0)
+		os << "opt_stack_size: " << opt_stack_size_file << endl;
+	else
+		os << "opt_stack_size: " << opt_stack_size << endl;
+	os << "opt_num_chance_points: " << opt_num_chance_points << endl;
 	os << "opt_par_stack: " << opt_par_stack << endl;
 	os << "opt_obs_stack: " << opt_obs_stack << endl;
 	os << "opt_decision_variable_groups: ";
@@ -2093,6 +2277,9 @@ void PestppOptions::summary(ostream& os) const
 		os << v << ",";
 	os << endl;
 	os << "opt_risk: " << opt_risk << endl;
+	os << "opt_chance_share_dv_weight: " << opt_chance_share_dv_weight << endl;
+	os << "opt_chance_share_size_weight: " << opt_chance_share_size_weight << endl;
+	os << "opt_use_robust: " << opt_use_robust << endl;
 	os << "opt_iter_derinc_fac: " << opt_iter_derinc_fac << endl;
 	os << "opt_direction: " << opt_direction << endl;
 	os << "opt_iter_tol: " << opt_iter_tol << endl;
@@ -2114,6 +2301,7 @@ void PestppOptions::summary(ostream& os) const
 	os << "sqp_subset_size: " << sqp_subset_size << endl;
 	os << "sqp_update_hessian: " << sqp_update_hessian << endl;
 	os << "sqp_hessian_update_method: " << sqp_hessian_update_method << endl;
+	os << "sqp_bfgs_initial_scaling: " << sqp_bfgs_initial_scaling << endl;
 	os << "sqp_alpha_mults:" << endl;
 	for (auto m : sqp_alpha_mults)
 		os << "  " << m << endl;
@@ -2160,7 +2348,6 @@ void PestppOptions::summary(ostream& os) const
 	os << "mou_mutation_prob: " << mou_mutation_prob << endl;
 	os << "mou_de_f: " << mou_de_f << endl;
 	os << "mou_save_population_every: " << mou_save_population_every << endl;
-	os << "mou_pso_omega: " << mou_pso_omega << endl;
 	os << "mou_pso_inertia (IINER, FINERT, INITER): " << endl;
 	for (auto& f : mou_pso_inertia)
 	{
@@ -2194,6 +2381,8 @@ void PestppOptions::summary(ostream& os) const
 	}
 	os << "mou_simplex_mutation: " << mou_simplex_mutation << endl;
     os << "mou_use_multigen:" << mou_use_multigen << endl;
+    os << "mou_archive_stack_eval: " << mou_archive_stack_eval << endl;
+    os << "mou_cumulative_stack: " << mou_cumulative_stack << endl;
     os << "mou_shuffle_fixed_pars: " << mou_shuffle_fixed_pars << endl;
 	os << "mou_debug_dv_handling: " << mou_debug_dv_handling << endl;
 
@@ -2218,6 +2407,7 @@ void PestppOptions::summary(ostream& os) const
 	os << "ies_num_reals: " << ies_num_reals << endl;
 	os << "ies_bad_phi: " << ies_bad_phi << endl;
 	os << "ies_bad_phi_sigma: " << ies_bad_phi_sigma << endl;
+	os << "request_partial_obs_interval: " << request_partial_obs_interval << endl;
 	os << "ies_include_base: " << ies_include_base << endl;
 	os << "ies_use_empirical_prior: " << ies_use_empirical_prior << endl;
 	os << "ies_group_draws: " << ies_group_draws << endl;
@@ -2245,12 +2435,23 @@ void PestppOptions::summary(ostream& os) const
 	os << "ies_drop_conflicts: " << ies_drop_conflicts << endl;
 	os << "ies_save_rescov:" << ies_save_rescov << endl;
 	os << "ies_pdc_sigma_distance: " << ies_pdc_sigma_distance << endl;
+	os << "ies_pdc_maha: " << ies_pdc_maha << endl;
 	os << "ies_use_mda: " << ies_use_mda << endl;
 	os << "ies_mda_init_fac: " << ies_mda_init_fac << endl;
 	os << "ies_mda_dec_fac: " << ies_mda_dec_fac << endl;
 	os << "ies_localization_type: " << ies_loc_type << endl;
 	os << "ies_upgrades_in_memory: " << ies_upgrades_in_memory << endl;
 	os << "ies_ordered_binary: " << ies_ordered_binary << endl;
+	os << "ies_use_enif: " << ies_use_enif << endl;
+	os << "ies_enif_ridge: " << ies_enif_ridge << endl;
+	os << "ies_enif_resid_inflate: " << ies_enif_resid_inflate << endl;
+	os << "ies_enif_graph: " << ies_enif_graph << endl;
+	os << "ies_enif_h_lasso: " << ies_enif_h_lasso << endl;
+	os << "ies_enif_shrink: " << ies_enif_shrink << endl;
+	os << "ies_enif_current_prec: " << ies_enif_current_prec << endl;
+	os << "ies_enif_prec_file: " << ies_enif_prec_file << endl;
+	os << "ies_localizer_combine_common: " << ies_localizer_combine_common << endl;
+	os << "ies_enif_save_h: " << ies_enif_save_h << endl;
 	os << "ies_multimodal_alpha: " << ies_multimodal_alpha << endl;
 	os << "ies_multimodal_weight_exponent: " << ies_multimodal_weight_exponent << endl;
 	os << "ies_multimodal_phi_weight: " << ies_multimodal_phi_weight << endl;
@@ -2265,6 +2466,20 @@ void PestppOptions::summary(ostream& os) const
     for (auto v : ies_reinflate_factor)
         os << v << ",";
     os << endl;
+    os << "ies_reinflate_solver: " << endl;
+    for (auto v : ies_reinflate_solver)
+        os << v << ",";
+    os << endl;
+    os << "ies_reinflate_multimodal_alpha: " << endl;
+    for (auto v : ies_reinflate_multimodal_alpha)
+        os << v << ",";
+    os << endl;
+    os << "ies_reinflate_structnoise_frac: " << endl;
+    for (auto v : ies_reinflate_structnoise_frac)
+        os << v << ",";
+    os << endl;
+    os << "ies_structnoise_deweight: " << ies_structnoise_deweight << endl;
+    os << "ies_structnoise_em: " << ies_structnoise_em << endl;
     os << "ies_updatebyreals: " << ies_updatebyreals << endl;
 
     os << "ies_autoadaloc_indicator_pars: " << endl;
@@ -2301,11 +2516,11 @@ void PestppOptions::summary(ostream& os) const
 }
 
 
-void PestppOptions::set_defaults()
+void PestppOptions::set_defaults_legacy()
 {
 
-	set_svd_pack(PestppOptions::SVD_PACK::REDSVD);
-	set_super_relparmax(0.1);
+	set_svd_pack(PestppOptions::SVD_PACK::BDCSVD);
+
 	
 	set_iter_summary_flag(true);
 	set_der_forgive(true);
@@ -2314,17 +2529,6 @@ void PestppOptions::set_defaults()
 	set_random_seed(358183147);
 	set_base_lambda_vec(vector<double>{ 0.1, 1.0, 10.0, 100.0, 1000.0 });
 	set_lambda_scale_vec(vector<double>{0.75, 1.0, 1.1});
-	set_global_opt(PestppOptions::GLOBAL_OPT::NONE);
-	set_de_cr(0.6);
-	set_de_f(0.7);
-	set_de_dither_f(true);
-	set_de_npopulation(40);
-	set_de_max_gen(100);
-	set_n_iter_super(0);
-	set_n_iter_base(1000000);
-	set_super_eigthres(1.0e-6);
-	set_max_n_super(1000000);
-	set_max_super_frz_iter(20);
 	set_max_reg_iter(20);
 	set_uncert_flag(true);
 	set_glm_num_reals(0);
@@ -2333,7 +2537,9 @@ void PestppOptions::set_defaults()
 	set_glm_debug_lamb_fail(false);
 	set_glm_debug_real_fail(false);
 	set_glm_accept_mc_phi(false);
-	set_glm_rebase_super(false);
+	set_glm_irls_eps(-1.0);
+	set_glm_irls_start_iter(1);
+	set_glm_irls_max_dev(-1);
 	set_glm_iter_mc(false);
     set_glm_debug_high_2nd_iter_phi(false);
 	set_glm_hp_lambdas(false);
@@ -2362,6 +2568,9 @@ void PestppOptions::set_defaults()
 	set_opt_ext_var_groups(vector<string>());
 	set_opt_constraint_groups(vector<string>());
 	set_opt_risk(0.5);
+	set_opt_chance_share_dv_weight(0.5);
+	set_opt_chance_share_size_weight(0.0);
+	set_opt_use_robust(false);
 	set_opt_direction(1.0);
 	set_opt_iter_tol(0.001);
 	set_opt_recalc_fosm_every(1);
@@ -2369,6 +2578,8 @@ void PestppOptions::set_defaults()
 	set_opt_include_bnd_pi(true);
 	set_hotstart_resfile(string());
 	set_opt_stack_size(0);
+	set_opt_stack_size_file("");
+	set_opt_num_chance_points("");
 	set_opt_par_stack("");
 	set_opt_obs_stack("");
 	set_opt_chance_points("SINGLE");
@@ -2380,11 +2591,12 @@ void PestppOptions::set_defaults()
 	set_sqp_search_method("LINE");
 	set_sqp_solve_method("NULL");
 	set_sqp_cma_bound_handling("reject");
-	set_sqp_num_reals(-1);
+	set_sqp_num_reals(50);
 	set_sqp_num_refined_search_pts(1.0);
 	set_sqp_subset_size(-10);
 	set_sqp_update_hessian(true);
 	set_sqp_hessian_update_method("BFGS");
+	set_sqp_bfgs_initial_scaling("YY_SY");
 	set_sqp_alpha_mults(vector<double>{0.001, 0.005, 0.01, 0.1, 0.5, 1.0});
 	set_sqp_filter_tol(0.001);
 	set_sqp_working_set_tol(0.10);
@@ -2399,7 +2611,7 @@ void PestppOptions::set_defaults()
 	set_sqp_scale_down_factor(1.0);
 	set_sqp_hess_max_cond_num(1E+8);
 	set_sqp_save_cov_every(-1);
-	set_sqp_enforce_bounds(false);
+	set_sqp_enforce_bounds(true);
 	set_sqp_viol_pad(1E-4);
 	set_sqp_reset_hessian_every(-1);
 	set_sqp_use_ensemble_approx_hessian(true);
@@ -2428,7 +2640,6 @@ void PestppOptions::set_defaults()
 	set_mou_mutation_probability(-999);
 	set_mou_de_f(0.8);
 	set_mou_save_population_every(-1);
-	set_mou_pso_omega(0.7);
 	set_mou_pso_cognitive_const(vector<double>{2.0});
 	set_mou_pso_social_const(vector<double>{2.0});
 	set_mou_pso_alpha(1.0);
@@ -2437,20 +2648,17 @@ void PestppOptions::set_defaults()
 	set_mou_pso_inertia(vector<double>{0.7, 0.4, 0});
 	set_mou_pso_vmax_factor(0.8);
 	set_mou_pso_dv_bound_handling("CLAMP");
-	set_mou_outer_repo_obs_file("");
 	set_mou_max_nn_search(get_mou_population_size());
-	set_mou_hypervolume_extreme(1e+10);
-	set_mou_infill_size(100);
 	set_mou_ppd_beta(0.5);
 	set_mou_fit_epsilon(0.05);
 	set_mou_fit_gamma(0.25);
-	set_mou_resample_every(-1);
-	set_mou_resample_command("");
 	set_mou_population_schedule("");
 	set_mou_simplex_reflections(10);
 	set_mou_simplex_factors(vector<double>{0.5, 0.6, 0.7, 0.8});
     set_mou_simplex_mutation(false);
     set_mou_use_multigen(false);
+    set_mou_archive_stack_eval(false);
+    set_mou_cumulative_stack(false);
     set_mou_shuffle_fixed_pars(false);
 	set_mou_debug_dv_handling(false);
 	
@@ -2465,10 +2673,11 @@ void PestppOptions::set_defaults()
 	set_ies_subset_size(-10);
 	set_ies_reg_factor(0.0);
 	set_ies_verbose_level(1);
-	set_ies_use_prior_scaling(false);
+	set_ies_use_prior_scaling(true);
 	set_ies_num_reals(50);
 	set_ies_bad_phi(std::numeric_limits<double>::max());
 	set_ies_bad_phi_sigma(std::numeric_limits<double>::max());
+	set_request_partial_obs_interval(0.0);
 	set_ies_include_base(true);
 	set_ies_use_empirical_prior(false);
 	set_ies_group_draws(true);
@@ -2500,12 +2709,23 @@ void PestppOptions::set_defaults()
 	set_ies_drop_conflicts(false);
 	set_ies_save_rescov(false);
 	set_ies_pdc_sigma_distance(-1.0);
+	set_ies_pdc_maha(false);
 	set_ies_use_mda(false);
 	set_ies_mda_init_fac(10);
 	set_ies_mda_dec_fac(0.5);
 	set_ies_loc_type("LOCAL");
 	set_ies_upgrades_in_memory(true);
 	set_ies_ordered_binary(true);
+    set_ies_use_enif(false);
+    set_ies_enif_ridge(1.0e-6);
+    set_ies_enif_resid_inflate(true);
+    set_ies_enif_graph("");
+    set_ies_enif_h_lasso(0.0);
+    set_ies_enif_shrink(-1.0);   //automatic: per-node ridge by cross-validation
+    set_ies_enif_current_prec(false);
+    set_ies_enif_prec_file("");
+    set_ies_localizer_combine_common(false);
+    set_ies_enif_save_h(false);
     set_ies_multimodal_alpha(0.0);
     set_ies_multimodal_weight_exponent(0.0);
     set_ies_multimodal_phi_weight(0.5);
@@ -2515,6 +2735,11 @@ void PestppOptions::set_defaults()
     set_ies_phi_factors_by_real(false);
     set_ies_n_iter_reinflate(vector < int > {0});
     set_ies_reinflate_factor(vector < double > {1.0});
+    set_ies_reinflate_solver(vector<string>());
+    set_ies_reinflate_multimodal_alpha(vector<double>());
+    set_ies_reinflate_structnoise_frac(vector<double>{0.0});
+    set_ies_structnoise_deweight(false);
+    set_ies_structnoise_em(false);
     set_ies_run_realname("");
 	set_ies_reinflate_num_reals(vector<int>{0});
 	set_ies_use_phi_lambda_iters(false);
@@ -2560,7 +2785,12 @@ void PestppOptions::set_defaults()
 	set_num_tpl_ins_threads(1);	
 
 	set_panther_agent_restart_on_error(false);
+	set_panther_worker_partial_obs_command("");
+	set_panther_worker_status_file("");
+	set_panther_secret("");
+	set_reg_use_achievable_target(true);
 	set_panther_agent_no_ping_timeout_secs(-1);
+	set_panther_agent_max_failed_run_delta(0);
 	set_panther_debug_loop(false);
 	set_debug_check_par_en_consistency(false);
 	set_panther_debug_fail_freeze(false);
@@ -2568,10 +2798,46 @@ void PestppOptions::set_defaults()
     set_panther_transfer_on_finish(vector<string>{});
     set_panther_transfer_on_fail(vector<string>{});
     set_panther_timeout_milliseconds(-999);
+    set_panther_recv_timeout_secs(120);
+    set_panther_max_missed_pings(10);
     set_panther_echo_interval_milliseconds(1000);
     set_panther_persistent_workers(true);
 	set_panther_ping_interval_secs(60);
 
+}
+
+void PestppOptions::apply_tool_defaults(ToolType tool, std::ostream& f_rec)
+{
+	// the ensemble/iterative tools tolerate run failure better than GLM/PEST, so they lower
+	// max_run_fail and tighten the overdue-giveup factor unless the user set them. Previously
+	// this lived (and silently diverged) in each program main(): ies/da were correct, sqp/mou
+	// had a mixed-case OVERDUE_RESCHED_FAC key that never matched, and mou's block was
+	// commented out entirely.
+	switch (tool)
+	{
+	case ToolType::IES:
+	case ToolType::DA:
+	case ToolType::MOU:
+	case ToolType::SQP:
+		if (!is_user_set("MAX_RUN_FAIL"))
+		{
+			set_max_run_fail(1);
+			f_rec << "...resetting max_run_fail to 1" << std::endl;
+		}
+		if (!is_user_set("OVERDUE_GIVEUP_FAC"))
+		{
+			set_overdue_giveup_fac(2.0);
+			f_rec << "...resetting overdue_giveup_fac to 2.0" << std::endl;
+		}
+		if (!is_user_set("OVERDUE_RESCHED_FAC"))
+		{
+			set_overdue_reched_fac(1.15);
+			f_rec << "...resetting overdue_resched_fac to 1.15" << std::endl;
+		}
+		break;
+	default:
+		break;
+	}
 }
 
 ostream& operator<< (ostream &os, const ParameterInfo& val)
@@ -2715,10 +2981,11 @@ double ObservationInfo::get_weight(const string &obs_name) const
 
 void ObservationInfo::set_weight(const string &obs_name, double value)
 {
-	if (observations.find(obs_name) == observations.end())
+	auto obs_it = observations.find(obs_name);
+	if (obs_it == observations.end())
 		throw PestError("ObservationInfo::set_weight() error: observation\
 			    " + obs_name + " not found");
-	observations[obs_name].weight = value;
+	obs_it->second.weight = value;
 }
 
 string ObservationInfo::get_group(const string &obs_name) const
@@ -2773,6 +3040,49 @@ ostream& operator<< (ostream &os, const SVDInfo& val)
 
 PestppOptions::ARG_STATUS ControlInfo::assign_value_by_key(const string key, const string org_value, ofstream& f_rec)
 {
+	return assign_value_by_key_impl(key, org_value, f_rec, true);   // file parse: duplicate is an error
+}
+
+PestppOptions::ARG_STATUS ControlInfo::set_option(const std::string& name, const std::string& value)
+{
+	std::ostringstream discard;   // programmatic path: no rec file to warn into
+	return assign_value_by_key_impl(name, value, discard, false);
+}
+
+std::string ControlInfo::get_option(const std::string& name) const
+{
+	std::string key = upper_cp(name);
+	std::ostringstream ss;
+	if (key == "NOPTMAX") ss << noptmax;
+	else if (key == "RELPARMAX") ss << relparmax;
+	else if (key == "FACPARMAX") ss << facparmax;
+	else if (key == "FACORIG") ss << facorig;
+	else if (key == "PHIREDSTP") ss << phiredstp;
+	else if (key == "NPHISTP") ss << nphistp;
+	else if (key == "NPHINORED") ss << nphinored;
+	else if (key == "RELPARSTP") ss << relparstp;
+	else if (key == "NOPTSWITCH") ss << noptswitch;
+	else if (key == "SPLITSWH") ss << splitswh;
+	else if (key == "PHIREDSWH") ss << phiredswh;
+	else if (key == "NRELPAR") ss << nrelpar;
+	else if (key == "PESTMODE")
+	{
+		if (pestmode == PestMode::ESTIMATION) ss << "estimation";
+		else if (pestmode == PestMode::REGUL) ss << "regularization";
+		else if (pestmode == PestMode::PARETO) ss << "pareto";
+		else ss << "unknown";
+	}
+	return ss.str();
+}
+
+bool ControlInfo::is_user_set(const std::string& name) const
+{
+	return passed_args.find(upper_cp(name)) != passed_args.end();
+}
+
+PestppOptions::ARG_STATUS ControlInfo::assign_value_by_key_impl(std::string key, const string org_value, std::ostream& f_rec, bool check_duplicate)
+{
+	upper_ip(key);
 	/*enum PestMode { ESTIMATION, REGUL, PARETO, UNKNOWN };
 	double phiredswh;
 	int noptmax;
@@ -2795,11 +3105,11 @@ PestppOptions::ARG_STATUS ControlInfo::assign_value_by_key(const string key, con
                          "LASTRUN","PHIABANDON","ICOV","ICOR","IEIG","IRES","JCOSAVE","VERBOSEREC","JCOSAVEITN",
                          "REISAVEITN","PARSAVEITN","PARSAVERUN"};
 	string value = upper_cp(org_value);
-	if (passed_args.find(key) != passed_args.end())
+	if (check_duplicate && passed_args.find(key) != passed_args.end())
 		return PestppOptions::ARG_STATUS::ARG_DUPLICATE;
 	passed_args.insert(key);
 
-	if (key == "NOPTMAX") 
+	if (key == "NOPTMAX")
 		convert_ip(value, noptmax);
 	else if (key == "RELPARMAX")
 		convert_ip(value, relparmax);
@@ -2856,8 +3166,8 @@ void ControlInfo::set_defaults()
 		phiredstp(0.0), nphistp(0), nphinored(0), relparstp(0.0), nrelpar(0), noptswitch(0),
 		splitswh(0.0), pestmode(PestMode::ESTIMATION) {}*/
 
-	facparmax = 1.1;
-	relparmax = 1.0;
+	facparmax = 10.0;
+	relparmax = 10.0;
 	facorig = 0.001;
 	phiredswh = 0.1;
 	noptmax = 0;
@@ -2906,6 +3216,22 @@ PestppOptions::ARG_STATUS SVDInfo::assign_value_by_key(const string key, const s
 	return PestppOptions::ARG_STATUS::ARG_ACCEPTED;
 }
 
+unsigned int derived_random_seed(unsigned int base_seed, const std::string& stream_name)
+{
+	//FNV-1a over the stream name, then mixed with the base seed. Any deterministic mix would
+	//do; what matters is that it depends on BOTH, so one seed controls every stream and no two
+	//named streams collide.
+	unsigned int h = 2166136261u;
+	for (char c : stream_name)
+	{
+		h ^= (unsigned char)c;
+		h *= 16777619u;
+	}
+	h ^= base_seed + 0x9e3779b9u + (h << 6) + (h >> 2);
+	return h;
+}
+
+
 double draw_standard_normal(std::mt19937& rand_gen)
 {	
 	using std::sqrt;
@@ -2917,6 +3243,9 @@ double draw_standard_normal(std::mt19937& rand_gen)
 	double scale = 1.0 / (rand_gen.max() - rand_gen.min() + 1.0);
 	double v1 = (rand_gen() - rand_gen.min()) * scale;
 	double v2 = (rand_gen() - rand_gen.min()) * scale;
+	// log(0) is -inf: on a zero draw (1 in 2^32) take the next one
+	while (v1 <= 0.0)
+		v1 = (rand_gen() - rand_gen.min()) * scale;
 	
 	double r = sqrt(-2.0 * log(v1));
 	return r * sin(2.0 * pi * v2);

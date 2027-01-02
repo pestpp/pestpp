@@ -86,7 +86,7 @@ double MuPoint::f() const
  */
 double MuPoint::error_frac()
 {
-	return abs((phi_comp.meas - target_phi_meas) / target_phi_meas);
+	return abs(error_percent());
 }
 
 /**
@@ -96,7 +96,27 @@ double MuPoint::error_frac()
  */
 double MuPoint::error_percent()
 {
-	return (phi_comp.meas - target_phi_meas) / target_phi_meas;
+	// the target can legitimately be zero - a phimlim of 0 together with a fracphim of 0, or a
+	// problem whose measurement phi is already zero - and dividing by it gave inf, or nan when
+	// the measured phi was zero too.
+	//
+	// this is not only cosmetic. error_frac() is the convergence test in dynamic_weight_adj
+	// ("error_frac() <= wftol"), and it is printed to the rec file by MuPoint::print(). inf
+	// never satisfies the test, which at least fails loudly; nan compares false against
+	// everything, so it never converges AND makes MuPoint::operator< - which is abs(f()) <
+	// abs(rhs.f()) - meaningless, leaving the search to pick its fallback weight arbitrarily.
+	//
+	// a zero target with a zero phi is exact agreement, so 0. a zero target with any phi at all
+	// is infinitely far off in relative terms, so the largest finite value: it keeps the sign,
+	// never satisfies the tolerance, and every comparison downstream stays well ordered.
+	const double diff = phi_comp.meas - target_phi_meas;
+	if (target_phi_meas == 0.0)
+	{
+		if (diff == 0.0)
+			return 0.0;
+		return (diff > 0.0) ? numeric_limits<double>::max() : -numeric_limits<double>::max();
+	}
+	return diff / target_phi_meas;
 }
 
 /**
@@ -134,16 +154,17 @@ SVDSolver::SVDSolver(Pest &_pest_scenario, FileManager &_file_manager, Objective
 	OutputFileWriter &_output_file_writer,
 	PerformanceLog *_performance_log, Covariance& _parcov,std::mt19937* _rand_gen_ptr, const string &_description, bool _phiredswh_flag, 
 	bool _splitswh_flag, bool _save_next_jacobian)
-	: pest_scenario(_pest_scenario), ctl_info(&_pest_scenario.get_control_info()), svd_info(_pest_scenario.get_svd_info()), par_group_info_ptr(&_pest_scenario.get_base_group_info()),
+	: pest_scenario(_pest_scenario), ctl_info(&_pest_scenario.get_control_info()), par_group_info_ptr(&_pest_scenario.get_base_group_info()),
 	ctl_par_info_ptr(&_pest_scenario.get_ctl_parameter_info()), obs_info_ptr(&_pest_scenario.get_ctl_observation_info()), obj_func(_obj_func),
-	file_manager(_file_manager), observations_ptr(&_pest_scenario.get_ctl_observations()), par_transform(_par_transform), der_forgive(_pest_scenario.get_pestpp_options().get_der_forgive()), phiredswh_flag(_phiredswh_flag),
+	file_manager(_file_manager), observations_ptr(&_pest_scenario.get_ctl_observations()), par_transform(_par_transform), phiredswh_flag(_phiredswh_flag),
 	splitswh_flag(_splitswh_flag), save_next_jacobian(_save_next_jacobian), prior_info_ptr(_pest_scenario.get_prior_info_ptr()), jacobian(_jacobian),
 	regul_scheme_ptr(_pest_scenario.get_regul_scheme_ptr()), output_file_writer(_output_file_writer), description(_description), best_lambda(20.0),
-	performance_log(_performance_log), base_lambda_vec(_pest_scenario.get_pestpp_options().get_base_lambda_vec()), lambda_scale_vec(_pest_scenario.get_pestpp_options().get_lambda_scale_vec()),
+	performance_log(_performance_log),
 	terminate_local_iteration(false), parcov(_parcov), rand_gen_ptr(_rand_gen_ptr)
 {
 	svd_package = new SVD_REDSVD();
-	glm_normal_form = pest_scenario.get_pestpp_options().get_glm_normal_form();
+	// pest_scenario.get_pestpp_options().get_glm_normal_form() / pest_scenario.get_pestpp_options().get_der_forgive() / svd_info / base_lambda_vec / lambda_scale_vec are now
+	// read live from the options at point of use (see the getters below) instead of cached here.
 
 }
 
@@ -159,6 +180,11 @@ void SVDSolver::set_svd_package(PestppOptions::SVD_PACK _svd_pack)
 		delete svd_package;
 		svd_package = new SVD_EIGEN;
 	}
+	else if (_svd_pack == PestppOptions::BDCSVD)
+	{
+		delete svd_package;
+		svd_package = new SVD_EIGEN(1000000, 1.0e-7, true);
+	}
 	else if (_svd_pack == PestppOptions::REDSVD)
 	{
 		delete svd_package;
@@ -166,8 +192,8 @@ void SVDSolver::set_svd_package(PestppOptions::SVD_PACK _svd_pack)
 
 	}
 
-	svd_package->set_max_sing(svd_info.maxsing);
-	svd_package->set_eign_thres(svd_info.eigthresh);
+	svd_package->set_max_sing(pest_scenario.get_svd_info().maxsing);
+	svd_package->set_eign_thres(pest_scenario.get_svd_info().eigthresh);
 	svd_package->set_performance_log(performance_log);
 }
 
@@ -292,7 +318,11 @@ ModelRun SVDSolver::solve(RunManagerAbstract &run_manager, TerminationController
 				jacobian.report_errors(os);
 				os << endl;
 				os.flush();
-				if (!der_forgive) exit(0);
+				// NOTE: this used to be exit(0) - a *success* status on a derivative
+				// failure. Now a throw, so the caller decides; the executables report it
+				// as an error, which is what it always was.
+				if (!pest_scenario.get_pestpp_options().get_der_forgive())
+					throw PestError("failed parameter runs during jacobian calculation and 'der_forgive' is false");
 			}
 		}
 
@@ -406,6 +436,7 @@ ModelRun SVDSolver::solve(RunManagerAbstract &run_manager, TerminationController
 		}
 		os << endl;
 		iteration_update_and_report(os, prev_run, best_upgrade_run, termination_ctl, run_manager);
+		irls_reweight(os, best_upgrade_run, global_iter_num);
 
 		if (termination_ctl.check_last_iteration()){
 			break;
@@ -437,6 +468,35 @@ VectorXd SVDSolver::calc_residual_corrections(const Jacobian &jacobian, const Pa
 		del_residuals = VectorXd::Zero(obs_name_vec.size());
 	}
 	return del_residuals;
+}
+
+
+Eigen::VectorXd SVDSolver::jacobi_scaling(const Eigen::VectorXd& jtqj_diag, const Eigen::VectorXd& rel_sen,
+	double rel_sen_thresh, double ref_quantile, int& num_frozen)
+{
+	if (rel_sen.size() != jtqj_diag.size())
+		throw runtime_error("SVDSolver::jacobi_scaling(): diag and relative sensitivity vectors differ in length");
+	vector<double> pos_rel_sen;
+	for (int i = 0; i < rel_sen.size(); i++)
+		if ((rel_sen(i) > 0.0) && (jtqj_diag(i) > 0.0))
+			pos_rel_sen.push_back(rel_sen(i));
+	double ref_rel_sen = 0.0;
+	if (!pos_rel_sen.empty())
+	{
+		size_t k = (size_t)(ref_quantile * (pos_rel_sen.size() - 1));
+		nth_element(pos_rel_sen.begin(), pos_rel_sen.begin() + k, pos_rel_sen.end());
+		ref_rel_sen = pos_rel_sen[k];
+	}
+	Eigen::VectorXd S_diag = Eigen::VectorXd::Zero(jtqj_diag.size());
+	num_frozen = 0;
+	for (int i = 0; i < jtqj_diag.size(); i++)
+	{
+		if ((jtqj_diag(i) > 0.0) && (rel_sen(i) >= rel_sen_thresh * ref_rel_sen))
+			S_diag(i) = 1.0 / sqrt(jtqj_diag(i));
+		else
+			num_frozen++;
+	}
+	return S_diag;
 }
 
 
@@ -481,16 +541,61 @@ void SVDSolver::calc_lambda_upgrade_vec_JtQJ(const Jacobian &jacobian, const QSq
 	Eigen::VectorXd upgrade_vec;
 	stringstream info_str;
 	//PestppOptions::GLMNormalForm mar_mat = pest_scenario.get_pestpp_options().get_glm_normal_form();
-	if (glm_normal_form == PestppOptions::GLMNormalForm::DIAG)
+	if ((pest_scenario.get_pestpp_options().get_glm_normal_form() == PestppOptions::GLMNormalForm::DIAG) ||
+		(pest_scenario.get_pestpp_options().get_glm_normal_form() == PestppOptions::GLMNormalForm::JACOBI))
 	{
 		
 		Eigen::SparseMatrix<double> S;
+		VectorXd S_diag;
+		if (pest_scenario.get_pestpp_options().get_glm_normal_form() == PestppOptions::GLMNormalForm::DIAG)
 		//Compute Scaling Matrix Sii
-		performance_log->log_event("commencing to scale JtQJ matrix- first SVD...");
-		svd_package->solve_ip(JtQJ, Sigma, U, Vt, Sigma_trunc, 0.0);
-		VectorXd Sigma_inv_sqrt = Sigma.array().inverse().sqrt();
-		S = Vt.transpose() * Sigma_inv_sqrt.asDiagonal() * U.transpose();
-		VectorXd S_diag = S.diagonal();
+		{
+			performance_log->log_event("commencing to scale JtQJ matrix- first SVD...");
+			svd_package->solve_ip(JtQJ, Sigma, U, Vt, Sigma_trunc, 0.0);
+			VectorXd Sigma_inv_sqrt = Sigma.array().inverse().sqrt();
+			S = Vt.transpose() * Sigma_inv_sqrt.asDiagonal() * U.transpose();
+			S_diag = S.diagonal();
+		}
+		else
+		{
+			//Jacobi column scaling: S = diag(1/sqrt(diag(JtQJ))) computed directly.  parameters with
+			//a zero diagonal are held fixed (S = 0): a zero-sensitivity column carries no gradient, and
+			//leaving it in the solve with S = 1 let it drift at round-off (4e-7 on the ten-par fixture).
+			//parameters whose relative sensitivity is negligible this iteration are held fixed too,
+			//otherwise their huge S produces steps that overflow on back-transformation.  relative
+			//sensitivity is diag(JtQJ)_i * p_i^2 for untransformed pars and diag(JtQJ)_i for log pars
+			//(already unitless), so parameters that are only small in absolute terms because of their
+			//units are kept.  the threshold is relative to the 90th percentile of the nonzero relative
+			//sensitivities, not the maximum: a few dominant parameters can exceed the rest by orders of
+			//magnitude and would otherwise freeze most of a large parameter set.
+			performance_log->log_event("computing Jacobi scaling directly from diag(JtQJ)");
+			VectorXd jtqj_diag = JtQJ.diagonal();
+			const double rel_sen_thresh = 1.0e-6;
+			const double rel_sen_ref_quantile = 0.9;
+			const ParameterInfo &pi = pest_scenario.get_ctl_parameter_info();
+			VectorXd rel_sen(jtqj_diag.size());
+			for (int i = 0; i < jtqj_diag.size(); i++)
+			{
+				double w = 1.0;
+				const ParameterRec *prec = pi.get_parameter_rec_ptr(numeric_par_names[i]);
+				if ((prec != nullptr) && (prec->tranform_type != ParameterRec::TRAN_TYPE::LOG))
+				{
+					double p = abs(pars_nf.get_rec(numeric_par_names[i]));
+					if (p > 0.0)
+						w = p * p;
+				}
+				rel_sen(i) = jtqj_diag(i) * w;
+			}
+			int num_frozen = 0;
+			S_diag = jacobi_scaling(jtqj_diag, rel_sen, rel_sen_thresh, rel_sen_ref_quantile, num_frozen);
+			if (num_frozen > 0)
+			{
+				stringstream ss;
+				ss << "JACOBI: " << num_frozen << " parameters with zero or negligible relative sensitivity (below " << rel_sen_thresh
+					<< " x its 90th percentile) held fixed for this upgrade";
+				performance_log->log_event(ss.str());
+			}
+		}
 		MatrixXd S_tmp = S_diag.asDiagonal();
 		S = S_tmp.sparseView();
 		
@@ -500,9 +605,19 @@ void SVDSolver::calc_lambda_upgrade_vec_JtQJ(const Jacobian &jacobian, const QSq
 		performance_log->log_event("JS");
 		
 		Eigen::SparseMatrix<double> JS = jac * S;
-		performance_log->log_event("JS.transpose() * q_mat * JS + lambda * S.transpose() * S");
-		
-		JtQJ = JS.transpose() * q_mat * JS + lambda * S.transpose() * S;
+		if (pest_scenario.get_pestpp_options().get_glm_normal_form() == PestppOptions::GLMNormalForm::JACOBI)
+		{
+			//scaled Marquardt: the scaled matrix has a unit diagonal, so damp it with lambda * I.
+			performance_log->log_event("JS.transpose() * q_mat * JS + lambda * I");
+			Eigen::SparseMatrix<double> I(JS.cols(), JS.cols());
+			I.setIdentity();
+			JtQJ = JS.transpose() * q_mat * JS + lambda * I;
+		}
+		else
+		{
+			performance_log->log_event("JS.transpose() * q_mat * JS + lambda * S.transpose() * S");
+			JtQJ = JS.transpose() * q_mat * JS + lambda * S.transpose() * S;
+		}
 		
 		info_str.str("");
 		info_str << "S info: " << "rows = " << S.rows() << ": cols = " << S.cols() << ": size = " << S.size() << ": nonzeros = " << S.nonZeros();
@@ -528,20 +643,43 @@ void SVDSolver::calc_lambda_upgrade_vec_JtQJ(const Jacobian &jacobian, const QSq
 		performance_log->log_event(info_str.str());
 		
 		upgrade_vec = S * (Vt.transpose() * (Sigma_inv.asDiagonal() * (U.transpose() * ((jac * S).transpose()* (q_mat  * (corrected_residuals))))));
+		if (pest_scenario.get_pestpp_options().get_glm_normal_form() == PestppOptions::GLMNormalForm::JACOBI)
+		{
+			//weakly sensitive log-transformed pars can get scaled steps of hundreds of decades, which
+			//overflow when back-transformed before the change limits are applied. shrink the whole
+			//vector (direction preserved) so no log par moves more than max_log_step decades; the
+			//usual change limits then act as for the other normal forms.
+			const double max_log_step = 10.0;
+			const ParameterInfo &pi = pest_scenario.get_ctl_parameter_info();
+			double max_abs_log_step = 0.0;
+			for (int i = 0; i < upgrade_vec.size(); i++)
+			{
+				const ParameterRec *prec = pi.get_parameter_rec_ptr(numeric_par_names[i]);
+				if ((prec != nullptr) && (prec->tranform_type == ParameterRec::TRAN_TYPE::LOG))
+					max_abs_log_step = max(max_abs_log_step, abs(upgrade_vec(i)));
+			}
+			if (max_abs_log_step > max_log_step)
+			{
+				stringstream ss;
+				ss << "JACOBI: largest log-parameter step " << max_abs_log_step << " decades, scaling upgrade vector by " << max_log_step / max_abs_log_step;
+				performance_log->log_event(ss.str());
+				upgrade_vec *= max_log_step / max_abs_log_step;
+			}
+		}
 		
 	}
-	else if ((glm_normal_form == PestppOptions::GLMNormalForm::IDENT) ||
-		(glm_normal_form == PestppOptions::GLMNormalForm::PRIOR))
+	else if ((pest_scenario.get_pestpp_options().get_glm_normal_form() == PestppOptions::GLMNormalForm::IDENT) ||
+		(pest_scenario.get_pestpp_options().get_glm_normal_form() == PestppOptions::GLMNormalForm::PRIOR))
 	{
 		JtQJ = jac.transpose() * q_mat * jac;
 		Eigen::VectorXd innovation = jac.transpose() * (q_mat * corrected_residuals);
 		
-		if (glm_normal_form == PestppOptions::GLMNormalForm::IDENT)
+		if (pest_scenario.get_pestpp_options().get_glm_normal_form() == PestppOptions::GLMNormalForm::IDENT)
 		{
 			//nothing to do here
 		}
 		
-		else if (glm_normal_form == PestppOptions::GLMNormalForm::PRIOR)
+		else if (pest_scenario.get_pestpp_options().get_glm_normal_form() == PestppOptions::GLMNormalForm::PRIOR)
 		{
 			
 			//work up the inverse prior par cov
@@ -549,8 +687,9 @@ void SVDSolver::calc_lambda_upgrade_vec_JtQJ(const Jacobian &jacobian, const QSq
 			prior_inv.inv_ip();
 			
 			
-			//form the regularized normal matrix
-			Eigen::MatrixXd lamb = (Eigen::MatrixXd::Ones(JtQJ.rows(), JtQJ.cols()) * (lambda + 1.0));
+			//form the regularized normal matrix: JtQJ + Cp^-1 + lambda I.  lambda goes on the
+			//diagonal only (it was a matrix of ones times lambda+1, which coupled every par)
+			Eigen::MatrixXd lamb = (Eigen::MatrixXd::Identity(JtQJ.rows(), JtQJ.cols()) * lambda);
 			
 			lamb = lamb + prior_inv.e_ptr()->toDense();
 			for (int i = 0; i < numeric_par_names.size(); i++)
@@ -568,14 +707,17 @@ void SVDSolver::calc_lambda_upgrade_vec_JtQJ(const Jacobian &jacobian, const QSq
 			Parameters initial_numeric_pars = par_transform.ctl2numeric_cp(pest_scenario.get_ctl_parameters());
 			Eigen::VectorXd reg_innovation = *prior_inv.e_ptr() * (base_numeric_pars.get_data_eigen_vec(numeric_par_names) -
 				initial_numeric_pars.get_data_eigen_vec(numeric_par_names));
-			innovation = innovation + reg_innovation;
+			//the prior pulls p back toward p0, so its term is taken away: JtQr - Cp^-1 (p - p0)
+			innovation = innovation - reg_innovation;
 		}
 
 		performance_log->log_event("commencing SVD factorization - using identity lambda scaling");
 		svd_package->solve_ip(JtQJ, Sigma, U, Vt, Sigma_trunc);
 		performance_log->log_event("SVD factorization complete");
-		//Only add lambda to singular values above the threshhold
-		Sigma = Sigma.array() + (Sigma.cwiseProduct(Sigma).array() * lambda).sqrt();
+		//Only add lambda to singular values above the threshhold.  the prior form already has
+		//lambda in its normal matrix, so it is not added again here
+		if (pest_scenario.get_pestpp_options().get_glm_normal_form() == PestppOptions::GLMNormalForm::IDENT)
+			Sigma = Sigma.array() + lambda;
 		output_file_writer.write_svd(Sigma, Vt, lambda, prev_frozen_active_ctl_pars, Sigma_trunc);
 		VectorXd Sigma_inv = Sigma.array().inverse();
 
@@ -593,7 +735,7 @@ void SVDSolver::calc_lambda_upgrade_vec_JtQJ(const Jacobian &jacobian, const QSq
 		upgrade_vec = Vt.transpose() * (Sigma_inv.asDiagonal() * (U.transpose() * innovation));
 
 	}
-	else if (glm_normal_form == PestppOptions::GLMNormalForm::HP)
+	else if (pest_scenario.get_pestpp_options().get_glm_normal_form() == PestppOptions::GLMNormalForm::HP)
 	{
 		performance_log->log_event("commencing HP-style scaling (PEST_HP logic) with robust guards");
 
@@ -773,7 +915,7 @@ void SVDSolver::calc_upgrade_vec(double i_lambda, Parameters &prev_frozen_active
 		file_manager.rec_ofstream() << ss.str() << endl;
 	}
 	upgrade_active_ctl_pars = notfrozen_upgrade_active_ctl_pars;
-	for (auto p : prev_frozen_active_ctl_pars)
+	for (const auto& p : prev_frozen_active_ctl_pars)
 		upgrade_active_ctl_pars[p.first] = p.second;
 
 	performance_log->log_event("checking for denormal floating point values");
@@ -1074,9 +1216,68 @@ ModelRun SVDSolver::iteration_reuse_jac(RunManagerAbstract &run_manager, Termina
  *
  * @return Description.
  */
+/** See the declaration. The setup below is lifted from iteration_upgrd()'s prologue so the two
+ *  agree on what a candidate for a lambda means - same weight matrix, same residual sign, same
+ *  frozen set, same limits. */
+Parameters SVDSolver::compute_upgrade(double lambda, ModelRun& base_run, Pest::LimitType& limit_type)
+{
+	// non-zero-weight observations, then the prior-information equations - the order the
+	// residual vector and the weight matrix are both built against
+	vector<string> obs_names_vec;
+	for (const auto& o : base_run.get_obs_template().get_keys())
+		if (base_run.get_obj_func_ptr()->get_obs_info_ptr()->get_weight(o) > 0.0)
+			obs_names_vec.push_back(o);
+	{
+		vector<string> prior_info_names = prior_info_ptr->get_keys();
+		obs_names_vec.insert(obs_names_vec.end(), prior_info_names.begin(), prior_info_names.end());
+	}
+
+	// parameters whose jacobian column could not be computed start out frozen - there is no
+	// derivative to move them along
+	auto& failed_jac_pars_names = jacobian.get_failed_parameter_names();
+	Parameters frozen_active_ctl_pars = base_run.get_ctl_pars().get_subset(
+		failed_jac_pars_names.begin(), failed_jac_pars_names.end());
+
+	QSqrtMatrix Q_sqrt(obs_info_ptr, prior_info_ptr);
+	VectorXd residuals_vec = -1.0 * stlvec_2_eigenvec(base_run.get_residuals_vec(obs_names_vec));
+	Parameters base_run_active_ctl_par = par_transform.ctl2active_ctl_cp(base_run.get_ctl_pars());
+
+	// grow the frozen set the way the solver does before it trusts a lambda: parameters that
+	// this step would push past a bound are held rather than allowed to leave the feasible box
+	Parameters tmp_new_par;
+	test_upgrade_to_find_freeze_pars(lambda, frozen_active_ctl_pars, Q_sqrt, *regul_scheme_ptr,
+		residuals_vec, obs_names_vec, base_run_active_ctl_par, tmp_new_par);
+
+	Parameters upgrade_active_ctl_pars;
+	calc_upgrade_vec(lambda, frozen_active_ctl_pars, Q_sqrt, *regul_scheme_ptr, residuals_vec,
+		obs_names_vec, base_run_active_ctl_par, upgrade_active_ctl_pars, limit_type);
+
+	// hand back CTL space: active-ctl omits the frozen and fixed parameters, so a caller
+	// diffing it against par_vector() would see holes that are not really holes
+	Parameters upgrade_ctl_pars = base_run.get_ctl_pars();
+	par_transform.active_ctl2ctl_ip(upgrade_active_ctl_pars);
+	for (const auto& p : upgrade_active_ctl_pars)
+		upgrade_ctl_pars.update_rec(p.first, p.second);
+	return upgrade_ctl_pars;
+}
+
 bool SVDSolver::iteration_jac(RunManagerAbstract &run_manager, TerminationController &termination_ctl, ModelRun &base_run, bool calc_init_obs, bool restart_runs)
 {
-	ostream &os = file_manager.rec_ofstream();
+	// the in-tree composition of the three stages below - see jacobian_prepare()
+	jacobian_prepare(run_manager, base_run, calc_init_obs, restart_runs);
+	jacobian_run(run_manager);
+	return jacobian_process(run_manager, termination_ctl, base_run);
+}
+
+/** Build the Jacobian runs and QUEUE them with the run manager, without running them.
+ *
+ * Returns how many runs are outstanding. Split out of iteration_jac() so a caller can own the
+ * Jacobian batch the way the API already owns the ensemble batches: queue, run it however it
+ * likes - a different run manager, a subset, its own scheduling - then harvest. The in-tree
+ * loop composes the same three calls in the same order, so there is one code path, not two.
+ */
+int SVDSolver::jacobian_prepare(RunManagerAbstract &run_manager, ModelRun &base_run, bool calc_init_obs, bool restart_runs)
+{
 	ostream &fout_restart = file_manager.get_ofstream("rst");
 	set<string> out_ofbound_pars;
 	vector<string> numeric_parname_vec = par_transform.ctl2numeric_cp(base_run.get_ctl_pars()).get_keys();
@@ -1113,9 +1314,21 @@ bool SVDSolver::iteration_jac(RunManagerAbstract &run_manager, TerminationContro
 	    cout << endl;
     }
     RestartController::write_jac_runs_built(fout_restart);
+	return run_manager.get_nruns();
+}
 
+/** Run the queued Jacobian batch. The in-tree composition; a caller owning run management can
+ *  drive the run manager itself instead and go straight to jacobian_process(). */
+void SVDSolver::jacobian_run(RunManagerAbstract &run_manager)
+{
 	performance_log->log_event("jacobian parameter sets built, commencing model runs");
 	jacobian.make_runs(run_manager);
+}
+
+/** Harvest the completed runs into the Jacobian, write the jco and sen output, and bring the
+ *  base run up to date with what the model actually returned. */
+bool SVDSolver::jacobian_process(RunManagerAbstract &run_manager, TerminationController &termination_ctl, ModelRun &base_run)
+{
 	performance_log->log_event("jacobian runs complete, processing runs");
 	jacobian.process_runs(par_transform,
 		*par_group_info_ptr, run_manager, *prior_info_ptr, splitswh_flag,
@@ -1162,6 +1375,10 @@ bool SVDSolver::iteration_jac(RunManagerAbstract &run_manager, TerminationContro
  */
 ModelRun SVDSolver::iteration_upgrd(RunManagerAbstract &run_manager, TerminationController &termination_ctl, ModelRun &base_run, bool restart_runs)
 {
+	// per-call copy read live from the options; the HP-lambda path below rewrites/resizes it,
+	// so scoping it here (was a member) means each iteration starts fresh from the options
+	// instead of the previous iteration's destructively-resized leftovers.
+	std::vector<double> lambda_scale_vec = pest_scenario.get_pestpp_options().get_lambda_scale_vec();
 	ostream &os = file_manager.rec_ofstream();
 	ostream &fout_restart = file_manager.get_ofstream("rst");
 	int num_success_calc = 0;
@@ -1180,6 +1397,17 @@ ModelRun SVDSolver::iteration_upgrd(RunManagerAbstract &run_manager, Termination
 			}
 			par_transform.model2ctl_ip(tmp_pars);
 			base_run.update_ctl(tmp_pars, tmp_obs);
+		}
+		// the rnu file holds the base run (id 0), the lambda runs, then any glm_iter_mc
+		// realisation runs.  only the lambda runs have a frozen parameter set in the fpr file
+		num_lamb_runs = 1;
+		{
+			ifstream& fin = file_manager.open_ifile_ext("fpr");
+			string line;
+			while (getline(fin, line))
+				if (line.find("frozen_parameter_set_end") == 0)
+					++num_lamb_runs;
+			file_manager.close_file("fpr");
 		}
 	}
 	else
@@ -1399,32 +1627,45 @@ ModelRun SVDSolver::iteration_upgrd(RunManagerAbstract &run_manager, Termination
 				if (panther_manager) 
 				{
 					std::map<std::string, int> stats = panther_manager->get_agent_stats();
-					lmrun = stats["total"];
+					lmrun = stats["total"] - 1; // we subtract off one to account for the base run that also gets run during the Jacobian
 					panther_message.str("");
 					panther_message << "Number of connected agents to be used for lambda upgrades: " << lmrun;
 					performance_log->log_event(panther_message.str());
 					std::cout << "Number of connected agents to be used for lambda upgrades: " << lmrun << std::endl;
 					fout_rec << "Number of connected agents to be used for lambda upgrade: " << lmrun << endl;
 
-					int current_product = lambda_vec.size() * lambda_scale_vec.size();
+					// each lambda gets the normal run plus one run per scale that isn't 1.0
+					std::sort(lambda_scale_vec.begin(), lambda_scale_vec.end());
+					size_t runs_per_lambda = 1;
+					for (double s : lambda_scale_vec)
+						if (s != 1.0)
+							runs_per_lambda++;
+					int current_product = lambda_vec.size() * runs_per_lambda;
 
 					// Loop until the product is less than or equal to lmrun
 					while (current_product > lmrun) {
 						// Decide whether to remove from lambda_vec or lambda_scale_vec
 						// A simple heuristic is to remove from the larger vector to balance them
-						if (lambda_vec.size() > lambda_scale_vec.size()) 
+						if ((lambda_vec.size() > runs_per_lambda || runs_per_lambda == 1) && lambda_vec.size() > 1)
 						{
 							lambda_vec.pop_back(); // Remove the largest lambda
 						} 
-						else 
+						else if (runs_per_lambda > 1)
 						{
-							lambda_scale_vec.pop_back(); // Remove the largest scale
+							// Remove the largest scale, but keep 1.0 since the normal run always happens
+							if (lambda_scale_vec.back() == 1.0)
+								lambda_scale_vec.erase(lambda_scale_vec.end() - 2);
+							else
+								lambda_scale_vec.pop_back();
+							runs_per_lambda--;
 						}
-						current_product = lambda_vec.size() * lambda_scale_vec.size();
+						else
+							break;
+						current_product = lambda_vec.size() * runs_per_lambda;
 					}
 
-					// Now, add lambdas if the product is still too small
-					while (current_product < lmrun) {
+					// Now, add lambdas while the runs for another lambda still fit
+					while (current_product + static_cast<int>(runs_per_lambda) <= lmrun) {
 						// Add a new lambda value.
 						double lowest_lambda = lambda_vec.front();
 						double highest_lambda = lambda_vec.back();
@@ -1441,9 +1682,15 @@ ModelRun SVDSolver::iteration_upgrd(RunManagerAbstract &run_manager, Termination
 						// Keep lambda_vec sorted after adding
 						std::sort(lambda_vec.begin(), lambda_vec.end());
 
-						current_product = lambda_vec.size() * lambda_scale_vec.size();
-						}
+						current_product = lambda_vec.size() * runs_per_lambda;
+					}
+					// set the new lambda vector and lambda scale vector back to the base scenario
+					std::sort(lambda_vec.begin(), lambda_vec.end());
+					std::sort(lambda_scale_vec.begin(), lambda_scale_vec.end());
+					pest_scenario.get_pestpp_options_ptr()->set_base_lambda_vec(lambda_vec);
+					pest_scenario.get_pestpp_options_ptr()->set_lambda_scale_vec(lambda_scale_vec);
 					} 
+					
 					else 
 					{ // otherwise stick with our default
 						panther_message.str("");
@@ -1464,6 +1711,7 @@ ModelRun SVDSolver::iteration_upgrd(RunManagerAbstract &run_manager, Termination
 		ofstream &fout_frz = file_manager.open_ofile_ext("fpr");
 		frozen_active_ctl_pars.insert(failed_jac_pars.begin(), failed_jac_pars.end());
 		
+		Parameters base_numeric_pars = par_transform.model2numeric_cp(base_model_pars);
 		for (double i_lambda : lambda_vec)
 		{
 			prf_message.str("");
@@ -1501,15 +1749,16 @@ ModelRun SVDSolver::iteration_upgrd(RunManagerAbstract &run_manager, Termination
 			num_success_calc++;
 			performance_log->log_event("transforming upgrade pars to model pars");
 			Parameters new_par_model = par_transform.active_ctl2model_cp(new_pars);
+			clamp_model_pars_to_bounds(new_par_model);
 			performance_log->log_event("writing upgrade vector to csv file");
 			output_file_writer.write_upgrade(termination_ctl.get_iteration_number(), 0, i_lambda, 1.0, new_pars);
 			int run_id = run_manager.add_run(new_par_model, "normal", i_lambda);
 			num_lamb_runs++;
-			save_frozen_pars(fout_frz, frozen_active_ctl_pars, run_id);
+			save_frozen_pars(fout_frz, lam_frozen_active_ctl_pars, run_id);
 
 			//Add Scaled Upgrade Vectors
+            vector<string> frozen_par_names = lam_frozen_active_ctl_pars.get_keys();
             Parameters new_numeric_pars = par_transform.model2numeric_cp(new_par_model);
-            Parameters base_numeric_pars = par_transform.model2numeric_cp(base_model_pars);
             Parameters del_numeric_pars = new_numeric_pars - base_numeric_pars;
             
             for (double i_scale : lambda_scale_vec)
@@ -1520,29 +1769,45 @@ ModelRun SVDSolver::iteration_upgrd(RunManagerAbstract &run_manager, Termination
                 
                 Parameters scaled_active_ctl_pars = par_transform.numeric2active_ctl_cp(scaled_pars);
 
-                // Take frozen parameters OUT of the active control parameters
+                // Take frozen parameters OUT of the active control parameters. The frozen set is applied to
+                // the run's parameters when its results are read back, so it must hold what was actually run.
+                // At scales < 1 a frozen par that moved lands between its base and frozen values, inside its
+                // bounds, so it is unfrozen: it keeps its scaled value and is dropped from this run's frozen set
+                Parameters scaled_frozen_active_ctl_pars = lam_frozen_active_ctl_pars;
                 vector<string> erased_frozen_pars;
-                for (const auto& frozen_par_name : lam_frozen_active_ctl_pars.get_keys())
+                for (const auto& frozen_par_name : frozen_par_names)
                 {
-                    if (scaled_active_ctl_pars.find(frozen_par_name) != scaled_active_ctl_pars.end())
+                    if (scaled_active_ctl_pars.find(frozen_par_name) == scaled_active_ctl_pars.end())
+                        continue;
+                    if ((i_scale < 1.0) && (lam_frozen_active_ctl_pars.get_rec(frozen_par_name) !=
+                        base_run_active_ctl_par.get_rec(frozen_par_name)))
                     {
-                        scaled_active_ctl_pars.erase(frozen_par_name);
-                        erased_frozen_pars.push_back(frozen_par_name);
+                        scaled_frozen_active_ctl_pars.erase(frozen_par_name);
+                        continue;
                     }
+                    scaled_active_ctl_pars.erase(frozen_par_name);
+                    erased_frozen_pars.push_back(frozen_par_name);
                 }
 
-                // Enforce limits strictly on the parameters that are still in the collection
-                pest_scenario.enforce_par_limits(performance_log, scaled_active_ctl_pars, base_run_active_ctl_par, true, true);
-
-                // Put the frozen parameters back IN with their exact base values using insert()
-                for (const auto& frozen_par_name : erased_frozen_pars)
+                // scales < 1 fall between the base pars and the already limited upgrade, so they can't
+                // violate limits and need no enforcement
+                if (i_scale > 1.0)
                 {
-                    double base_val = base_run_active_ctl_par.get_rec(frozen_par_name);
-                    scaled_active_ctl_pars.insert(frozen_par_name, base_val);
+                    // Enforce change limits on the parameters that are still in the collection; bounds are
+                    // clamped per parameter rather than shrinking the whole vector, unless tied bounds are
+                    // enforced since the final clamp in enforce_par_limits() doesn't reach tied pars
+                    pest_scenario.enforce_par_limits(performance_log, scaled_active_ctl_pars, base_run_active_ctl_par, true,
+                        pest_scenario.get_pestpp_options().get_enforce_tied_bounds());
                 }
+
+                // Put the frozen parameters back IN at their frozen values, which is what the frozen set records:
+                // scaling past them would push them out of bounds, and pars that didn't move stay where they were
+                for (const auto& frozen_par_name : erased_frozen_pars)
+                    scaled_active_ctl_pars.insert(frozen_par_name, lam_frozen_active_ctl_pars.get_rec(frozen_par_name));
                 // --------------------------------------------------
 
                 scaled_pars = par_transform.active_ctl2model_cp(scaled_active_ctl_pars);
+                clamp_model_pars_to_bounds(scaled_pars);
                 
                 //now flip back to all ctl pars not just active...
                 // scaled_ctl_pars = par_transform.numeric2ctl_cp(scaled_pars);
@@ -1556,7 +1821,7 @@ ModelRun SVDSolver::iteration_upgrd(RunManagerAbstract &run_manager, Termination
                 num_lamb_runs++;
                 fout_rec << "   ...calculating scaled lambda vector-scale factor: " << i_lambda << ", " << i_scale << endl;
                 
-                save_frozen_pars(fout_frz, lam_frozen_active_ctl_pars, run_id);
+                save_frozen_pars(fout_frz, scaled_frozen_active_ctl_pars, run_id);
             }
 
 			////Try to extend the previous upgrade vector
@@ -1583,7 +1848,7 @@ ModelRun SVDSolver::iteration_upgrd(RunManagerAbstract &run_manager, Termination
     Mat j;
     LinearAnalysis la(j, pest_scenario, file_manager, *performance_log, parcov, rand_gen_ptr);
 
-	pair<ParameterEnsemble, map<int, int>> fosm_real_info;
+	pair<ParameterEnsemble, map<string, int>> fosm_real_info;
 
 	if (pest_scenario.get_pestpp_options().get_uncert_flag())
 	{
@@ -1661,7 +1926,10 @@ ModelRun SVDSolver::iteration_upgrd(RunManagerAbstract &run_manager, Termination
 			double magnitude = Transformable::l2_norm(base_run_active_ctl_par_tmp, tmp_pars);
 			streamsize n_prec = os.precision(2);
 			os << "    Lambda = ";
-			os << setiosflags(ios::fixed) << setw(8) << i_lambda;
+			// general format with 6 significant digits: fixed with 2 decimals wrote every
+			// lambda below 0.005 as 0.00
+			os.unsetf(ios_base::floatfield);
+			os << std::setprecision(6) << setw(8) << i_lambda << std::setprecision(2);
 			os << "; Type: " << setw(12) << lambda_type;
 			os << "; length = " << std::scientific << magnitude;
 			os << setiosflags(ios::fixed);
@@ -1684,7 +1952,8 @@ ModelRun SVDSolver::iteration_upgrd(RunManagerAbstract &run_manager, Termination
 		{
 			streamsize n_prec = os.precision(2);
 			os << "      Marquardt Lambda = ";
-			os << setiosflags(ios::fixed) << setw(4) << i_lambda;
+			os.unsetf(ios_base::floatfield);
+			os << std::setprecision(6) << setw(4) << i_lambda;
 			os << "; length = " << "NA";
 			os.precision(n_prec);
 			os.unsetf(ios_base::floatfield); // reset all flags to default
@@ -1703,7 +1972,7 @@ ModelRun SVDSolver::iteration_upgrd(RunManagerAbstract &run_manager, Termination
 			Eigen::VectorXd par_vals;
 			vector<string> pe_names = fosm_real_info.first.get_var_names();
 			vector<string> oe_names = fosm_obs_info.first.get_var_names();
-			for (auto info : fosm_obs_info.second)
+			for (const auto& info : fosm_obs_info.second)
 			{
 				
 				if (info.second < best_upgrade_run.get_phi(*regul_scheme_ptr))
@@ -1751,8 +2020,7 @@ ModelRun SVDSolver::iteration_upgrd(RunManagerAbstract &run_manager, Termination
 	// them is not an improvement - it is the tool ignoring an instruction. It is also actively
 	// broken for a single value: with one lambda, first == last == best, so the "best is at
 	// the top edge" branch always fires and replaces it with 10x, compounding every iteration.
-	set<string> passed = pest_scenario.get_pestpp_options().get_passed_args();
-	bool user_set_lambdas = passed.find("LAMBDAS") != passed.end();
+	bool user_set_lambdas = pest_scenario.get_pestpp_options().is_user_set("LAMBDAS");
 	if ((pest_scenario.get_pestpp_options().get_glm_hp_lambdas() == false) && (user_set_lambdas))
 	{
 		file_manager.rec_ofstream() << "Not adjusting lambda_vec: 'lambdas' was supplied in the "
@@ -2065,6 +2333,44 @@ void SVDSolver::iteration_update_and_report(ostream &os, const ModelRun &base_ru
 	termination_ctl.process_iteration(upgrade.get_phi_comp(DynamicRegularization::get_unit_reg_instance()), max_rel_change);
 }
 
+void SVDSolver::irls_reweight(ostream &os, const ModelRun &run, int global_iter_num)
+{
+	//l1 (irls) regularization: once the iteration is accepted, reset every regularization
+	//prior info weight from its own residual at the accepted parameters.  this sits underneath
+	//the weight factor search - irls sets the relative weights between equations, the search
+	//still scales them all together at the start of the next iteration.  Q_sqrt and the phi
+	//calcs read the weights straight off the prior info recs each time they are built, so
+	//nothing else needs to be told.  the "final phi" report just above still used the old
+	//weights, so the regul phi before/after here is the jump the next iteration starts from.
+	double eps = pest_scenario.get_pestpp_options().get_glm_irls_eps();
+	if (eps <= 0.0)
+		return;
+	if (global_iter_num < pest_scenario.get_pestpp_options().get_glm_irls_start_iter())
+		return;
+	PhiComponets phi_before = obj_func->get_phi_comp(run.get_obs(), run.get_ctl_pars(), *regul_scheme_ptr);
+	int max_dev = pest_scenario.get_pestpp_options().get_glm_irls_max_dev();
+	PriorInformation::IrlsStats stats = pest_scenario.get_prior_info_ptr()->irls_reweight(run.get_ctl_pars(), eps, irls_w0, max_dev);
+	PhiComponets phi_after = obj_func->get_phi_comp(run.get_obs(), run.get_ctl_pars(), *regul_scheme_ptr);
+	//the rec stream is left at 2 digits by the jacobian stats above, which turns the factors into "2e+01"
+	streamsize n_prec = os.precision(6);
+	os << endl << "  ---  IRLS (L1) prior information reweighting after iteration " << global_iter_num << "  ---" << endl;
+	if (max_dev >= 0)
+	{
+		os << "    deviations allowed (glm_irls_max_dev)          : " << max_dev << endl;
+		os << "    residual floor eps solved for that cap         : " << stats.eps << "  (minimum " << eps << ")" << endl;
+	}
+	else
+		os << "    residual floor eps                             : " << eps << endl;
+	os << "    prior information equations reweighted         : " << stats.n << endl;
+	os << "    equations with |residual| above eps (active)   : " << stats.n_active << endl;
+	os << "    equations with |residual| below eps (at floor) : " << stats.n_floor << endl;
+	os << "    reweight factor w/w0 min / median / max        : " << stats.fmin << " / " << stats.fmed << " / " << stats.fmax << endl;
+	os << "    regularization phi before / after reweighting  : " << phi_before.regul << " / " << phi_after.regul << endl << endl;
+	os.precision(n_prec);
+	cout << "  irls reweighting: " << stats.n << " prior info equations, " << stats.n_active << " active, " << stats.n_floor << " at floor, eps " << stats.eps << ", regul phi "
+		<< phi_before.regul << " -> " << phi_after.regul << endl;
+}
+
 /**
  * @brief Par heading out bnd.
  *
@@ -2075,6 +2381,40 @@ void SVDSolver::iteration_update_and_report(ostream &os, const ModelRun &base_ru
  *
  * @return Description.
  */
+int SVDSolver::clamp_model_pars_to_bounds(Parameters &model_pars)
+{
+	// last check before a run is added: clamp any par that ended up out of bounds (usually just round-off).
+	// tied pars can't be clamped on their own since they're recomputed from their parent, so just warn
+	Parameters ctl_pars = par_transform.model2ctl_cp(model_pars);
+	int num_clamped = 0;
+	stringstream ss;
+	for (auto &p : ctl_pars)
+	{
+		const ParameterRec *p_rec = ctl_par_info_ptr->get_parameter_rec_ptr(p.first);
+		if ((p.second >= p_rec->lbnd) && (p.second <= p_rec->ubnd))
+			continue;
+		if (p_rec->tranform_type == ParameterRec::TRAN_TYPE::TIED)
+		{
+			ss.str("");
+			ss << "WARNING: tied parameter " << p.first << " is out of bounds in upgrade run: " << p.second
+				<< " (bounds " << p_rec->lbnd << ", " << p_rec->ubnd << ")";
+			file_manager.rec_ofstream() << ss.str() << endl;
+			performance_log->log_event(ss.str());
+			continue;
+		}
+		p.second = (p.second < p_rec->lbnd) ? p_rec->lbnd : p_rec->ubnd;
+		num_clamped++;
+	}
+	if (num_clamped > 0)
+	{
+		ss.str("");
+		ss << "clamped " << num_clamped << " out of bounds parameters before adding upgrade run";
+		performance_log->log_event(ss.str());
+		model_pars = par_transform.ctl2model_cp(ctl_pars);
+	}
+	return num_clamped;
+}
+
 bool SVDSolver::par_heading_out_bnd(double p_org, double p_new, double lower_bnd, double upper_bnd)
 {
 	/*bool out_of_bnd = false;
@@ -2087,11 +2427,11 @@ bool SVDSolver::par_heading_out_bnd(double p_org, double p_new, double lower_bnd
 
 	int out_of_bnd = 0;
 	double tolerance = 1.0e-7;
-	if (((1.0 + tolerance) * p_org >= upper_bnd) && (p_new >= p_org))
+	if ((p_org >= upper_bnd - tolerance * abs(upper_bnd)) && (p_new >= p_org))
 	{
 		out_of_bnd = 1;
 	}
-	else if (((1.0 - tolerance) * p_org) <= lower_bnd && (p_new <= p_org)){
+	else if ((p_org <= lower_bnd + tolerance * abs(lower_bnd)) && (p_new <= p_org)){
 		out_of_bnd = 2;
 	}
 	return out_of_bnd;
@@ -2101,7 +2441,6 @@ int SVDSolver::check_bnd_par(Parameters &new_freeze_active_ctl_pars, const Param
     const Parameters &upgrade_active_ctl_pars, const Parameters &del_grad_active_ctl_pars,
     bool include_bound, bool clamp)
 {
-    double tolerance = 1.0e-3;
     int num_upgrade_out_grad_in = 0;
     double p_org;
     double p_new;
@@ -2114,8 +2453,11 @@ int SVDSolver::check_bnd_par(Parameters &new_freeze_active_ctl_pars, const Param
     auto enforce_and_freeze = [&](const string* n_ptr, double val) {
         Parameters single_par;
         single_par.insert(*n_ptr, val);
+        // only pass the current value of this par so enforce_par_limits doesn't copy the full par set each call
+        Parameters single_current_par;
+        single_current_par.insert(*n_ptr, current_active_ctl_pars.get_rec(*n_ptr));
         
-        pest_scenario.enforce_par_limits(performance_log, single_par, current_active_ctl_pars, true, true);
+        pest_scenario.enforce_par_limits(performance_log, single_par, single_current_par, true, true);
         
         new_freeze_active_ctl_pars.insert(*n_ptr, single_par.get_rec(*n_ptr));
     };
@@ -2146,14 +2488,14 @@ int SVDSolver::check_bnd_par(Parameters &new_freeze_active_ctl_pars, const Param
                 continue;
             
             //if ((include_bound) && ((1.0 + tolerance) * p_new >= upper_bnd) && (abs(p_new - upper_bnd) <= tolerance) && (clamp))
-			if ((include_bound) && ((1.0 + tolerance) * p_new >= upper_bnd) && (p_new != upper_bnd) && (clamp))
+			if ((include_bound) && (p_new > upper_bnd) && (clamp))
                 enforce_and_freeze(name_ptr, upper_bnd);
-			else if ((include_bound) && ((1.0 + tolerance) * p_new >= upper_bnd))
+			else if ((include_bound) && (p_new >= upper_bnd))
 				just_freeze(name_ptr, upper_bnd);
 			//else if ((include_bound) && ((1.0 + tolerance) * p_new >= upper_bnd) && (abs(p_new - lower_bnd) <= tolerance) && (clamp))
-            else if ((include_bound) && ((1.0 - tolerance) * p_new <= lower_bnd) && (p_new != lower_bnd) && (clamp))
+            else if ((include_bound) && (p_new < lower_bnd) && (clamp))
                 enforce_and_freeze(name_ptr, lower_bnd);
-			else if ((include_bound) && ((1.0 + tolerance) * p_new <= lower_bnd))
+			else if ((include_bound) && (p_new <= lower_bnd))
 				just_freeze(name_ptr, lower_bnd);
             else
             {
@@ -2181,12 +2523,13 @@ int SVDSolver::check_bnd_par(Parameters &new_freeze_active_ctl_pars, const Param
         tt->reverse(upgrade_ctl_pars);
         auto items = tt->get_items();
         pair<string, double> tt_item;
-        for (auto ipar : upgrade_ctl_pars)
+        for (const auto& ipar : upgrade_ctl_pars)
         {
-            if (items.find(ipar.first) == items.end())
+            auto item_it = items.find(ipar.first);
+            if (item_it == items.end())
                 continue;
 
-            tt_item = items.at(ipar.first);
+            tt_item = item_it->second;
 
             p_new = ipar.second;
             p_org = current_ctl_pars.get_rec(ipar.first);
@@ -2198,7 +2541,9 @@ int SVDSolver::check_bnd_par(Parameters &new_freeze_active_ctl_pars, const Param
                 // Apply the same individual isolation for tied bounds
                 Parameters single_tied_par;
                 single_tied_par.insert(tt_item.first, current_ctl_pars.get_rec(tt_item.first));
-                pest_scenario.enforce_par_limits(performance_log, single_tied_par, current_active_ctl_pars, true, true);
+                Parameters single_current_par;
+                single_current_par.insert(tt_item.first, current_active_ctl_pars.get_rec(tt_item.first));
+                pest_scenario.enforce_par_limits(performance_log, single_tied_par, single_current_par, true, true);
                 new_freeze_active_ctl_pars.insert(tt_item.first, single_tied_par.get_rec(tt_item.first));
             }
         }
@@ -2332,6 +2677,28 @@ PhiComponets SVDSolver::phi_estimate(const ModelRun &base_run, const Jacobian &j
 
 
 
+/** WFFAC, made safe to divide by.
+ *
+ * The weight search steps by multiplying and DIVIDING by wffac. wffac comes from the control
+ * file, and DynamicRegularization::set_zero() leaves it at 0, so "mu / wffac" is a division by
+ * zero - it returns inf, and the max(inf, wfmin) that follows keeps it. That is how an infinite
+ * regularization weight factor reaches the rec file.
+ *
+ * Only values that cannot step the search are replaced: zero, negative, and non-finite. A wffac
+ * between 0 and 1 is left alone - it makes for a slow or reversed search but it is arithmetic
+ * the user asked for, and it produces a finite answer.
+ */
+static double safe_wffac(double wffac, ostream& os)
+{
+	if (isfinite(wffac) && (wffac > 0.0))
+		return wffac;
+	const double fallback = 1.3;   // the documented default
+	os << "    WARNING: WFFAC is " << wffac << ", which cannot be used to step the weight search"
+	   << endl << "             (dividing by it yields an infinite weight factor). Using "
+	   << fallback << " for this iteration." << endl;
+	return fallback;
+}
+
 void SVDSolver::dynamic_weight_adj(const ModelRun &base_run, const Jacobian &jacobian, QSqrtMatrix &Q_sqrt,
 	const Eigen::VectorXd &residuals_vec, const vector<string> &obs_names_vec,
 	const Parameters &base_run_active_ctl_par, const Parameters &freeze_active_ctl_pars)
@@ -2342,7 +2709,9 @@ void SVDSolver::dynamic_weight_adj(const ModelRun &base_run, const Jacobian &jac
 	double fracphim = regul_scheme_ptr->get_fracphim();
 	double wfmin = regul_scheme_ptr->get_wfmin();
 	double wfmax = regul_scheme_ptr->get_wfmax();
-	double wffac = regul_scheme_ptr->get_wffac();
+	double wffac = safe_wffac(regul_scheme_ptr->get_wffac(), file_manager.rec_ofstream());
+	// read here, at point of use, so ++reg_use_achievable_target is live per iteration
+	const bool use_achievable_target = pest_scenario.get_pestpp_options().get_reg_use_achievable_target();
 	double mu_cur = regul_scheme_ptr->get_weight();
 	double wftol = regul_scheme_ptr->get_wftol();
 	int max_iter = regul_scheme_ptr->get_max_reg_iter();
@@ -2379,6 +2748,49 @@ void SVDSolver::dynamic_weight_adj(const ModelRun &base_run, const Jacobian &jac
 	PhiComponets phi_comp_cur = base_run.get_obj_func_ptr()->get_phi_comp(base_run.get_obs(), base_run.get_ctl_pars(), *regul_scheme_ptr);
 	double target_phi_meas_frac = phi_comp_cur.meas * fracphim;
 	double target_phi_meas = max(phimlim, target_phi_meas_frac);
+
+	// -- the achievable floor -------------------------------------------------------------
+	//
+	// FRACPHIM and PHIMLIM cooperate while phi is descending: the throttle governs far away,
+	// phimlim takes over near the goal. Neither has a notion of "phi has STOPPED improving",
+	// and that is the gap. Once phi plateaus above phimlim the target stays at fracphim*phi -
+	// permanently out of reach - and the only lever the weight search has is the weight, so it
+	// drives it to wfmin every iteration and the regularization objective is annihilated.
+	//
+	// Measured on a case with phimlim 45x below the attainable phi: meas phi 50 -> 0.789 ->
+	// 0.0692 -> 0.045 -> 0.045 -> 0.045 while regul phi went 39.8 -> 249 -> 42.8 -> 0.293 ->
+	// 0.002 -> 1.4e-05 and the weight fell 1 -> 3.2e-07. Regularization silently switched off.
+	//
+	// So: never ask for a bigger cut than the last iteration actually delivered. This can only
+	// RELAX the target, never tighten it, so a run that was converging is unaffected - when
+	// progress beats fracphim the throttle still governs.
+	// Only when phi has genuinely STALLED - not merely when it moved slower than FRACPHIM
+	// asked. Slow-but-converging is the case where phimlim is still reachable and the throttle
+	// is doing its job; relaxing there would raise the target above an attainable phimlim and
+	// under-fit. The pathology this exists for is the plateau, where the ratio pins at 1.
+	const double stall_ratio = 0.99;
+	// ...and only where FRACPHIM is the BINDING term, i.e. phi is still far enough above
+	// phimlim that the throttle - not phimlim - is setting the target. That is exactly the
+	// region where the open-loop demand can run away. Once phimlim binds, the run has reached
+	// its goal and phi oscillating around it (ratio slightly above 1) is convergence, not a
+	// stall; relaxing there would raise the target above an attainable phimlim.
+	const bool fracphim_binds = (target_phi_meas_frac > phimlim);
+	double achievable_target = -1.0;
+	if (use_achievable_target && fracphim_binds && (prev_meas_phi > 0.0) &&
+		(last_phi_ratio >= stall_ratio))
+	{
+		achievable_target = phi_comp_cur.meas * min(1.0, max(fracphim, last_phi_ratio));
+		if (achievable_target > target_phi_meas)
+		{
+			os << "    Note: measurement phi has STALLED (" << last_phi_ratio
+			   << " of its previous value) while the target is still " << fracphim
+			   << " of current phi." << endl
+			   << "          Relaxing this iteration's target from " << target_phi_meas
+			   << " to " << achievable_target << " so the weight search is not driven toward"
+			   << endl << "          wfmin chasing an unreachable target." << endl;
+			target_phi_meas = achievable_target;
+		}
+	}
 
 	os << endl << "    ---  Solving for regularization weight factor   ---   " << endl;
 	os << "    Starting regularization weight factor      : " << mu_cur << endl;
@@ -2484,10 +2896,12 @@ void SVDSolver::dynamic_weight_adj(const ModelRun &base_run, const Jacobian &jac
 	if (mu_vec[0].f() > 0)
 	{
 		auto min_mu = (mu_vec[0] < mu_vec[3]) ? mu_vec[0] : mu_vec[3];
-		os << "    ---  optimal regularization weight factor found  ---   " << endl;
+		os << "    ---  target NOT attainable at any weight in [wfmin, wfmax]  ---   " << endl
+		   << "         (the target lies beyond the lowest weight the search could reach;\n"
+		   << "          using the closest weight found - see the discrepancy below)" << endl;
 		min_mu.print(os);
 		os << endl;
-		cout << "    ---  optimal regularization weight factor found  ---   " << endl;
+		cout << "    ---  target NOT attainable at any weight  ---   " << endl;
 		min_mu.print(cout);
 		cout << endl;
 		double m = (mu_vec[0] < mu_vec[3]) ? mu_vec[0].mu : mu_vec[3].mu;
@@ -2496,10 +2910,12 @@ void SVDSolver::dynamic_weight_adj(const ModelRun &base_run, const Jacobian &jac
 	else if (mu_vec[3].f() < 0)
 	{
 		auto min_mu = (mu_vec[0] < mu_vec[3]) ? mu_vec[0] : mu_vec[3];
-		os << "    ---  optimal regularization weight factor found  ---   " << endl;
+		os << "    ---  target NOT attainable at any weight in [wfmin, wfmax]  ---   " << endl
+		   << "         (the target lies beyond the highest weight the search could reach;\n"
+		   << "          using the closest weight found - see the discrepancy below)" << endl;
 		min_mu.print(os);
 		os << endl;
-		cout << "    ---  optimal regularization weight factor found  ---   " << endl;
+		cout << "    ---  target NOT attainable at any weight  ---   " << endl;
 		min_mu.print(cout);
 		cout << endl;
 		double m = (mu_vec[0] < mu_vec[3]) ? mu_vec[0].mu : mu_vec[3].mu;
@@ -2508,7 +2924,17 @@ void SVDSolver::dynamic_weight_adj(const ModelRun &base_run, const Jacobian &jac
 
 	else
 	{
-		for (; i < max_iter; ++i)
+		// its own counter, not the shared `i`. the two bracketing loops above run off the same
+		// counter, so whatever they used came straight out of the refinement budget - and on a
+		// hard problem bracketing eats nearly all of it. measured on ies_10par_xsec: the weight
+		// ratio was exactly 1.3^-19 on back to back iterations, meaning 19 of the 20 went to
+		// bracketing downward and refinement got at most one pass.
+		//
+		// this only runs when bracketing already succeeded (both failure branches above return
+		// with a fallback weight), so giving it a full budget doesnt let a failed search go on
+		// longer. and it breaks on wftol below, so it stops when it has converged instead of
+		// always burning max_iter.
+		for (int j = 0; j < max_iter; ++j)
 		{
 			if (abs(mu_vec[0].f()) > abs(mu_vec[3].f()) && mu_vec[0].f() < 0)
 			{
@@ -2541,15 +2967,62 @@ void SVDSolver::dynamic_weight_adj(const ModelRun &base_run, const Jacobian &jac
 		}
 		auto min_mu = std::min_element(mu_vec.begin(), mu_vec.end());
 
-		os << "    ---  optimal regularization weight factor found  ---   " << endl;
+		// Only a success if the refinement actually met wftol. It used to print "found"
+		// either way, which is why an unreachable target read as normal operation for years.
+		const bool converged = (min_mu->error_frac() <= wftol);
+		const string headline = converged
+			? "    ---  optimal regularization weight factor found  ---   "
+			: "    ---  weight search did NOT converge (wftol not met)  ---   ";
+		os << headline << endl;
 		min_mu->print(os);
 		os << endl;
-		cout << "    ---  optimal regularization weight factor found  ---   " << endl;
+		cout << headline << endl;
 		min_mu->print(cout);
 		cout << endl;
 		double new_mu = std::min_element(mu_vec.begin(), mu_vec.end())->mu;
 		regul_scheme_ptr->set_weight(new_mu);
 	}
+
+	// -- standing diagnosis ----------------------------------------------------------------
+	//
+	// The failure this catches is silent by nature: phi stops improving, the target stays out
+	// of reach, and the weight walks down to its floor one iteration at a time while every
+	// message reads like normal operation. Name it plainly instead.
+	{
+		const double new_w = regul_scheme_ptr->get_weight();
+		const bool no_progress = (prev_meas_phi > 0.0) &&
+			(phi_comp_cur.meas >= prev_meas_phi * 0.999);
+		const bool at_floor = (new_w <= wfmin * 10.0);
+		const bool collapsing = (new_w < mu_cur * 0.5);
+		if (no_progress && (collapsing || at_floor))
+		{
+			stringstream ss;
+			ss << endl
+			   << "    WARNING: measurement phi did not improve this iteration (" << prev_meas_phi
+			   << " -> " << phi_comp_cur.meas << ") yet the target is " << target_phi_meas
+			   << "," << endl
+			   << "             so the weight search has nothing left to trade and is driving the"
+			   << endl
+			   << "             regularization weight down (" << mu_cur << " -> " << new_w << ").";
+			if (at_floor)
+				ss << endl << "             The weight is at or near WFMIN: regularization is now"
+				   << " effectively DISABLED.";
+			ss << endl
+			   << "             PHIMLIM (" << phimlim << ") is likely below the phi this problem"
+			   << " can attain." << endl
+			   << "             Consider raising PHIMLIM toward an achievable fit"
+			   << (use_achievable_target ? "" : ", or setting ++reg_use_achievable_target(true)")
+			   << "." << endl;
+			os << ss.str();
+			cout << ss.str();
+		}
+	}
+
+	// remember what this iteration started from, so the next one knows what was achievable
+	if (prev_meas_phi > 0.0)
+		last_phi_ratio = phi_comp_cur.meas / prev_meas_phi;
+	prev_meas_phi = phi_comp_cur.meas;
+
 	os << endl;
 }
 

@@ -5,6 +5,8 @@ on:
     - cron: '0 8 * * *' # run at 8 AM UTC (12 am PST)
   push:
   pull_request:
+  # manual run from the actions tab - the way to get the full mac set on a feature branch
+  workflow_dispatch:
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -16,6 +18,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # macOS is not here: it runs a curated subset in its own jobs at the bottom
+        # (pestppCI-mac-basic on every push, pestppCI-mac on develop/master, nightly and manual).
         os: [windows-latest, ubuntu-latest]
         # python-version: ["3.10"] # , 3.7, 3.6]
         run-type: [std]
@@ -29,26 +33,48 @@ jobs:
         
         env:
           - { test_dir: "benchmarks", test_repo: "https://github.com/usgs/pestpp", test_script: "basic_tests.py"}
+          # drives the shared library through the C ABI - the only tests that exercise the
+          # api, rather than the executables running the built-in loop
+          - { test_dir: "benchmarks", test_repo: "https://github.com/usgs/pestpp", test_script: "capi_tests.py"}
+          # the ergonomic layer on top of it, plus executing the example notebook so a stale
+          # cell fails here rather than in front of a new user
+          - { test_dir: "benchmarks", test_repo: "https://github.com/usgs/pestpp", test_script: "pestpp_api_tests.py"}
+          # cross-platform reproducibility: one analytic model (g07) driven through ies, da,
+          # sqp, mou and opt via the external run manager, compared against a committed
+          # baseline.  Its own entry so a divergence names the tool it came from.
+          - { test_dir: "benchmarks", test_repo: "https://github.com/usgs/pestpp", test_script: "basic_tests.py::basic_xplat_g07_test"}
           - { test_dir: "pestpp-opt_benchmarks", test_repo: "https://github.com/pestpp/pestpp-opt_benchmarks", test_script: "../benchmarks/opt_test.py"}
           - { test_dir: "pestpp-ies_benchmarks", test_repo: "https://github.com/pestpp/pestpp-ies_benchmarks", test_script: "../benchmarks/ies_test_base.py"}
           - { test_dir: "pestpp-ies_benchmarks", test_repo: "https://github.com/pestpp/pestpp-ies_benchmarks", test_script: "../benchmarks/ies_test_part1.py"}
           - { test_dir: "pestpp-ies_benchmarks", test_repo: "https://github.com/pestpp/pestpp-ies_benchmarks", test_script: "../benchmarks/ies_test_part2.py"}
           - { test_dir: "pestpp-ies_benchmarks", test_repo: "https://github.com/pestpp/pestpp-ies_benchmarks", test_script: "../benchmarks/ies_test_part3.py"}
           - { test_dir: "pestpp-ies_benchmarks", test_repo: "https://github.com/pestpp/pestpp-ies_benchmarks", test_script: "../benchmarks/ies_test_part4.py"}
+          - { test_dir: "pestpp-ies_benchmarks", test_repo: "https://github.com/pestpp/pestpp-ies_benchmarks", test_script: "../benchmarks/ies_test_part5.py"}
+          # the quick scripts, run together in one job so they dont each pay the ~6-12 min
+          # build and setup.  they need two folders: the mou ones run from the mou benchmark
+          # repo (test_dir), the rest from benchmarks (also_dir).
+          # api_vs_exe_tests.py runs each tool BOTH ways - executable and api - on one control
+          # file and diffs the output. The only tests that can catch an adapter quietly taking
+          # a different path through a tool; everything else judges the api against itself.
+          # panther_hmac_tests.py runs real masters and agents with and without panther_secret
+          - { test_dir: "pestpp-mou_benchmarks", test_repo: "https://github.com/pestpp/pestpp-mou_benchmarks", test_script: "../benchmarks/mou_tests.py ../benchmarks/mou_ppd_fitness_tests.py", also_dir: "benchmarks", also_script: "anafield_tests.py api_vs_exe_tests.py glm_jacobian_tests.py panther_hmac_tests.py"}
+          - { test_dir: "benchmarks", test_repo: "https://github.com/usgs/pestpp", test_script: "structnoise_stress_tests.py"}
           - { test_dir: "pestpp-glm_benchmarks", test_repo: "https://github.com/pestpp/pestpp-glm_benchmarks", test_script: "../benchmarks/glm_test_base.py"}
-          - { test_dir: "pestpp-mou_benchmarks", test_repo: "https://github.com/pestpp/pestpp-mou_benchmarks", test_script: "../benchmarks/mou_tests.py"}
-          - { test_dir: "pestpp-mou_benchmarks", test_repo: "https://github.com/pestpp/pestpp-mou_benchmarks", test_script: "../benchmarks/mou_ppd_fitness_tests.py"}
           - { test_dir: "pestpp-mou_benchmarks", test_repo: "https://github.com/pestpp/pestpp-mou_benchmarks", test_script: "../benchmarks/henry_test.py"}
           - { test_dir: "pestpp-da_benchmarks", test_repo: "https://github.com/pestpp/pestpp-da_benchmarks", test_script: "../benchmarks/da_tests.py"}
           - { test_dir: "pestpp-sqp_benchmarks", test_repo: "https://github.com/pestpp/pestpp-sqp_benchmarks", test_script: "../benchmarks/sqp_test_part1.py"}
           - { test_dir: "pestpp-sqp_benchmarks", test_repo: "https://github.com/pestpp/pestpp-sqp_benchmarks", test_script: "../benchmarks/sqp_test_part2.py"}
           - { test_dir: "pestpp-mou_benchmarks", test_repo: "https://github.com/pestpp/pestpp-mou_benchmarks", test_script: "../benchmarks/mou_tests_2.py"}
-        include: 
+          # the mou chance options (stack sharing and reuse) on the analytical benchmark problems,
+          # run through the external run manager so thousands of stack runs take seconds
+          - { test_dir: "pestpp-mou_benchmarks", test_repo: "https://github.com/pestpp/pestpp-mou_benchmarks", test_script: "../benchmarks/mou_chance_tests.py"}
+        include:
             - os: ubuntu-latest
               env: { test_dir: "benchmarks", test_repo: "https://github.com/pestpp/pestpp-da_benchmarks", test_script: "../benchmarks/lorenz96_tests.py"}
     env: ${{ matrix.env }}
 
-    steps:
+    # the steps are anchored so the mac jobs below run the same ones
+    steps: &ci_steps
       - uses:  actions/checkout@v6
 
     # - name: Cache Miniconda
@@ -141,6 +167,12 @@ jobs:
       - name: PESTPP exe install
         shell: bash -l {0}
         run: |
+          # `shell: bash -l {0}` overrides the default shell and so does NOT get GitHub's
+          # implicit `-e`. Without this line the step's status is that of its last command
+          # (`cd ..`), so a failed build is swallowed and the whole benchmark suite then runs
+          # against a stale or half-written bin/. That happened on macOS and turned one build
+          # failure into 37 unrelated-looking test errors.
+          set -euo pipefail
           mkdir build && cd build
           if [[ "$RUNNER_OS" == "Windows" ]]; then
               cmake -GNinja -DCMAKE_CXX_COMPILER=cl -DCMAKE_C_COMPILER=cl -DCMAKE_BUILD_TYPE=Release ..
@@ -151,17 +183,80 @@ jobs:
           fi
           cd ..
 
-      - name: aux bin path hackery
+      - name: option-system self-test
         shell: bash -l {0}
         run: |
-          cp -r benchmarks/test_bin/win $HOME/bin
-          echo "../../test_bin/win" >> $GITHUB_PATH
+          bin=$(find build -type f \( -name 'pestpp-selftest' -o -name 'pestpp-selftest.exe' \) | head -1)
+          echo "running $bin"
+          "$bin"
+
+      - name: public API surface check
+        shell: bash -l {0}
+        run: |
+          python3 scripts/check_public_surface.py
+
+      # std::mt19937 is portable; the <random> distributions and std::shuffle are NOT, and a
+      # single std::shuffle is enough to make a tool irreproducible across platforms.
+      - name: rng portability check
+        shell: bash -l {0}
+        run: |
+          python3 scripts/check_rng_portability.py
+
+      # Put the model binaries (mfnwt, mf6, ...) on PATH for the forward runs.
+      #
+      # These entries are ABSOLUTE on purpose. This step used to add "../../test_bin/<plat>",
+      # which is relative and so resolves against whatever directory the *model* process runs
+      # in - meaning it only worked for case directories exactly two levels below the test
+      # directory. That happened to be true of every benchmark script, so the constraint was
+      # invisible until a test used a different depth and got "execv() failed for command:
+      # mfnwt" on linux only (macOS masked it via $HOME/bin, windows via CreateProcess also
+      # searching the current directory). Absolute entries make depth irrelevant.
+      #
+      # Two directories are needed, because they hold different things:
+      #   <test_dir>/test_bin/<plat>  - each cloned benchmark repo ships its own binaries
+      #   benchmarks/test_bin/<plat>  - this repo's, and the ONLY source of macOS binaries
+      #                                 (the benchmark repos ship linux and win only)
+      - name: model binary path
+        shell: bash -l {0}
+        run: |
           if [[ "$RUNNER_OS" == "Windows" ]]; then
-              cp -r benchmarks/test_bin/win $HOME/bin
-              echo "../../test_bin/win" >> $GITHUB_PATH
+              plat=win
+          elif [[ "$RUNNER_OS" == "macOS" ]]; then
+              plat=mac
+          elif [[ "$RUNNER_OS" == "Linux" ]]; then
+              plat=linux
           else
-              echo "../../test_bin/linux" >> $GITHUB_PATH
-              cp -r benchmarks/test_bin/win $HOME/bin
+              echo "::error::Unrecognized RUNNER_OS '$RUNNER_OS' - no test_bin available for this runner"
+              exit 1
+          fi
+
+          # BOTH directories go on the path, the test repo's own one first. A repo that
+          # ships its own binaries still wins for those binaries, but now by ORDER rather
+          # than by exclusion.
+          #
+          # This used to pick exactly one of the two, and that meant a repo shipping ANY
+          # test_bin hid every binary this repo has. pestpp-ies_benchmarks ships mfnwt and
+          # mp6 but no mf6, so the 2-D synthetic test found no model to run and died on a
+          # bogus ~/bin/mf6 path - on linux and windows both, while the mf6 it needed was
+          # sitting in benchmarks/test_bin the whole time.
+          own="$GITHUB_WORKSPACE/${test_dir}/test_bin/$plat"
+          fallback="$GITHUB_WORKSPACE/benchmarks/test_bin/$plat"
+          cands=("$own")
+          if [[ "$fallback" != "$own" ]]; then
+              cands+=("$fallback")
+          fi
+          found=0
+          for d in "${cands[@]}"; do
+              if [[ -d "$d" ]]; then
+                  echo "model binary path: $d"
+                  ls "$d"
+                  echo "$d" >> $GITHUB_PATH
+                  found=1
+              fi
+          done
+          if [[ "$found" -eq 0 ]]; then
+              echo "::error::no test_bin/$plat found for test_dir '${test_dir}' (looked in $own and $fallback)"
+              exit 1
           fi
           echo "$HOME/.local/bin" >> $GITHUB_PATH
 
@@ -170,12 +265,94 @@ jobs:
         run: |
           ls -l
           cd ${{ env.test_dir }}
-          nosetests -v ${{ env.test_script }}
+          # test_script can hold more than one script (space separated)
+          pytest -v ${{ env.test_script }}
           status=$?
           echo $status
+          # optional second folder - lets quick scripts from two folders share one job.
+          # both runs always happen so one failure doesnt hide the other
+          if [ -n "${{ env.also_script }}" ]; then
+              cd "$GITHUB_WORKSPACE/${{ env.also_dir }}"
+              pytest -v ${{ env.also_script }}
+              also_status=$?
+              echo $also_status
+              if [ $also_status -ne 0 ]; then
+                  status=$also_status
+              fi
+          fi
 
           if [ $status -eq 0 ]; then
               exit 0
           else
               exit 127
           fi
+
+  # the slow mf6 freyberg runs (the mf6_v5_* tests, moved out of basic_tests.py) - only on
+  # the nightly run and manual runs, not on every push. win and linux only, so they dont take
+  # a mac slot.
+  # panther_stress_tests.py runs real masters and agents through a proxy that makes the network
+  # misbehave (delays, tiny pieces, stalls, cut connections, changed bytes, agent churn, port
+  # scanners), with and without panther_secret - about 20 min, so nightly only
+  pestppCI-infrequent:
+    name: infrequent benchmarks
+    if: >-
+      github.event_name == 'schedule' ||
+      github.event_name == 'workflow_dispatch'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+        env:
+          - { test_dir: "benchmarks", test_repo: "https://github.com/usgs/pestpp", test_script: "mf6_freyberg_tests.py"}
+          - { test_dir: "benchmarks", test_repo: "https://github.com/usgs/pestpp", test_script: "panther_stress_tests.py"}
+    env: ${{ matrix.env }}
+    steps: *ci_steps
+
+  # the mac runs, kept apart from the win/linux matrix so they can be gated.
+  # github's free plan allows only 5 macos jobs at once across the whole account/org, and a
+  # queued mac job that waits too long is cancelled ("not acquired by Runner"). every push
+  # used to start ~9 mac jobs across ci, ci-devenv and wheels (twice on a branch with an open
+  # pr: once for push, once for pull_request), so a couple of pushes filled every slot.
+  # so the full mac set runs only on develop/master pushes, the nightly run and manual runs
+  # (workflow_dispatch). basic_tests.py is not in this list - it runs on every push in
+  # pestppCI-mac-basic below. see https://github.com/MODFLOW-ORG/modflow6/issues/3249
+  pestppCI-mac:
+    name: benchmarks (macos)
+    if: >-
+      github.event_name == 'schedule' ||
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'push' &&
+       (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/master'))
+    runs-on: macos-latest
+    # a hung job holds one of the 5 slots until github's 6 hour default
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        env:
+          - { test_dir: "pestpp-ies_benchmarks", test_repo: "https://github.com/pestpp/pestpp-ies_benchmarks", test_script: "../benchmarks/ies_test_part1.py"}
+          # the C ABI is worth running on all three: how the shared library is named,
+          # linked and loaded differs per platform, and these tests are quick
+          - { test_dir: "benchmarks", test_repo: "https://github.com/usgs/pestpp", test_script: "capi_tests.py"}
+          - { test_dir: "benchmarks", test_repo: "https://github.com/usgs/pestpp", test_script: "pestpp_api_tests.py"}
+          - { test_dir: "benchmarks", test_repo: "https://github.com/usgs/pestpp", test_script: "api_vs_exe_tests.py"}
+          # the reproducibility check earns its place on all three platforms - that is the
+          # entire point of it
+          - { test_dir: "benchmarks", test_repo: "https://github.com/usgs/pestpp", test_script: "basic_tests.py::basic_xplat_g07_test"}
+    env: ${{ matrix.env }}
+    steps: *ci_steps
+
+  # basic_tests.py on mac on every push (any branch), plus the nightly and manual runs.
+  # one mac job per push - not on pull_request, which would start a second copy of the same
+  # commit on a branch with an open pr
+  pestppCI-mac-basic:
+    name: basic benchmarks (macos)
+    if: >-
+      github.event_name == 'push' ||
+      github.event_name == 'schedule' ||
+      github.event_name == 'workflow_dispatch'
+    runs-on: macos-latest
+    timeout-minutes: 120
+    env: { test_dir: "benchmarks", test_repo: "https://github.com/usgs/pestpp", test_script: "basic_tests.py"}
+    steps: *ci_steps

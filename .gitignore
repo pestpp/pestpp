@@ -83,3 +83,25 @@ docs/_build/
 docs/_doxygen/
 docs/_manual_assets/
 docs/users_manual_processed.md
+
+# Jupyter autosaves - these hold a full copy of the notebook, outputs and local paths included
+.ipynb_checkpoints/
+
+# Scratch directories the api test suites create beside the cases they copy from
+benchmarks/capi_*/
+benchmarks/api_*/
+examples/nb_*/
+examples/structnoise_*/
+examples/fonseca_samoo/
+examples/dsd26/notebooks/models/
+examples/dsd26/notebooks/__pycache__/
+examples/dsd26/notebooks_enif/models/
+examples/dsd26/notebooks_enif/__pycache__/
+benchmarks/structnoise_stress/runs/
+benchmarks/structnoise_stress_ci/
+pestpp-glm_benchmarks/*/master_user_lambdas/
+
+__pycache__/
+
+# windows explorer thumbnail cache
+Thumbs.db

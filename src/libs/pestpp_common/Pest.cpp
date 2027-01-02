@@ -56,7 +56,8 @@ using namespace::pest_utils;
  *
  * @return Description.
  */
-Pest::Pest() : base_par_transform("PEST base_par_transform"), regul_scheme_ptr(0)
+Pest::Pest() : base_par_transform("PEST base_par_transform"), regul_scheme_ptr(nullptr),
+	pestpp_options(std::make_shared<PestppOptions>())
 {
 	set_defaults();
 }
@@ -66,9 +67,9 @@ Pest::Pest() : base_par_transform("PEST base_par_transform"), regul_scheme_ptr(0
  */
 void Pest::set_defaults()
 {
-	pestpp_options.set_defaults();
+	pestpp_options->set_defaults();
 	svd_info.set_defaults();
-	regul_scheme_ptr = 0;//new DynamicRegularization;
+	regul_scheme_ptr = nullptr;//new DynamicRegularization;
 	//regul_scheme_ptr->set_defaults();
 	control_info.set_defaults();
 
@@ -79,7 +80,7 @@ void Pest::set_defaults()
  */
 void Pest::set_default_dynreg()
 {
-    regul_scheme_ptr = new DynamicRegularization;
+    regul_scheme_ptr.reset(new DynamicRegularization);
     regul_scheme_ptr->set_defaults();
 }
 
@@ -117,11 +118,11 @@ void Pest::check_inputs(ostream &f_rec, bool forgive, bool forgive_parchglim, in
 		}
 	}
 
-	if ((control_info.noptmax == 0) && (pestpp_options.get_max_run_fail() > 1))
+	if ((control_info.noptmax == 0) && (pestpp_options->get_max_run_fail() > 1))
 	{
 		cout << "noptmax = 0, resetting max_run_fail = 1" << endl;
 		f_rec << "noptmax = 0, resetting max_run_fail = 1" << endl;
-		pestpp_options.set_max_run_fail(1);
+		pestpp_options->set_max_run_fail(1);
 
 	}
 
@@ -158,13 +159,24 @@ void Pest::check_inputs(ostream &f_rec, bool forgive, bool forgive_parchglim, in
 
     ParameterRec::TRAN_TYPE tran;
     stringstream ss;
+	//an adjustable par that starts outside a bound by no more than rounding - the initial value
+	//and the bound written with a different number of digits, say - is put on the bound and
+	//reported as a warning, not as an error that stops the run.  "rounding" is what writing a
+	//number with 6 significant digits can move it by: one in the 6th digit, which is 1.0e-5
+	//of the bound, or of the par's range if the bound is zero
+	double bnd_round_tol = 1.0e-5;
+	auto within_rounding = [bnd_round_tol](const ParameterRec* rec, double bnd)
+	{
+		double scale = (bnd != 0.0) ? abs(bnd) : abs(rec->ubnd - rec->lbnd);
+		return abs(rec->init_value - bnd) <= bnd_round_tol * scale;
+	};
 	for (auto &pname : ctl_ordered_par_names) {
         //double pval = ctl_parameters[pname];
         //double lb = ctl_parameter_info.get_low_bnd(pname);
         prec = ctl_parameter_info.get_parameter_rec_ptr(pname);
         tran = prec->tranform_type;
         adj_par = true;
-        if ((tran == tranfixed) || (tran == tranfixed))
+        if ((tran == tranfixed) || (tran == trantied))
             adj_par = false;
         if (tran == trantied) {
             string partied = tied_map.at(pname).first;
@@ -207,6 +219,25 @@ void Pest::check_inputs(ostream &f_rec, bool forgive, bool forgive_parchglim, in
 				par_problems.push_back(ss.str());
 			}
 		}
+		if ((adj_par) && (prec->lbnd < prec->ubnd))
+		{
+			double bnd = prec->lbnd;
+			string bnd_tag = "lower";
+			if (prec->init_value > prec->ubnd)
+			{
+				bnd = prec->ubnd;
+				bnd_tag = "upper";
+			}
+			if (((prec->init_value < prec->lbnd) || (prec->init_value > prec->ubnd)) && (within_rounding(prec, bnd)))
+			{
+				ss.str("");
+				ss << pname << ": initial value is outside the " << bnd_tag << " bound by " << abs(prec->init_value - bnd)
+					<< ", which is within rounding, so it is reset to the " << bnd_tag << " bound: " << bnd;
+				par_warnings.push_back(ss.str());
+				ctl_parameter_info.get_parameter_rec_ptr_4_mod(pname)->init_value = bnd;
+				ctl_parameters.update_rec(pname, bnd);
+			}
+		}
 		if (prec->init_value < prec->lbnd)
 		{
             ss.str("");
@@ -242,8 +273,15 @@ void Pest::check_inputs(ostream &f_rec, bool forgive, bool forgive_parchglim, in
 		{
 			par_warnings.push_back(pname + " has 'dercom' > 1, pestpp suite doesn't support 'dercom' > 1, ignoring");
 		}
-		if ((!adj_par) && (prec->chglim != "RELATIVE") && (prec->chglim != "FACTOR"))
+		// fixed and tied pars never use parchglim.  for adjustable pars, enforce_par_limits
+		// only knows these two
+		if ((adj_par) && (prec->chglim != "RELATIVE") && (prec->chglim != "FACTOR"))
+		{
+			if (forgive)
+				par_warnings.push_back(pname + " 'parchglim not in ['factor','relative']: " + prec->chglim);
+			else
 				par_problems.push_back(pname + " 'parchglim not in ['factor','relative']: " + prec->chglim);
+		}
 		
 		if ((prec->ubnd > 0.0) && (prec->lbnd < 0.0))
 		{
@@ -338,7 +376,10 @@ void Pest::check_inputs(ostream &f_rec, bool forgive, bool forgive_parchglim, in
 
 	if (get_ctl_ordered_nz_obs_names().size() == 0)
 	{
-		if ((forgive) || (NetPackage::NULL_DA_CYCLE))
+		// NULL_DA_CYCLE is -9999 (truthy), so the old test was unconditionally forgiving and
+		// never raised the error. Match the adjustable-parameter check above: forgive only
+		// when explicitly forgiving or inside a specific DA cycle.
+		if ((forgive) || (cycle != NetPackage::NULL_DA_CYCLE))
 		{
 			cout << "observation warning: no non-zero weighted observations" << endl;
 			f_rec << "observation warning: no non-zero weighted observations" << endl;
@@ -354,43 +395,11 @@ void Pest::check_inputs(ostream &f_rec, bool forgive, bool forgive_parchglim, in
 	if (err)
 		throw runtime_error("error in inputs...");
 
-	int n_base = get_pestpp_options().get_n_iter_base();
-	if (n_base == -1 || n_base > 0)
-	{
-	}
-	else
-	{
-		stringstream ss;
-		ss << "pest++ option 'n_iter_base' must either be -1 or greater than 0, not " << n_base;
-		f_rec << "pest++ option 'n_iter_base' must either be -1 or greater than 0, not " << n_base;
-		if (!forgive)
-			throw PestError(ss.str());
-	}
-
-	int n_super = get_pestpp_options().get_n_iter_super();
-	if (n_super < 0)
-	{
-		stringstream ss;
-		ss << "pest++ option 'n_iter_super' must be >= 0, not " << n_super;
-		f_rec << "pest++ option 'n_iter_super' must be >= 0, not " << n_super;
-		if (!forgive)
-			throw PestError(ss.str());
-	}
-
-	if ((n_base == -1) && (n_super == 0))
-	{
-		stringstream ss;
-		ss << "pest++ option 'n_iter_base' == -1 so 'n_iter_super' must be > 0, not " << n_super;
-		f_rec << "pest++ option 'n_iter_base' == -1 so 'n_iter_super' must be > 0, not " << n_super;
-		if (!forgive)
-			throw PestError(ss.str());
-	}
-
 	//check that prediction names are list in obs
-	if ((pestpp_options.get_uncert_flag()) && (pestpp_options.get_prediction_names().size() > 0))
+	if ((pestpp_options->get_uncert_flag()) && (pestpp_options->get_prediction_names().size() > 0))
 	{
 		vector<string> missing;
-		for (auto &pred_name : pestpp_options.get_prediction_names())
+		for (auto &pred_name : pestpp_options->get_prediction_names())
 		{
 			auto it_obs = find(ctl_ordered_obs_names.begin(), ctl_ordered_obs_names.end(), pred_name);
 			if (it_obs == ctl_ordered_obs_names.end())
@@ -411,8 +420,8 @@ void Pest::check_inputs(ostream &f_rec, bool forgive, bool forgive_parchglim, in
 		}
 	}
 
-	if (pestpp_options.get_hotstart_resfile().size() > 0)
-		if (pestpp_options.get_basejac_filename().size() == 0)
+	if (pestpp_options->get_hotstart_resfile().size() > 0)
+		if (pestpp_options->get_basejac_filename().size() == 0)
 		{
 			cout << "'base_jacobian' is none, so 'hotstart_resfile' being ignored..." << endl;
 			f_rec << "'base_jacobian' is none, so 'hotstart_resfile' being ignored..." << endl;
@@ -444,7 +453,7 @@ void Pest::check_io(ofstream& f_rec, bool echo_errors)
 	{
 		throw_control_file_error(f_rec, "unspecified error in model interface file access checking", true, echo_errors);
 	}
-	if (pestpp_options.get_check_tplins())
+	if (pestpp_options->get_check_tplins())
 	{
 		try
 		{
@@ -595,7 +604,7 @@ int Pest::process_ctl_file(ifstream& fin, string _pst_filename, ofstream& f_rec)
 	base_par_transform.push_back_ctl2active_ctl(t_fixed);
 	base_par_transform.push_back_active_ctl2numeric(t_log);
 
-	pestpp_options.set_defaults();
+	pestpp_options->set_defaults();
 	vector<string> notfound_args;
 	set<string> tied_names;
 	pst_filename = _pst_filename;
@@ -627,6 +636,9 @@ int Pest::process_ctl_file(ifstream& fin, string _pst_filename, ofstream& f_rec)
 			strip_ip(line);
 			if (line[0] == '#')
 			{
+				//not counted, like a blank line: sections that read by line position
+				//(control data, the par / tied split) would otherwise be shifted
+				lnum--;
 				continue;
 			}
 			line_upper = upper_cp(line);
@@ -677,7 +689,8 @@ int Pest::process_ctl_file(ifstream& fin, string _pst_filename, ofstream& f_rec)
 				section = "PLUSPLUS";
 				if (!prior_info_string.empty())
                 {
-                    tokens_to_pi_rec(f_rec,prior_info_string);
+                    // an empty line closes the equation being read
+                    tokens_to_pi_rec(f_rec,string());
                     prior_info_string.clear();
                 }
 			}
@@ -717,8 +730,8 @@ int Pest::process_ctl_file(ifstream& fin, string _pst_filename, ofstream& f_rec)
 				pair<string, string> kv = parse_keyword_line(f_rec, line);
 				//cout << kv.first << ", " << kv.second << endl;
 				//cout << endl;
-				//PestppOptions::ARG_STATUS stat = pestpp_options.assign_value_by_key(kv.first, kv.second);
-				stat = pestpp_options.assign_value_by_key(kv.first,kv.second);
+				//PestppOptions::ARG_STATUS stat = pestpp_options->assign_value_by_key(kv.first, kv.second);
+				stat = pestpp_options->assign_value_by_key(kv.first,kv.second);
 				check_report_assignment(f_rec, stat, kv.first, kv.second);
 
 				//try to use this as a control data arg
@@ -890,10 +903,9 @@ int Pest::process_ctl_file(ifstream& fin, string _pst_filename, ofstream& f_rec)
 					tokens_to_par_group_rec(f_rec, par_group_tokens);
 				}
 				efile.keep_cols(efile_keep_cols);
-				if (efiles_map.find(section) == efiles_map.end())
-					efiles_map[section] = vector<pest_utils::ExternalCtlFile>{ efile };
-				else
-					efiles_map[section].push_back(efile);
+				// [] default-constructs the vector for a new section, so the find-and-seed
+				// was doing nothing but a second lookup
+				efiles_map[section].push_back(std::move(efile));
  
 			}
 			else if (section == "PARAMETER GROUPS")
@@ -1006,9 +1018,9 @@ int Pest::process_ctl_file(ifstream& fin, string _pst_filename, ofstream& f_rec)
 						temp_tied_map[row_map.at(pcol)] = row_map.at("PARTIED");
 				}
 				efile.keep_cols(efile_keep_cols);
-				if (efiles_map.find(section) == efiles_map.end())
-					efiles_map[section] = vector<pest_utils::ExternalCtlFile>();
-				efiles_map[section].push_back(efile);
+				// [] default-constructs the vector for a new section, so the find-and-seed
+				// was doing nothing but a second lookup
+				efiles_map[section].push_back(std::move(efile));
 	
 			}
 			else if (section == "OBSERVATION GROUPS")
@@ -1039,11 +1051,9 @@ int Pest::process_ctl_file(ifstream& fin, string _pst_filename, ofstream& f_rec)
 					tokens_to_obs_group_rec(f_rec, obs_group_tokens);
 				}
 				efile.keep_cols(efile_keep_cols);
-				if (efiles_map.find(section) == efiles_map.end())
-				{
-					efiles_map[section] = vector<pest_utils::ExternalCtlFile>();
-				}	
-				efiles_map[section].push_back(efile);
+				// [] default-constructs the vector for a new section, so the find-and-seed
+				// was doing nothing but a second lookup
+				efiles_map[section].push_back(std::move(efile));
 			}
 
 			else if (section == "OBSERVATION DATA")
@@ -1054,7 +1064,14 @@ int Pest::process_ctl_file(ifstream& fin, string _pst_filename, ofstream& f_rec)
 			else if (section == "OBSERVATION DATA EXTERNAL")
 			{
 				
-				pest_utils::ExternalCtlFile efile(line);		
+				pest_utils::ExternalCtlFile efile(line);
+				//only keep the columns pest++ uses - the standard ones (either naming) and the
+				//efile_keep_cols ones. holding every column of a millions-of-obs file costs a
+				//lot of memory for nothing
+				set<string> read_cols(efile_keep_cols.begin(), efile_keep_cols.end());
+				read_cols.insert(obs_formal_names.begin(), obs_formal_names.end());
+				read_cols.insert(obs_easy_names.begin(), obs_easy_names.end());
+				efile.set_read_cols(read_cols);
 				efile.read_file(f_rec);
 					
 				vector<string> get_names;
@@ -1096,9 +1113,9 @@ int Pest::process_ctl_file(ifstream& fin, string _pst_filename, ofstream& f_rec)
 					tokens_to_obs_rec(f_rec, obs_tokens);
 				}
 				efile.keep_cols(efile_keep_cols);
-				if (efiles_map.find(section) == efiles_map.end())
-					efiles_map[section] = vector<pest_utils::ExternalCtlFile>();
-				efiles_map[section].push_back(efile);
+				// [] default-constructs the vector for a new section, so the find-and-seed
+				// was doing nothing but a second lookup
+				efiles_map[section].push_back(std::move(efile));
 			}
 
 			else if (section == "PRIOR INFORMATION")
@@ -1130,10 +1147,9 @@ int Pest::process_ctl_file(ifstream& fin, string _pst_filename, ofstream& f_rec)
 					tokens_to_pi_rec(f_rec, pi_tokens);
 				}
 				efile.keep_cols(efile_keep_cols);
-				if (efiles_map.find(section) == efiles_map.end())
-					efiles_map[section] = vector<pest_utils::ExternalCtlFile>{ efile };
-				else
-					efiles_map[section].push_back(efile);	
+				// [] default-constructs the vector for a new section, so the find-and-seed
+				// was doing nothing but a second lookup
+				efiles_map[section].push_back(std::move(efile));	
 			}
 
 		
@@ -1187,10 +1203,9 @@ int Pest::process_ctl_file(ifstream& fin, string _pst_filename, ofstream& f_rec)
 					//model_exec_info.incycle_vec.push_back(std::stoi(mi_tokens[2]));
 				}
 				efile.keep_cols(efile_keep_cols);
-				if (efiles_map.find(section) == efiles_map.end())
-					efiles_map[section] = vector<pest_utils::ExternalCtlFile>{ efile };
-				else
-					efiles_map[section].push_back(efile);	
+				// [] default-constructs the vector for a new section, so the find-and-seed
+				// was doing nothing but a second lookup
+				efiles_map[section].push_back(std::move(efile));	
 			
 			}
 
@@ -1240,10 +1255,9 @@ int Pest::process_ctl_file(ifstream& fin, string _pst_filename, ofstream& f_rec)
 					
 				}
 				efile.keep_cols(efile_keep_cols);
-				if (efiles_map.find(section) == efiles_map.end())
-					efiles_map[section] = vector<pest_utils::ExternalCtlFile>{ efile };
-				else
-					efiles_map[section].push_back(efile);
+				// [] default-constructs the vector for a new section, so the find-and-seed
+				// was doing nothing but a second lookup
+				efiles_map[section].push_back(std::move(efile));
 			
 			}
 			else if (section == "MODEL INPUT/OUTPUT")
@@ -1344,7 +1358,8 @@ int Pest::process_ctl_file(ifstream& fin, string _pst_filename, ofstream& f_rec)
 		// write out last prior information record
 		if (!prior_info_string.empty())
 		{
-			tokens_to_pi_rec(f_rec, line_upper);
+			tokens_to_pi_rec(f_rec, string());
+			prior_info_string.clear();
 		}
 //#ifndef _DEBUG
 //	}
@@ -1363,7 +1378,7 @@ int Pest::process_ctl_file(ifstream& fin, string _pst_filename, ofstream& f_rec)
 	// handle any tied pars found in external files
 	double numer, demon, ratio;
 	vector<string> missing;
-	for (auto p: temp_tied_map)
+	for (const auto& p : temp_tied_map)
 	{
 		name = p.first;
 		string name_tied = p.second;
@@ -1410,7 +1425,7 @@ int Pest::process_ctl_file(ifstream& fin, string _pst_filename, ofstream& f_rec)
 
 		try
 		{
-			line_arg_map = pestpp_options.parse_plusplus_line(*b);
+			line_arg_map = pestpp_options->parse_plusplus_line(*b);
 		}
 		catch (exception &e)
 		{
@@ -1420,7 +1435,7 @@ int Pest::process_ctl_file(ifstream& fin, string _pst_filename, ofstream& f_rec)
 		{
 			throw runtime_error("error parsing '++' line :'" + *b + "'");
 		}
-		for (auto arg : line_arg_map)
+		for (const auto& arg : line_arg_map)
 		{
 			if (arg_map.find(arg.first) != arg_map.end())
 				dup.push_back(arg.first);
@@ -1428,7 +1443,7 @@ int Pest::process_ctl_file(ifstream& fin, string _pst_filename, ofstream& f_rec)
 		}
 		arg_map.insert(line_arg_map.begin(), line_arg_map.end());
 	}
-	pestpp_options.rectify_ies_da_args();
+	pestpp_options->rectify_ies_da_args();
 
 	if (dup.size() > 0)
 	{
@@ -1440,7 +1455,7 @@ int Pest::process_ctl_file(ifstream& fin, string _pst_filename, ofstream& f_rec)
 	}
 
 	vector<string> invalid;
-	for (auto kv : arg_map)
+	for (const auto& kv : arg_map)
 	{
 		if (kv.second == PestppOptions::ARG_STATUS::ARG_INVALID)
 		{
@@ -1457,7 +1472,7 @@ int Pest::process_ctl_file(ifstream& fin, string _pst_filename, ofstream& f_rec)
 	}
 
 	vector<string> not_accepted;
-	for (auto kv : arg_map)
+	for (const auto& kv : arg_map)
 	{
 		if (kv.second != PestppOptions::ARG_STATUS::ARG_ACCEPTED)
 		{
@@ -1471,7 +1486,7 @@ int Pest::process_ctl_file(ifstream& fin, string _pst_filename, ofstream& f_rec)
 		ss << " the following '++' args were not accepted:" << endl;
 		for (auto n : not_accepted)
 			ss << n << ",";
-		if (pestpp_options.get_forgive_unknown_args())
+		if (pestpp_options->get_forgive_unknown_args())
 		{
 			ss << endl << "forgive_unknown_args is 'true', continuing" << endl;
 			throw_control_file_error(f_rec, ss.str(), false);
@@ -1488,7 +1503,7 @@ int Pest::process_ctl_file(ifstream& fin, string _pst_filename, ofstream& f_rec)
 		ss << " the following control data keyword lines were not accepted:" << endl;
 		for (auto n : notfound_args)
 			ss << n << ",";
-		if (pestpp_options.get_forgive_unknown_args())
+		if (pestpp_options->get_forgive_unknown_args())
 		{
 			ss << endl << "forgive_unknown_args is 'true', continuing" << endl;
 			throw_control_file_error(f_rec, ss.str(), false);
@@ -1527,8 +1542,8 @@ int Pest::process_ctl_file(ifstream& fin, string _pst_filename, ofstream& f_rec)
 
 
 	//check if the predictions ++ arg might be a file name?
-	vector<string> pred_arg = pestpp_options.get_prediction_names();
-	if ((pestpp_options.get_uncert_flag()) && (pred_arg.size() == 1))
+	vector<string> pred_arg = pestpp_options->get_prediction_names();
+	if ((pestpp_options->get_uncert_flag()) && (pred_arg.size() == 1))
 	{
 		string fname = pred_arg[0];
 		if (pest_utils::check_exist_in(fname))
@@ -1536,7 +1551,7 @@ int Pest::process_ctl_file(ifstream& fin, string _pst_filename, ofstream& f_rec)
 			f_rec << "filename '" << fname << "' detected for prediction names, reading...";
 			vector<string> pred_names = pest_utils::read_onecol_ascii_to_vector(fname);
 			f_rec << pred_names.size() << " predictions found" << endl;
-			pestpp_options.set_prediction_names(pred_names);
+			pestpp_options->set_prediction_names(pred_names);
 		}
 	}
 
@@ -1544,9 +1559,9 @@ int Pest::process_ctl_file(ifstream& fin, string _pst_filename, ofstream& f_rec)
 	rectify_par_groups();
 
 	if (regul_scheme_ptr)
-		regul_scheme_ptr->set_max_reg_iter(pestpp_options.get_max_reg_iter());
+		regul_scheme_ptr->set_max_reg_iter(pestpp_options->get_max_reg_iter());
 
-	if (pestpp_options.get_tie_by_group())
+	if (pestpp_options->get_tie_by_group())
 	{
 		cout << "Note: ++tie_by_group(true) - tying adjustable parameters by groups" << endl;
 		f_rec << "Note: ++tie_by_group(true) - tying adjustable parameters by groups" << endl;
@@ -1568,8 +1583,7 @@ int Pest::process_ctl_file(ifstream& fin, string _pst_filename, ofstream& f_rec)
 					continue;
 				}
 				gname = ctl_parameter_info.get_parameter_rec_ptr(pname)->group;
-				if (group_map.find(gname) == group_map.end())
-					group_map[gname] = vector<string>();
+				// same as the efiles_map sections - [] seeds the empty vector
 				group_map[gname].push_back(pname);
 			}
 
@@ -1577,7 +1591,7 @@ int Pest::process_ctl_file(ifstream& fin, string _pst_filename, ofstream& f_rec)
 		string tie_to_name;
 		vector<string> to_tie_names;
 		vector<string>::const_iterator first, last;
-		for (auto gm : group_map)
+		for (const auto& gm : group_map)
 		{
 			tie_to_name = gm.second[0];
 			new_n_adj_par++;
@@ -1586,7 +1600,16 @@ int Pest::process_ctl_file(ifstream& fin, string _pst_filename, ofstream& f_rec)
 			to_tie_names = vector<string>(first, last);
 			for (auto pname : to_tie_names)
 			{
-				ratio = ctl_parameters[pname] / ctl_parameters[tie_to_name];
+				// same rule as the tied pars listed in the control file: a zero
+				// value to tie to means a ratio of 1.0
+				if (ctl_parameters[tie_to_name] == 0.0)
+				{
+					if (ctl_parameters[pname] != 0.0)
+						f_rec << "warning: tie_by_group: '" << pname << "' is tied to '" << tie_to_name << "' which has an initial value of 0.0, using tied ratio of 1.0" << endl;
+					ratio = 1.0;
+				}
+				else
+					ratio = ctl_parameters[pname] / ctl_parameters[tie_to_name];
 				t_tied->insert(pname, pair<string, double>(tie_to_name, ratio));
 				ctl_parameter_info.get_parameter_rec_ptr_4_mod(pname)->tranform_type = ttied;
 			}
@@ -1666,8 +1689,15 @@ pair<string,double> Pest::enforce_par_limits(PerformanceLog* performance_log, Pa
 	const ParameterRec *p_rec;
 	Parameters upgrade_ctl_pars;
 	Parameters last_ctl_pars;
+	// is val within bnd_tol of the par's range from bnd
+	auto near_bnd = [bnd_tol](const ParameterRec* rec, double val, double bnd)
+	{
+		if ((rec->tranform_type == ParameterRec::TRAN_TYPE::LOG) && (val > 0.0) && (rec->lbnd > 0.0))
+			return abs(log10(val) - log10(bnd)) <= bnd_tol * (log10(rec->ubnd) - log10(rec->lbnd));
+		return abs(val - bnd) <= bnd_tol * (rec->ubnd - rec->lbnd);
+	};
 
-	if (pestpp_options.get_enforce_tied_bounds())
+	if (pestpp_options->get_enforce_tied_bounds())
 	{
 		upgrade_ctl_pars = base_par_transform.active_ctl2ctl_cp(upgrade_active_ctl_pars);
 		last_ctl_pars = base_par_transform.active_ctl2ctl_cp(last_active_ctl_pars);
@@ -1678,6 +1708,8 @@ pair<string,double> Pest::enforce_par_limits(PerformanceLog* performance_log, Pa
 		last_ctl_pars = last_active_ctl_pars;
 
 	}
+	// a copy on purpose - p.second gets adjusted below as scratch (zero value, facorig) and
+	// those adjustments must NOT land back in upgrade_ctl_pars
 	for (auto p : upgrade_ctl_pars)
 	{
 		/*if (pest_utils::lower_cp(p.first) == "s_xomehgwat")
@@ -1686,6 +1718,11 @@ pair<string,double> Pest::enforce_par_limits(PerformanceLog* performance_log, Pa
 		
 		p_rec = p_info.get_parameter_rec_ptr(p.first);
 		parchglim = p_rec->chglim;
+		// fixed pars never move, and a par that has not moved cannot break a change limit
+		// or a bound in this upgrade.  (a fixed par at 0 used to give a zero scaling factor
+		// here, since its 0 upgrade value is swapped for ubnd/4 below but last_val is not)
+		if ((p_rec->tranform_type == ParameterRec::TRAN_TYPE::FIXED) || (p.second == last_val))
+			continue;
 
 		if (p.second == 0.0)
 			p.second = p_rec->ubnd / 4.0;
@@ -1696,8 +1733,8 @@ pair<string,double> Pest::enforce_par_limits(PerformanceLog* performance_log, Pa
 		//apply facorig correction if needed
 		if (ctl_parameter_info.get_parameter_rec_ptr(p.first)->tranform_type == ParameterRec::TRAN_TYPE::NONE)
 		{
-			if (abs(p.second) < abs(orig_val) * facorig)
-				p.second = orig_val * facorig;
+			// facorig stands in for the current value only.  the value the upgrade wants is
+			// what gets tested against the limits, so it is left alone
 			if (abs(last_val) < abs(orig_val * facorig))
 				last_val = orig_val * facorig;
 		}
@@ -1767,19 +1804,21 @@ pair<string,double> Pest::enforce_par_limits(PerformanceLog* performance_log, Pa
 			}
 
 			else if (p.second < chg_lb)
+			{
 				temp = abs((last_val - chg_lb) / (last_val - p.second));
-			if ((temp > 1.0) || (temp < 0.0))
-			{
-				ss.str("");
-				ss << "Pest::enforce_par_limts() error: invalid lower parchglim scaling factor " << temp << " for par " << p.first << endl;
-				ss << " chglim:" << chg_lb << ", last_val:" << last_val << ", current_val:" << p.second << endl;
-				throw runtime_error(ss.str());
-			}
-			if (temp < scaling_factor)
-			{
-				scaling_factor = temp;
-				controlling_par = p.first;
-				control_type = "lower change limit";
+				if ((temp > 1.0) || (temp < 0.0))
+				{
+					ss.str("");
+					ss << "Pest::enforce_par_limts() error: invalid lower parchglim scaling factor " << temp << " for par " << p.first << endl;
+					ss << " chglim:" << chg_lb << ", last_val:" << last_val << ", current_val:" << p.second << endl;
+					throw runtime_error(ss.str());
+				}
+				if (temp < scaling_factor)
+				{
+					scaling_factor = temp;
+					controlling_par = p.first;
+					control_type = "lower change limit";
+				}
 			}
 		}
 
@@ -1789,12 +1828,12 @@ pair<string,double> Pest::enforce_par_limits(PerformanceLog* performance_log, Pa
 			// This parameter should have been frozen probably but somehow slipped through the cracks
 			// Perhaps due to tolerances or just barely being under/over
             // Check if both p.second and last_val are within bnd_tol of the upper bound
-            bool skip_ub = (abs(p_rec->ubnd - p.second) <= bnd_tol) && 
-                           (abs(p_rec->ubnd - last_val) <= bnd_tol);
+            // "within" is a fraction (bnd_tol) of the par's range, in log10 values for log pars,
+            // so it works the same whatever the par's units
+            bool skip_ub = near_bnd(p_rec, p.second, p_rec->ubnd) && near_bnd(p_rec, last_val, p_rec->ubnd);
 
             // Check if both p.second and last_val are within bnd_tol of the lower bound
-            bool skip_lb = (abs(p.second - p_rec->lbnd) <= bnd_tol) && 
-                           (abs(last_val - p_rec->lbnd) <= bnd_tol);
+            bool skip_lb = near_bnd(p_rec, p.second, p_rec->lbnd) && near_bnd(p_rec, last_val, p_rec->lbnd);
 
             // If close to either bound, skip the rest of the bound checking for this parameter
             if (skip_ub || skip_lb)
@@ -1905,44 +1944,39 @@ pair<Parameters,Parameters> Pest::get_effective_ctl_lower_upper_bnd(Parameters &
 	if (base_par_transform.get_tied_ptr()->get_items().size() == 0)
 		return pair<Parameters,Parameters>(lbnd,ubnd);
 	auto tt_items = base_par_transform.get_tied_ptr()->get_items();
-	double ref_bnd, tie_bnd, tie_ratio,dist_ratio,new_bnd;
-	double tie_val, ref_val;
+	// a tied par is ratio * its parent, so a parent move of dp moves the tied par by
+	// ratio * dp.  the room the tied par has to its own bounds, divided by the ratio, is the
+	// room the parent has.  a negative ratio swaps which tied bound limits which way.  a tied
+	// par at or past a bound gives no room that way, so the parent is held there
+	double ratio, ref_val, tie_val, room_down, room_up, p_down, p_up, new_bnd;
 	for (auto &tt_item : tt_items)
 	{
-		ref_val = pars.get_rec(tt_item.second.first);
+		const string& ref_name = tt_item.second.first;
+		ratio = tt_item.second.second;
+		if ((ratio == 0.0) || (!isfinite(ratio)))
+			continue;
+		ref_val = pars.get_rec(ref_name);
 		tie_val = pars.get_rec(tt_item.first);
-		
-		//lower bound
-		ref_bnd = ref_val - ctl_parameter_info.get_parameter_rec_ptr(tt_item.second.first)->lbnd;
-		tie_bnd = tie_val - ctl_parameter_info.get_parameter_rec_ptr(tt_item.first)->lbnd;
-		tie_ratio = tt_item.second.second;
-		if ((ref_bnd <= 0) || (tie_bnd <= 0))
-			new_bnd = ref_val;
+		const ParameterRec* tie_rec = ctl_parameter_info.get_parameter_rec_ptr(tt_item.first);
+		room_down = max(0.0, tie_val - tie_rec->lbnd);
+		room_up = max(0.0, tie_rec->ubnd - tie_val);
+		if (ratio > 0.0)
+		{
+			p_down = room_down / ratio;
+			p_up = room_up / ratio;
+		}
 		else
 		{
-			dist_ratio = tie_bnd / ref_bnd;
-			new_bnd = ref_val - (dist_ratio * ref_bnd);
+			p_down = room_up / -ratio;
+			p_up = room_down / -ratio;
 		}
-		if (new_bnd > lbnd.get_rec(tt_item.second.first))
-		{
-			lbnd.update_rec(tt_item.second.first, new_bnd);
-		}
-		
-		//upper bound
-		ref_bnd = ctl_parameter_info.get_parameter_rec_ptr(tt_item.second.first)->ubnd - ref_val;
-		tie_bnd = ctl_parameter_info.get_parameter_rec_ptr(tt_item.first)->ubnd - tie_val;
-		tie_ratio = tt_item.second.second;
-		if ((ref_bnd <= 0) || (tie_bnd <= 0))
-			new_bnd = ref_val;
-		else
-		{
-			dist_ratio = tie_bnd / ref_bnd;
-			new_bnd = ref_val + (dist_ratio * ref_bnd);
-		}
-		if (new_bnd < ubnd.get_rec(tt_item.second.first))
-		{
-			ubnd.update_rec(tt_item.second.first, new_bnd);
-		}
+
+		new_bnd = ref_val - p_down;
+		if (new_bnd > lbnd.get_rec(ref_name))
+			lbnd.update_rec(ref_name, new_bnd);
+		new_bnd = ref_val + p_up;
+		if (new_bnd < ubnd.get_rec(ref_name))
+			ubnd.update_rec(ref_name, new_bnd);
 	}
 	return pair<Parameters,Parameters>(lbnd,ubnd);
 }
@@ -2038,7 +2072,7 @@ void Pest::assign_da_cycles(ofstream &f_rec)
 
 		}
 		vector<string> missing, obs_vec;
-		for (auto pp: obs_cycle_dci_map)
+		for (const auto& pp : obs_cycle_dci_map)
 		{
 			obs_vec.push_back(pp.first);
 		}
@@ -2822,7 +2856,7 @@ map<string, double> Pest::get_pars_at_near_bounds(const Parameters & pars, doubl
 	 const ParameterRec *p_rec;
 	 ParameterInfo &pinfo = ctl_parameter_info;
 	 double v;
-	 for (auto p : pars)
+	 for (const auto& p : pars)
 	 {
 		 p_rec = pinfo.get_parameter_rec_ptr(p.first);
 		 v = (p_rec->ubnd - (tol * p_rec->ubnd));
@@ -2841,16 +2875,8 @@ map<string, double> Pest::get_pars_at_near_bounds(const Parameters & pars, doubl
  * @brief Destructor for .
  */
 Pest::~Pest() {
-	if (regul_scheme_ptr != 0)
-	{
-		try
-		{
-			delete regul_scheme_ptr;
-		}
-		catch (...)
-		{
-		}
-	}
+	// regul_scheme_ptr is a shared_ptr now: no manual delete, and copies made by
+	// get_child_pest() no longer double-free the shared DynamicRegularization.
     base_group_info.free_mem();
 }
 
@@ -3013,9 +3039,12 @@ void Pest::tokens_to_par_rec(ofstream &f_rec, const vector<string>& tokens, Tran
         throw_control_file_error(f_rec,"denormal parlbnd '"+tokens[4]+"' for parameter "+tokens[0]);
     if ((pi.ubnd != 0) && (!isnormal(pi.ubnd)))
         throw_control_file_error(f_rec,"denormal parubnd '"+tokens[5]+"' for parameter "+tokens[0]);
-    if ((pi.scale != 0) && (!isnormal(pi.scale)))
+    // check the values just read (pi.scale and pi.offset are not set until further down)
+    if (scale == 0.0)
+        throw_control_file_error(f_rec,"scale '"+tokens[7]+"' for parameter "+tokens[0]+" is zero, the model would only ever get the offset");
+    if (!isnormal(scale))
         throw_control_file_error(f_rec,"denormal scale '"+tokens[7]+"' for parameter "+tokens[0]);
-    if ((pi.offset != 0) && (!isnormal(pi.offset)))
+    if ((offset != 0) && (!isnormal(offset)))
         throw_control_file_error(f_rec,"denormal offset '"+tokens[8]+"' for parameter "+tokens[0]);
 
     if (control_info.numcom > 1)
@@ -3186,7 +3215,14 @@ void Pest::tokens_to_obs_rec(ofstream& f_rec, const vector<string> &tokens)
 void Pest::tokens_to_pi_rec(ofstream& f_rec, const string& line_upper)
 {
 	string first = line_upper.substr(0, 1);
-	if (!prior_info_string.empty() && first != "&") {
+	// a continuation line: the rest of the line, without the '&', belongs to the equation being read
+	if (first == "&")
+	{
+		prior_info_string.append(" ");
+		prior_info_string.append(line_upper.substr(1));
+		return;
+	}
+	if (!prior_info_string.empty()) {
 		pair<string, string> pi_name_group = prior_info.AddRecord(prior_info_string);
 		ctl_ordered_pi_names.push_back(pi_name_group.first);
 		vector<string>::iterator is = find(ctl_ordered_obs_group_names.begin(), ctl_ordered_obs_group_names.end(), pi_name_group.second);
@@ -3195,10 +3231,6 @@ void Pest::tokens_to_pi_rec(ofstream& f_rec, const string& line_upper)
 			ctl_ordered_obs_group_names.push_back(pi_name_group.second);
 		}
 		prior_info_string.clear();
-	}
-	else if (first == "&") {
-		prior_info_string.append(" ");
-		
 	}
 	prior_info_string.append(line_upper);
 
@@ -3342,7 +3374,9 @@ void Pest::release_unused_for_agent()
     //base_group_info.clear();
     prior_info.clear();
     base_group_info.free_mem();
-    regul_scheme_ptr = NULL;
+    // drop this Pest's share of the regul scheme; if a parent still holds it (agent
+    // child Pest), the object survives via the parent's shared_ptr.
+    regul_scheme_ptr.reset();
 
 }
 
@@ -3361,7 +3395,7 @@ map<string, double> Pest::get_ext_file_double_map(const string& section_name, co
 	map<string, string> str_map = get_ext_file_string_map(section_name, col_name);
 	map<string, double> val_map;
 	double val;
-	for (auto sval : str_map)
+	for (const auto& sval : str_map)
 	{
 		try
 		{

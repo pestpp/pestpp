@@ -130,6 +130,12 @@ void RunManagerAbstract::reinitialize(const string &_filename)
 	// Note: failed_file_stor and all_file_stor are intentionally NOT reset here
 	// so that failed runs and the full run history accumulate across all
 	// iterations/batches.
+
+	// Screening exemptions are the opposite case: they are keyed by run id, and run ids are
+	// reissued from zero for the batch being set up here. Carrying one over would exempt
+	// whichever unrelated realization inherits the number, which is worse than not exempting
+	// at all - it would be silent, and it would protect the wrong run.
+	screen_exempt.clear();
 }
 
 /**
@@ -407,11 +413,8 @@ const std::map<std::string,std::vector<int>> RunManagerAbstract::get_run_info_ma
     for (int id=0; id<n_runs; ++id)
     {
         file_stor.get_info(id,status,info,info_val);
-        if (run_info_map.find(info)==run_info_map.end())
-        {
-            run_info_map[info] = vector<int>();
-        }
-        run_info_map.at(info).push_back(id);
+        // [] seeds the empty vector for a new info string
+        run_info_map[info].push_back(id);
     }
     return run_info_map;
 }
@@ -577,10 +580,12 @@ bool RunManagerAbstract::get_observations_vec(int run_id, vector<double> &data_v
  */
  void  RunManagerAbstract::update_run_failed(int run_id)
  {
+	 // a run over the threshold stays over it, so only the failure that takes it over counts
+	 bool already_exceeded = n_run_failures_exceeded(run_id);
 	 file_stor.update_run_failed(run_id);
 
 	 // If this run just crossed the failure threshold, record it in the failed runs file
-	 if (n_run_failures_exceeded(run_id))
+	 if ((!already_exceeded) && (n_run_failures_exceeded(run_id)))
 	 {
 		 vector<double> pars_vec, obs_vec;
 		 string info_txt;

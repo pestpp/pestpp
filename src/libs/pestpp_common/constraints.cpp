@@ -10,6 +10,7 @@
 #include <vector>
 #include <random>
 #include <iterator>
+#include <unordered_map>
 #include <Eigen/Dense>
 #include <Eigen/SparseCholesky>
 
@@ -278,10 +279,8 @@ Constraints::Constraints(Pest& _pest_scenario, FileManager* _file_mgr_ptr, Outpu
 	jco(*_file_mgr_ptr, _of_wr)
 {
 
-	use_fosm = false;
-	std_weights = false;
-	probit_val = 0.0;
 	stack_runs_processed = false;
+	keep_existing_stacks = false;
 	stack_pe.set_pest_scenario_ptr(&_pest_scenario);
 	nested_pe.set_pest_scenario_ptr(&_pest_scenario);
 
@@ -294,6 +293,29 @@ Constraints::Constraints(Pest& _pest_scenario, FileManager* _file_mgr_ptr, Outpu
  * @param ctl_ord_dec_var_names Description.
  * @param _dbl_max Description.
  */
+/**
+ * @brief Split a nested stack row name '<stack real>||<member>' into its two parts.
+ *
+ * @param n the row name
+ * @param which "par" or "obs", for the error message
+ */
+pair<string, string> Constraints::split_nested_stack_name(const string& n, const string& which)
+{
+	if (n.find(NESTED_STACK_NAME_SEP) == string::npos)
+		throw_constraints_error("no nested stack name sep chars ('" +
+			NESTED_STACK_NAME_SEP + "') in " + which + " stack name: " + n);
+	vector<string> tokens;
+	pest_utils::tokenize(n, tokens, NESTED_STACK_NAME_SEP);
+	if (tokens.size() > 2)
+		throw_constraints_error("too many nested stack name sep chars ('" +
+			NESTED_STACK_NAME_SEP + "') in " + which + " stack name: " + n);
+	if (tokens.size() < 2)
+		throw_constraints_error("too few entries in split nested stack name: " + n +
+			", expecting <stack_name>" + NESTED_STACK_NAME_SEP + "<member_name>");
+	return pair<string, string>(tokens[0], tokens[1]);
+}
+
+
 void Constraints::initialize(vector<string>& ctl_ord_dec_var_names, double _dbl_max)
 {
 	/* initialize the constraint class, most of this is to deal with chances*/
@@ -304,26 +326,10 @@ void Constraints::initialize(vector<string>& ctl_ord_dec_var_names, double _dbl_
 	//current_constraints_sim_ptr = _current_constraints_sim_ptr;
 	//same for dec var values
 	//current_pars_and_dec_vars_ptr = _current_pars_and_dec_vars_ptr;
-	//check for a stack size arg - if positive, then use stacks for chances
+	//check for a stack size arg - if positive, then use stacks for chances. stack_size is
+	//seeded from the option but is later re-set to the loaded stack's actual row count, so it
+	//stays a member; get_use_fosm()/get_use_robust()/get_std_weights() are now live-derived (see the getters).
 	stack_size = pest_scenario.get_pestpp_options().get_opt_stack_size();
-	//an existing parameter stack for chances
-	string par_stack_name = pest_scenario.get_pestpp_options().get_opt_par_stack();
-	//maybe even an existing observations (e.g. constraints) stack!
-	string obs_stack_name = pest_scenario.get_pestpp_options().get_opt_obs_stack();
-	//check for sqp risk
-	double sqp_risk = pest_scenario.get_pestpp_options().get_sqp_risk();
-	//by default, we want to use fosm for chances, but it any
-	//of those stack options were passed, then use stacks instead
-	use_fosm = true;
-	use_stosag = false;
-	if (sqp_risk != 0.50)
-	{
-		use_stosag = true;
-		use_fosm = false;
-	}
-	std_weights = pest_scenario.get_pestpp_options().get_opt_std_weights();
-	if ((!std_weights) && ((stack_size > 0) || (par_stack_name.size() > 0) || (obs_stack_name.size() > 0)))
-		use_fosm = false;
 	//initialize the stack containers (ensemble class instances)
 	stack_pe.set_pest_scenario(&pest_scenario);
 	stack_pe.set_rand_gen(&rand_gen);
@@ -440,14 +446,22 @@ void Constraints::initialize(vector<string>& ctl_ord_dec_var_names, double _dbl_
 		if (nobszw > 0)
 			cout << "Warning: " << nobszw << " of the observation constraints/objectives (see rec file for list) have 0.0 weight, skipping" << endl;
 
-		//look for prior information constraints
+		//look for prior information constraints. like the obs constraints, a zero weighted
+		//prior info eq is skipped
 		const PriorInformation* pinfo = pest_scenario.get_prior_info_ptr();
 		PriorInformationRec pi_rec;
+		int npizw = 0;
 		for (auto& pi_name : pest_scenario.get_ctl_ordered_pi_names())
 		{
 			group = pinfo->get_pi_rec(pi_name).get_group();
 			if (find(start, end, group) != end)
 			{
+				if (pinfo->get_pi_rec(pi_name).get_weight() == 0.0)
+				{
+					npizw++;
+					f_rec << "Warning: prior information constraint/objective " << pi_name << " has 0.0 weight, skipping" << endl;
+					continue;
+				}
 				ctl_ord_pi_constraint_names.push_back(pi_name);
 				pi_rec = pinfo->get_pi_rec(pi_name);
 				//pi_constraint_factors[pi_name] = pi_rec.get_atom_factors();
@@ -455,6 +469,8 @@ void Constraints::initialize(vector<string>& ctl_ord_dec_var_names, double _dbl_
 				constraints_pi.AddRecord(pi_name, &pi_rec);
 			}
 		}
+		if (npizw > 0)
+			cout << "Warning: " << npizw << " of the prior information constraints/objectives (see rec file for list) have 0.0 weight, skipping" << endl;
 
 		//check the pi constraint factors for compatibility with available
 		start = ctl_ord_dec_var_names.begin();
@@ -568,36 +584,27 @@ void Constraints::initialize(vector<string>& ctl_ord_dec_var_names, double _dbl_
 	//------------------------------------------
 	//  ---  chance constraints  ---
 	//------------------------------------------
-	if (use_stosag)
-		risk = pest_scenario.get_pestpp_options().get_sqp_risk();
-	else
-		risk = pest_scenario.get_pestpp_options().get_opt_risk();
-	if (risk != 0.5)
+	// raw (unclamped) risk, for one-time validation and the reset-note logging; the live
+	// value used everywhere else comes from get_risk() (which clamps).
+	double raw_risk = pest_scenario.get_pestpp_options().get_opt_risk();
+	if (get_use_chance())
 	{
 		pfm.log_event("initializing chance constraints/objectives");
-		use_chance = true;
-		
 
 		//make sure risk value is valid
-		if ((risk > 1.0) || (risk < 0.0))
+		if ((raw_risk > 1.0) || (raw_risk < 0.0))
 			throw_constraints_error("++opt_risk parameter must between 0.0 and 1.0");
 
-		//reset risk extreme risk values
-		if (risk > 0.999)
-		{
-			f_rec << endl << "  ---  note: resetting risk value of " << risk << " to a practical value of " << 0.999 << endl << endl;
-			risk = 0.999;
-		}
-		if (risk < 0.001)
-		{
-			f_rec << endl << "  ---  note: resetting risk value of " << risk << " to a practical value of " << 0.001 << endl << endl;
-			risk = 0.001;
-		}
+		//note extreme risk values that get_risk() clamps to a practical range
+		if (raw_risk > 0.999)
+			f_rec << endl << "  ---  note: resetting risk value of " << raw_risk << " to a practical value of " << 0.999 << endl << endl;
+		if (raw_risk < 0.001)
+			f_rec << endl << "  ---  note: resetting risk value of " << raw_risk << " to a practical value of " << 0.001 << endl << endl;
 
-		probit_val = get_probit();
         initialize_chance_schedule(f_rec);
+        initialize_stack_size_schedule(f_rec);
 		//if the std weight options was selected, use it - it overrides all other options
-		if (std_weights)
+		if (get_std_weights())
 		{
 			double std, var;
 			cout << "++opt_std_weights = True, using weights as chance constraint/objective uncertainty" << endl;
@@ -613,7 +620,7 @@ void Constraints::initialize(vector<string>& ctl_ord_dec_var_names, double _dbl_
 			}
 		}
 		//otherwise, if no stack options, use fosm
-		else if (use_fosm)
+		else if (get_use_fosm())
 		{
 			//make sure there is at least one non-decision var adjustable parameter
 			if (adj_par_names.size() == 0)
@@ -631,7 +638,7 @@ void Constraints::initialize(vector<string>& ctl_ord_dec_var_names, double _dbl_
 				}
 			}
 
-			f_rec << "  using FOSM-based chance constraints/objectives with risk = " << risk << endl;
+			f_rec << "  using FOSM-based chance constraints/objectives with risk = " << get_risk() << endl;
 
 			parcov.try_from(pest_scenario, *file_mgr_ptr);
 			vector<string> drop;
@@ -646,17 +653,10 @@ void Constraints::initialize(vector<string>& ctl_ord_dec_var_names, double _dbl_
 			//build the nz_obs obs_cov
 			if (nz_obs_names.size() != 0)
 			{
-				ObservationInfo oi = pest_scenario.get_ctl_observation_info();
+				const ObservationInfo& oi = pest_scenario.get_ctl_observation_info();
 				map<string, double> obs_std = pest_scenario.get_ext_file_double_map("observation data external", "standard_deviation");
 				obscov.from_observation_weights(file_mgr_ptr->rec_ofstream(), nz_obs_names, oi, vector<string>(), null_prior, obs_std);
 			}
-		}
-		else if (use_stosag && pest_scenario.get_pestpp_options().get_opt_stack_size() < 0)
-		{
-			// StoSAG mode: no stack setup needed, will use existing ensemble for risk shifting
-			f_rec << "  using chance constraints/objectives with risk = " << risk << endl;
-			f_rec << "  using existing ensemble for constraint shifting, no separate stack needed" << endl;
-			// No stack operations needed - the ensemble will be provided by SQP when needed
 		}
 		//otherwise, stack time baby!
 		else
@@ -673,7 +673,7 @@ void Constraints::initialize(vector<string>& ctl_ord_dec_var_names, double _dbl_
 			//if a par stack wasn't passed, draw one
 			if (par_csv.size() == 0)
 			{
-				if ((stack_size == 0) && (obs_stack_name.size() == 0))
+				if ((stack_size == 0) && (pest_scenario.get_pestpp_options().get_opt_obs_stack().size() == 0))
 					throw_constraints_error("++opt_stack_size is zero");
 				else if (stack_size > 0)
 				{
@@ -707,7 +707,7 @@ void Constraints::initialize(vector<string>& ctl_ord_dec_var_names, double _dbl_
 						throw_constraints_error(string("error processing par stack"));
 					}
 				}
-				else if ((par_ext.compare("jcb") == 0) || (par_ext.compare("jco") == 0))
+				else if ((par_ext.compare("jcb") == 0) || (par_ext.compare("jco") == 0) || (par_ext.compare("bin") == 0))
 				{
 					pfm.log_event("loading par stack from binary file " + par_csv);
 					try
@@ -726,7 +726,7 @@ void Constraints::initialize(vector<string>& ctl_ord_dec_var_names, double _dbl_
 				}
 				else
 				{
-					throw_constraints_error("unrecognized par stack extension, looking for csv, jcb, jco.  found: " + par_ext);
+					throw_constraints_error("unrecognized par stack extension, looking for csv, jcb, jco, bin.  found: " + par_ext);
 				}
 				vector<string> snames = stack_pe.get_var_names();
 				set<string> pset(snames.begin(), snames.end());
@@ -750,63 +750,46 @@ void Constraints::initialize(vector<string>& ctl_ord_dec_var_names, double _dbl_
 				}
 				
 				//a restart with "all"
-				if ((obs_csv.size() > 0) && (pest_scenario.get_pestpp_options().get_opt_chance_points() == "ALL"))
+				if ((obs_csv.size() > 0) && (pest_scenario.get_pestpp_options().get_opt_chance_points() != "SINGLE"))
 				{
 
 					stack_pe.transform_ip(ParameterEnsemble::transStatus::CTL);
-					vector<string> tokens, keep_org_names, keep_new_names, var_names = stack_pe.get_var_names();
-					string member_name, last_member_name = "";
+					vector<string> var_names = stack_pe.get_var_names();
+					//rows are grouped by member name, not by where they sit in the file, so a file
+					//whose rows are not in member order reads the same as one that is
+					vector<string> member_order;
+					map<string, pair<vector<string>, vector<string>>> member_rows;
 					for (auto n : stack_pe.get_real_names())
 					{
-						if (n.find_first_of(NESTED_STACK_NAME_SEP) == string::npos)
-							throw_constraints_error("no nested stack name sep chars ('" +
-								NESTED_STACK_NAME_SEP + "') in par stack name: " + n);
-						else
-						{
-							tokens.clear();
-							pest_utils::tokenize(n,tokens, NESTED_STACK_NAME_SEP);
-							if (tokens.size() > 2)
-							{
-								throw_constraints_error("too many nested stack name sep chars ('" +
-									NESTED_STACK_NAME_SEP + "') in par stack name: " + n);
-							}
-							if (tokens.size() < 2)
-							{
-								throw_constraints_error("too few entries in split nested stack name: "+n+
-									", expecting <stack_name>"+NESTED_STACK_NAME_SEP+"<member_name>");
-							}
-							member_name = tokens[1];
-							if (member_name != last_member_name)
-							{
-								Parameters ctl_pars = pest_scenario.get_ctl_parameters();
-								Eigen::VectorXd real = stack_pe.get_real_vector(n);
-								ctl_pars.update_without_clear(var_names, real);
-								stack_pe_map[member_name] = ctl_pars;
-								last_member_name = member_name;
-								keep_org_names.clear();
-								keep_new_names.clear();
-								keep_org_names.push_back(n);
-								keep_new_names.push_back(tokens[0]);
-							}
-							else
-							{
-								keep_org_names.push_back(n);
-								keep_new_names.push_back(tokens[0]);
-							}
-
-						}
+						pair<string, string> sm = split_nested_stack_name(n, "par");
+						if (member_rows.find(sm.second) == member_rows.end())
+							member_order.push_back(sm.second);
+						member_rows[sm.second].first.push_back(n);
+						member_rows[sm.second].second.push_back(sm.first);
 					}
-					//set the stack pe attribute in case the chances need to be recalc'd
-					Eigen::MatrixXd real_mat = stack_pe.get_eigen(keep_org_names, vector<string>());
-					stack_pe = ParameterEnsemble(&pest_scenario, &rand_gen, real_mat, keep_new_names, var_names);
+					for (auto& member_name : member_order)
+					{
+						Parameters ctl_pars = pest_scenario.get_ctl_parameters();
+						Eigen::VectorXd real = stack_pe.get_real_vector(member_rows.at(member_name).first[0]);
+						ctl_pars.update_without_clear(var_names, real);
+						//store in numeric (transformed) space, the same as add_runs() does
+						pest_scenario.get_base_par_tran_seq().ctl2numeric_ip(ctl_pars);
+						stack_pe_map[member_name] = stack_member_dv_pars(ctl_pars);
+					}
+					//set the stack pe attribute in case the chances need to be recalc'd: one member's
+					//full set of stack rows (they all share the same stack realizations)
+					const pair<vector<string>, vector<string>>& last_rows = member_rows.at(member_order.back());
+					Eigen::MatrixXd real_mat = stack_pe.get_eigen(last_rows.first, vector<string>());
+					stack_pe = ParameterEnsemble(&pest_scenario, &rand_gen, real_mat, last_rows.second, var_names);
 				}
 
 				if ((size_passed) && (stack_pe.shape().first > stack_size))
 				{
 					vector<int> drop_rows;
-					for (int i = stack_size - 1; i < stack_pe.shape().first; i++)
+					//keep rows 0..stack_size-1
+					for (int i = stack_size; i < stack_pe.shape().first; i++)
 						drop_rows.push_back(i);
-					f_rec << "droppping " << drop_rows.size() << "realizations from par stack b/c of ++opt_stack_size req" << endl;
+					f_rec << "droppping " << drop_rows.size() << " realizations from par stack b/c of ++opt_stack_size req" << endl;
 					stack_pe.drop_rows(drop_rows);
 				}
 			}
@@ -859,7 +842,7 @@ void Constraints::initialize(vector<string>& ctl_ord_dec_var_names, double _dbl_
 						throw_constraints_error(string("error processing obs stack"));
 					}
 				}
-				else if ((obs_ext.compare("jcb") == 0) || (obs_ext.compare("jco") == 0))
+				else if ((obs_ext.compare("jcb") == 0) || (obs_ext.compare("jco") == 0) || (obs_ext.compare("bin") == 0))
 				{
 					pfm.log_event("loading obs stack from binary file+ " + obs_csv);
 					try
@@ -878,7 +861,7 @@ void Constraints::initialize(vector<string>& ctl_ord_dec_var_names, double _dbl_
 				}
 				else
 				{
-					throw_constraints_error("unrecognized obs stack extension, looking for csv, jcb, jco.  found: " + obs_ext);
+					throw_constraints_error("unrecognized obs stack extension, looking for csv, jcb, jco, bin.  found: " + obs_ext);
 				}
 				vector<string> snames = stack_oe.get_var_names();
 				set<string> pset(snames.begin(), snames.end());
@@ -893,75 +876,65 @@ void Constraints::initialize(vector<string>& ctl_ord_dec_var_names, double _dbl_
                     stack_size = stack_oe.shape().first;
                 }
 				//a restart with "all"
-				if ((stack_pe_map.size() > 0) && (pest_scenario.get_pestpp_options().get_opt_chance_points() == "ALL"))
+				if ((stack_pe_map.size() > 0) && (pest_scenario.get_pestpp_options().get_opt_chance_points() != "SINGLE"))
 				{
 					if (par_csv.size() == 0)
 					{
 						throw_constraints_error("restarting with opt_chance_points=='all' requires both the par and obs nested stack files");
 
 					}
-					vector<string> tokens, keep_org_names, keep_new_names, var_names = stack_pe.get_var_names();
-					missing.clear();
-					string member_name, last_member_name = "";
+					//group the rows by member name, as for the par stack
+					vector<string> member_order;
+					map<string, pair<vector<string>, vector<string>>> member_rows;
 					for (auto n : stack_oe.get_real_names())
 					{
-						if (n.find_first_of(NESTED_STACK_NAME_SEP) == string::npos)
-							throw_constraints_error("no nested stack name sep chars ('" +
-								NESTED_STACK_NAME_SEP + "') in obs stack name: " + n);
-						else
+						pair<string, string> sm = split_nested_stack_name(n, "obs");
+						if (member_rows.find(sm.second) == member_rows.end())
+							member_order.push_back(sm.second);
+						member_rows[sm.second].first.push_back(n);
+						member_rows[sm.second].second.push_back(sm.first);
+					}
+					//members in only one of the two files can't be used: drop them from both and
+					//say which they are
+					vector<string> obs_only, par_only;
+					stringstream wss;
+					for (auto& member_name : member_order)
+					{
+						if (stack_pe_map.find(member_name) == stack_pe_map.end())
 						{
-							tokens.clear();
-							pest_utils::tokenize(n, tokens, NESTED_STACK_NAME_SEP);
-							if (tokens.size() > 2)
-							{
-								throw_constraints_error("too many nested stack name sep chars ('" +
-									NESTED_STACK_NAME_SEP + "') in obs stack name: " + n);
-							}
-							if (tokens.size() < 2)
-							{
-								throw_constraints_error("too few entries in split nested stack name: " + n +
-									", expecting <stack_name>" + NESTED_STACK_NAME_SEP + "<member_name>");
-							}
-							member_name = tokens[1];
-							if (last_member_name == "")
-								last_member_name = member_name;
-							if (stack_pe_map.find(member_name) == stack_pe_map.end())
-								missing.push_back(member_name);
-							else if (member_name != last_member_name)
-							{
-								Eigen::MatrixXd stack_mat = stack_oe.get_eigen(keep_org_names,vector<string>());
-								ObservationEnsemble _oe_stack(&pest_scenario, &rand_gen, stack_mat, keep_new_names, stack_oe.get_var_names());
-								stack_oe_map[last_member_name] = _oe_stack;
-								last_member_name = member_name;
-								keep_org_names.clear();
-								keep_org_names.push_back(n);
-								keep_new_names.clear();
-								keep_new_names.push_back(tokens[0]);
-							}
-							else
-							{
-								keep_new_names.push_back(tokens[0]);
-								keep_org_names.push_back(n);
-							}
-
+							obs_only.push_back(member_name);
+							continue;
 						}
+						const pair<vector<string>, vector<string>>& rows = member_rows.at(member_name);
+						Eigen::MatrixXd stack_mat = stack_oe.get_eigen(rows.first, vector<string>());
+						ObservationEnsemble _oe_stack(&pest_scenario, &rand_gen, stack_mat, rows.second, stack_oe.get_var_names());
+						stack_oe_map[member_name] = _oe_stack;
 					}
-					if (keep_org_names.size() > 0)
-					{
-						Eigen::MatrixXd stack_mat = stack_oe.get_eigen(keep_org_names, vector<string>());
-						ObservationEnsemble _oe_stack(&pest_scenario, &rand_gen, stack_mat, keep_new_names, stack_oe.get_var_names());
-						stack_oe_map[last_member_name] = _oe_stack;
-					}
-					
-					if (missing.size() > 0)
-					{
-						if (missing.size() == stack_pe_map.size())
-							throw_constraints_error("all nested par stack names are missing from nested obs stack");
-						for (auto m : missing)
-							stack_pe_map.erase(m);
-					}
+					for (auto& pm : stack_pe_map)
+						if (member_rows.find(pm.first) == member_rows.end())
+							par_only.push_back(pm.first);
+					for (auto& m : par_only)
+						stack_pe_map.erase(m);
 					if (stack_oe_map.size() == 0)
-						throw_constraints_error("no nested obs stack names could be matched to nested par stack names...");
+						throw_constraints_error("none of the members in the nested obs stack file are in the nested par stack file");
+					if (obs_only.size() > 0)
+					{
+						wss.str("");
+						wss << "WARNING: " << obs_only.size() << " member(s) in the nested obs stack are not in the nested par stack, not using their stacks: ";
+						for (auto& m : obs_only)
+							wss << m << " ";
+						f_rec << wss.str() << endl;
+						cout << wss.str() << endl;
+					}
+					if (par_only.size() > 0)
+					{
+						wss.str("");
+						wss << "WARNING: " << par_only.size() << " member(s) in the nested par stack are not in the nested obs stack, not using their stacks: ";
+						for (auto& m : par_only)
+							wss << m << " ";
+						f_rec << wss.str() << endl;
+						cout << wss.str() << endl;
+					}
 					
 
 				}
@@ -969,17 +942,24 @@ void Constraints::initialize(vector<string>& ctl_ord_dec_var_names, double _dbl_
 				else if (((size_passed) || (stack_pe.shape().first > 0)) && (stack_oe.shape().first > stack_size))
 				{
 					vector<int> drop_rows;
-					for (int i = stack_size - 1; i < stack_oe.shape().first; i++)
+					//keep rows 0..stack_size-1
+					for (int i = stack_size; i < stack_oe.shape().first; i++)
 						drop_rows.push_back(i);
-					f_rec << "droppping " << drop_rows.size() << "realizations from obs stack b/c of ++opt_stack_size req" << endl;
+					f_rec << "droppping " << drop_rows.size() << " realizations from obs stack b/c of ++opt_stack_size req" << endl;
 					stack_oe.drop_rows(drop_rows);
+				}
+				if (stack_oe_map.size() > 0)
+					check_stack_outliers(stack_oe_map, 0);
+				else
+				{
+					map<string, ObservationEnsemble> single_stack;
+					single_stack[""] = stack_oe;
+					check_stack_outliers(single_stack, 0);
 				}
 				stack_runs_processed = true;
 			}
 		}
 	}
-	//otherwise, dont use chance constraints
-	else use_chance = false;
 }
 
 /**
@@ -1020,13 +1000,13 @@ void Constraints::initial_report()
 		cout << "..." << ctl_ord_pi_constraint_names.size() << " pi-based constraints, see rec file for listing" << endl;
 	}
 
-	if (use_chance)
+	if (get_use_chance())
 	{
 		f_rec << endl << endl << "  ---  chance constraint/objective FOSM information  ---  " << endl;
-		if (use_fosm)
+		if (get_use_fosm())
 		{
 			f_rec << "...using FOSM-based chance constraints/objectives" << endl;
-			f_rec << "...++opt_risk and corresponding probit function value: " << setw(10) << risk << setw(20) << probit_val << endl;
+			f_rec << "...++opt_risk and corresponding probit function value: " << setw(10) << get_risk() << setw(20) << get_probit() << endl;
 			f_rec << "...number of non-zero weight observations for FOSM calcs: " << num_nz_obs() << endl;
 		}
 		else
@@ -1036,7 +1016,7 @@ void Constraints::initial_report()
 		f_rec << "...number of adjustable parameters for chance constraint/objective calcs: " << num_adj_pars() << endl;
 		
 		f_rec << "...repeat chance constraint/objective calculations every: " << pest_scenario.get_pestpp_options().get_opt_recalc_fosm_every() << " iterations" << endl << endl;
-		if (use_fosm)
+		if (get_use_fosm())
 		{
 			f_rec << "   adjustable parameters used in FOSM calculations:" << endl;
 			int i = 1;
@@ -1048,7 +1028,7 @@ void Constraints::initial_report()
 				i++;
 			}
 			f_rec << endl;
-			if ((num_nz_obs() == 0) && (use_fosm))
+			if ((num_nz_obs() == 0) && (get_use_fosm()))
 			{
 				f_rec << endl << endl << "...Note: No nonzero weight observations found." << endl;
 				f_rec << "...Prior constraint/objective uncertainty will be used in FOSM-based calculations" << endl;
@@ -1067,10 +1047,10 @@ void Constraints::initial_report()
 				f_rec << endl;
 			}
 		}
-		cout << "...opt_risk = " << risk;
-		if (std_weights)
+		cout << "...opt_risk = " << get_risk();
+		if (get_std_weights())
 			cout << ", using FOSM-based chance constraints with the weights of non-zero-weighted constraints as standard deviation" << endl;
-		else if (use_fosm)
+		else if (get_use_fosm())
 			cout << ", using FOSM-based chance constraints with " << adj_par_names.size() << " adjustable parameters" << endl;
 		else
 			cout << ", using stack-based chance constraints with " << stack_pe.shape().first << " realizations" << endl;
@@ -1088,12 +1068,12 @@ void Constraints::initial_report()
 void Constraints::update_chance_offsets()
 {
 	/* recalculate the chance bits*/
-	if ((!use_chance) || (std_weights))
+	if ((!get_use_chance()) || (get_std_weights()))
 		return;
 	prior_const_var.clear();
 	post_const_var.clear();
 	//if we are using FOSM basd chance constraints, we need to do some new fosm calcs
-	if (use_fosm)
+	if (get_use_fosm())
 	{
 		ofstream& f_rec = file_mgr_ptr->rec_ofstream();
 		cout << "  ---  calculating FOSM-based chance constraint/objective components  ---  " << endl;
@@ -1245,13 +1225,14 @@ vector<double> Constraints::get_sum_of_violations(ParameterEnsemble& pe, Observa
  *
  * @return Description.
  */
-ObservationEnsemble Constraints::get_chance_shifted_constraints(ParameterEnsemble& pe, ObservationEnsemble& oe, int gen, string risk_obj, string opt_member)
+ObservationEnsemble Constraints::get_chance_shifted_constraints(ParameterEnsemble& pe, ObservationEnsemble& oe, int gen, string risk_obj, string opt_member,
+	const vector<string>& obs_obj_names)
 {
     stringstream ss;
     ss.str("");
     ss << file_mgr_ptr->get_base_filename() << "." << gen << ".population_stack_summary.csv";
     ofstream csv;
-    if (!use_fosm) {
+    if (!get_use_fosm()) {
         csv.open(ss.str());
 
         if (csv.bad()) {
@@ -1262,7 +1243,7 @@ ObservationEnsemble Constraints::get_chance_shifted_constraints(ParameterEnsembl
 	map<string, double> risk_map;
 	for (auto& rname : pe.get_real_names())
 	{
-		risk_map[rname] = risk;
+		risk_map[rname] = get_risk();
 	}
 	pe.update_var_map();
 	map<string, int> vm = pe.get_var_map();
@@ -1300,7 +1281,7 @@ ObservationEnsemble Constraints::get_chance_shifted_constraints(ParameterEnsembl
 			shifted_oe.replace(i, sim_shifted);
 			//cout << *shifted_oe.get_eigen_ptr() << endl;
 			//cout << endl;
-			if (!use_fosm) {
+			if (!get_use_fosm()) {
                 for (auto &constraint : ctl_ord_obs_constraint_names) {
                     csv << rnames[i] << "," << opt_member << "," << constraint << ",";
                     csv << risk_map[rnames[i]] << "," << stack_mean.at(constraint) << "," << stack_std.at(constraint)
@@ -1335,6 +1316,9 @@ ObservationEnsemble Constraints::get_chance_shifted_constraints(ParameterEnsembl
 			{
 				real_vec = shifted_oe.get_real_vector(real_name);
 				sim.update_without_clear(onames, real_vec);
+				//keep this member's own run so members that aren't in the stack can be placed
+				//against it in constraint/objective space
+				stack_member_sim_map[real_name] = stack_member_out_sim(sim, obs_obj_names);
 				sim_shifted = get_stack_shifted_chance_constraints(sim, stack_oe_map[real_name], risk_map[real_name],true, false);
                 stack_oe_map[real_name].fill_moment_maps(stack_mean,stack_std);
 				shifted_oe.replace(real_map[real_name], sim_shifted);
@@ -1343,155 +1327,291 @@ ObservationEnsemble Constraints::get_chance_shifted_constraints(ParameterEnsembl
                     csv << risk_map[real_name] << "," << stack_mean.at(constraint) << "," << stack_std.at(constraint)
                         << ",";
                     csv << sim.get_rec(constraint) << "," << sim_shifted.get_rec(constraint) << endl;
+                    member_chance_info[real_name][constraint] = make_pair(stack_std.at(constraint), sim_shifted.get_rec(constraint) - sim.get_rec(constraint));
                 }
 			}
 		}
 
 		if (missing.size() > 0)
 		{
-			frec << missing.size() << " members not in current oe stack runs, mapping to nearest point in decision variable space" << endl;
-			cout << missing.size() << " members not in current oe stack runs, mapping to nearest point in decision variable space" << endl;
-
-
-
-
-			//so the idea here is to figure out which pe in the pe stack map is closest to the missing solutions in dec var space. 
+			frec << missing.size() << " members not in current oe stack runs, sharing stacks from nearby stacked members" << endl;
+			cout << missing.size() << " members not in current oe stack runs, sharing stacks from nearby stacked members" << endl;
 			if (stack_pe_map.size() != stack_oe_map.size())
 				throw_constraints_error("stack_pe_map size != stack_oe_map size");
-			//remove the risk dv name if found
-			vector<string> dvnames = dec_var_names;
-			vector<string>::iterator rit = find(dvnames.begin(),dvnames.end(),RISK_NAME);
-			if (rit != dvnames.end())
-            {
-                dvnames.erase(rit);
-            }
-			Eigen::MatrixXd missing_dv_mat = pe.get_eigen(missing, dvnames);
-			Eigen::VectorXd missing_dv_vec, stack_dv_vec;
-			double dist, min_dist, max_dist,cutoff;
-			string min_real_name,missing_real_name;
-			vector<double> distances;
-			vector<double> factors,temp, temp2;
-			vector<string> dreal_names;
 
-            Eigen::MatrixXd shifts;
-            double factor_sum, factor, factor_sum2;
-			for (int i=0;i<missing.size();i++)
+			//how near a member is to each stacked member is a blend of two parts, each put on a 0-1
+			//footing by dividing by its largest value over the stacked members:
+			//  dec var part: mean squared dec var difference, each dec var scaled by its bound range
+			//  output part: mean squared constraint/objective difference.  constraints are scaled by
+			//    their average stack stdev, outputs with no stack spread by their spread across members
+			//opt_chance_share_dv_weight is the weight on the dec var part
+			double dv_weight = pest_scenario.get_pestpp_options().get_opt_chance_share_dv_weight();
+			if ((dv_weight < 0.0) || (dv_weight > 1.0))
+				throw_constraints_error("opt_chance_share_dv_weight must be between 0.0 and 1.0");
+
+			vector<string> stack_names;
+			for (auto& p : stack_pe_map)
+				stack_names.push_back(p.first);
+			int nstack = stack_names.size();
+
+			//opt_chance_share_size_weight mixes how big a stacked member's stack is into how near it
+			//counts as. stacks can differ in size (failed stack runs, a stack size that changes with
+			//generation) and a small stack gives a rougher tail value than a large one.  the size part
+			//is 1 - (stack size / largest stack size): 0 for the largest stack, 0.5 for one half that
+			//size.  with a weight of 0.0 (the default) size isn't used at all
+			double size_weight = pest_scenario.get_pestpp_options().get_opt_chance_share_size_weight();
+			if ((size_weight < 0.0) || (size_weight > 1.0))
+				throw_constraints_error("opt_chance_share_size_weight must be between 0.0 and 1.0");
+			vector<double> size_part(nstack, 0.0);
+			if (size_weight > 0.0)
 			{
-                missing_real_name = missing[i];
-				missing_dv_vec = missing_dv_mat.row(i);
-				min_dist = numeric_limits<double>::max();
-				min_real_name = "";
-				distances.clear();
-                double _risk = risk;
+				int max_size = 0;
+				for (int j = 0; j < nstack; j++)
+					max_size = max(max_size, stack_oe_map[stack_names[j]].shape().first);
+				if (max_size > 0)
+					for (int j = 0; j < nstack; j++)
+						size_part[j] = 1.0 - ((double)stack_oe_map[stack_names[j]].shape().first / (double)max_size);
+			}
 
-                if (risk_obj.size() > 0)
-                {
-                    //_risk = stack_pe_map[min_real_name][risk_obj];
-                    _risk = risk_map[missing_real_name];
-                }
-
-				for (auto& p : stack_pe_map)
+			//dec var part - in numeric (transformed) space, which is how stack_pe_map holds them
+			vector<string> dvnames = dec_var_names;
+			vector<string>::iterator rit = find(dvnames.begin(), dvnames.end(), RISK_NAME);
+			if (rit != dvnames.end())
+				dvnames.erase(rit);
+			int ndv = dvnames.size();
+			ParameterEnsemble pe_num(pe);
+			pe_num.transform_ip(ParameterEnsemble::transStatus::NUM);
+			Eigen::MatrixXd missing_dv_mat = pe_num.get_eigen(missing, dvnames);
+			Eigen::MatrixXd stack_dv_mat(nstack, ndv);
+			for (int j = 0; j < nstack; j++)
+				stack_dv_mat.row(j) = stack_pe_map[stack_names[j]].get_data_eigen_vec(dvnames);
+			ParameterInfo pinfo = pest_scenario.get_ctl_parameter_info();
+			vector<string> all_par_names = pest_scenario.get_ctl_ordered_par_names();
+			Parameters lbnd = pinfo.get_low_bnd(all_par_names);
+			Parameters ubnd = pinfo.get_up_bnd(all_par_names);
+			pest_scenario.get_base_par_tran_seq().ctl2numeric_ip(lbnd);
+			pest_scenario.get_base_par_tran_seq().ctl2numeric_ip(ubnd);
+			Eigen::VectorXd dv_inv_range = Eigen::VectorXd::Zero(ndv);
+			int ndv_used = 0;
+			for (int k = 0; k < ndv; k++)
+			{
+				double r = abs(ubnd.get_rec(dvnames[k]) - lbnd.get_rec(dvnames[k]));
+				if (r > 0.0)
 				{
-					stack_dv_vec = p.second.get_data_eigen_vec(dvnames);
-					dist = (stack_dv_vec - missing_dv_vec).squaredNorm();
-					distances.push_back(dist);
-					dreal_names.push_back(p.first);
-					if (dist < min_dist)
+					dv_inv_range[k] = 1.0 / r;
+					ndv_used++;
+				}
+			}
+
+			//output part - the obs constraints plus any obs objectives that aren't constraints
+			vector<string> out_names = ctl_ord_obs_constraint_names;
+			set<string> s_con(ctl_ord_obs_constraint_names.begin(), ctl_ord_obs_constraint_names.end());
+			set<string> s_out(out_names.begin(), out_names.end());
+			for (auto& name : obs_obj_names)
+				if (s_out.find(name) == s_out.end())
+				{
+					out_names.push_back(name);
+					s_out.insert(name);
+				}
+			int nout = out_names.size();
+			//where each stacked member sits: its own run if it has been recorded, otherwise its stack
+			//mean for the constraints and nothing (nan, left out) for the other outputs
+			Eigen::MatrixXd stack_out_mat(nstack, nout);
+			stack_out_mat.setConstant(numeric_limits<double>::quiet_NaN());
+			Eigen::VectorXd stack_std_sum = Eigen::VectorXd::Zero(nout);
+			for (int j = 0; j < nstack; j++)
+			{
+				map<string, double> smean, sstd;
+				stack_oe_map[stack_names[j]].fill_moment_maps(smean, sstd);
+				map<string, Observations>::iterator sit = stack_member_sim_map.find(stack_names[j]);
+				for (int k = 0; k < nout; k++)
+				{
+					if (s_con.find(out_names[k]) != s_con.end())
 					{
-						min_dist = dist;
-						min_real_name = p.first;
+						stack_std_sum[k] += sstd.at(out_names[k]);
+						stack_out_mat(j, k) = smean.at(out_names[k]);
+					}
+					if (sit != stack_member_sim_map.end())
+						stack_out_mat(j, k) = sit->second.get_rec(out_names[k]);
+				}
+			}
+			Eigen::MatrixXd missing_out_mat = oe.get_eigen(missing, out_names);
+			Eigen::VectorXd out_inv_scale = Eigen::VectorXd::Zero(nout);
+			for (int k = 0; k < nout; k++)
+			{
+				//the spread across the stacked and missing members, and their mean
+				vector<double> vals;
+				for (int j = 0; j < nstack; j++)
+					if (!std::isnan(stack_out_mat(j, k)))
+						vals.push_back(stack_out_mat(j, k));
+				for (int i = 0; i < missing.size(); i++)
+					vals.push_back(missing_out_mat(i, k));
+				double mean = 0.0;
+				for (auto v : vals)
+					mean += v;
+				mean /= (double)vals.size();
+				double ss = 0.0;
+				for (auto v : vals)
+					ss += (v - mean) * (v - mean);
+				double member_spread = (vals.size() > 1) ? sqrt(ss / (double)(vals.size() - 1)) : 0.0;
+				//spreads this small are round-off (an output the stack doesn't change, like an
+				//objective that only depends on dec vars), not real spread
+				double tiny = 1.0e-10 * (1.0 + abs(mean));
+				double s = stack_std_sum[k] / (double)nstack;
+				if (s <= tiny)
+					s = member_spread;
+				//an output that's (nearly) the same for every member says nothing about nearness
+				if (s <= tiny)
+					s = 0.0;
+				if (s > 0.0)
+					out_inv_scale[k] = 1.0 / s;
+			}
+
+			map<string, int> oname_idx;
+			for (int k = 0; k < onames.size(); k++)
+				oname_idx[onames[k]] = k;
+			vector<double> dv_part(nstack), out_part(nstack), dists(nstack), factors(nstack);
+			vector<int> order(nstack);
+			Eigen::VectorXd blended;
+			Observations blended_obs;
+			//how many members share each stack that has flagged outlier runs
+			map<string, int> outlier_share_count;
+			for (int i = 0; i < missing.size(); i++)
+			{
+				string missing_real_name = missing[i];
+				double _risk = get_risk();
+				if (risk_obj.size() > 0)
+					_risk = risk_map[missing_real_name];
+
+				for (int j = 0; j < nstack; j++)
+				{
+					if (ndv_used > 0)
+					{
+						Eigen::VectorXd d = (stack_dv_mat.row(j) - missing_dv_mat.row(i)).transpose().cwiseProduct(dv_inv_range);
+						dv_part[j] = d.squaredNorm() / (double)ndv_used;
+					}
+					else
+						dv_part[j] = 0.0;
+					double osum = 0.0;
+					int ocount = 0;
+					for (int k = 0; k < nout; k++)
+					{
+						if ((out_inv_scale[k] == 0.0) || (std::isnan(stack_out_mat(j, k))))
+							continue;
+						double diff = (stack_out_mat(j, k) - missing_out_mat(i, k)) * out_inv_scale[k];
+						osum += diff * diff;
+						ocount++;
+					}
+					out_part[j] = (ocount > 0) ? osum / (double)ocount : 0.0;
+				}
+				double dv_max = *max_element(dv_part.begin(), dv_part.end());
+				double out_max = *max_element(out_part.begin(), out_part.end());
+				for (int j = 0; j < nstack; j++)
+				{
+					double dvp = (dv_max > 0.0) ? dv_part[j] / dv_max : 0.0;
+					double outp = (out_max > 0.0) ? out_part[j] / out_max : 0.0;
+					dists[j] = (dv_weight * dvp) + ((1.0 - dv_weight) * outp);
+					if (size_weight > 0.0)
+						dists[j] = ((1.0 - size_weight) * dists[j]) + (size_weight * size_part[j]);
+				}
+
+				//the five nearest stacked members share by inverse distance. an exact match (zero
+				//distance) takes all the weight.  when stack size is mixed in, zero distance also needs
+				//the largest stack
+				for (int j = 0; j < nstack; j++)
+					order[j] = j;
+				sort(order.begin(), order.end(), [&dists](int a, int b) { return dists[a] < dists[b]; });
+				int nuse = min(5, nstack);
+				for (int j = 0; j < nstack; j++)
+					factors[j] = 0.0;
+				double fsum = 0.0;
+				if (dists[order[0]] <= 0.0)
+				{
+					for (int j = 0; j < nstack; j++)
+						if (dists[j] <= 0.0)
+						{
+							factors[j] = 1.0;
+							fsum += 1.0;
+						}
+				}
+				else
+				{
+					for (int jj = 0; jj < nuse; jj++)
+					{
+						factors[order[jj]] = 1.0 / dists[order[jj]];
+						fsum += factors[order[jj]];
 					}
 				}
-                temp.clear();
-				max_dist = *max_element(distances.begin(),distances.end());
-                for (auto& d : distances)
-                    temp.push_back(d / max_dist);
-                max_dist = *max_element(temp.begin(),temp.end());
-                temp2 = temp;
-                sort(temp2.begin(),temp2.end());
-                cutoff = temp2[temp2.size()-1];
-                if (temp2.size() > 5)
-                {
-                    cutoff = temp2[4];
-                }
-                factors.clear();
-                factor_sum = 0.0;
-                for (auto& t : temp)
-                {
+				for (int j = 0; j < nstack; j++)
+					factors[j] /= fsum;
+				for (int j = 0; j < nstack; j++)
+					if ((!stack_outlier_share_reported) && (factors[j] > 0.0) && (stack_outlier_members.find(stack_names[j]) != stack_outlier_members.end()))
+						outlier_share_count[stack_names[j]]++;
 
-                    if (t == 0)
-                        factor = 10000.0;
-                    else if (t > cutoff)
-                    {
-                        factor = 0.0;
-                    }
-                    else
-                        factor = 1.0/t;
-                    factor_sum += factor;
-                    factors.push_back(factor);
-
-                }
-                temp = factors;
-                factors.clear();
-                factor_sum2 = 0.0;
-                for (auto& t : temp)
-                {
-                    factor = t / factor_sum;
-                    factors.push_back(factor);
-                    factor_sum2 += factor;
-
-                }
-
-                shifts.resize(factors.size(),shifted_oe.shape().second);
-                shifts.setZero();
-                real_vec = shifted_oe.get_real_vector(missing[i]);
-                sim.update_without_clear(onames, real_vec);
-                for (int ii=0;ii<factors.size();ii++)
-                {
-                    if (factors[ii] == 0.0)
-                    {
-                        continue;
-                    }
-                    //this call uses the class stack_oe attribute;
-                    sim_shifted = get_stack_shifted_chance_constraints(sim, stack_oe_map[dreal_names[ii]], _risk, true, false);
-                    shifts.row(ii) = sim_shifted.get_data_eigen_vec(shifted_oe.get_var_names()) * factors[ii];
-                }
-                real_vec = shifts.colwise().sum();
-                shifted_oe.get_eigen_ptr_4_mod()->row(real_map.at(missing[i])) = real_vec;
-
-				if (min_real_name.size() == 0)
-					//do something here
-					throw_constraints_error("couldn't find a nearest dv real for stack mapping");
-				if (stack_oe_map.find(min_real_name) == stack_oe_map.end())
-					throw_constraints_error("nearest dv real '" + min_real_name +"' not in stack oe map");
-				if (min_dist > 0.0) min_dist = sqrt(min_dist);
-
-
-                if (pest_scenario.get_pestpp_options().get_mou_verbose_level() > 3) {
-                    for (int ii = 0; ii < factors.size(); ii++) {
-                        frec << "member '" << missing[i] << "' mapped to '" << dreal_names[ii] << "' at a distance of "
-                             << distances[ii] << " with a IDW factor of " << factors[ii] << " for stack-based chances"
-                             << endl;
-                    }
-
-                }
-
-				real_vec = shifted_oe.get_real_vector(missing[i]);
+				//each sharing stacked member's spread (its quantile minus its stack mean) is applied to
+				//this member's own run, then blended by the weights
+				real_vec = shifted_oe.get_real_vector(missing_real_name);
 				sim.update_without_clear(onames, real_vec);
-				//this call uses the class stack_oe attribute;
-				sim_shifted = get_stack_shifted_chance_constraints(sim, stack_oe_map[min_real_name], _risk, true, false);
-				//shifted_oe.replace(real_map.at(missing[i]), sim_shifted);
-                stack_oe_map[min_real_name].fill_moment_maps(stack_mean,stack_std);
-                for (auto& constraint : ctl_ord_obs_constraint_names) {
-                    csv << missing[i] << "," << min_real_name << "," << constraint << ",";
-                    csv << _risk << "," << stack_mean.at(constraint) << "," << stack_std.at(constraint)
-                        << ",";
-                    csv << sim.get_rec(constraint) << "," << sim_shifted.get_rec(constraint) << endl;
-                }
+				blended = Eigen::VectorXd::Zero(onames.size());
+				for (int j = 0; j < nstack; j++)
+				{
+					if (factors[j] == 0.0)
+						continue;
+					sim_shifted = get_stack_shifted_chance_constraints(sim, stack_oe_map[stack_names[j]], _risk, true, true);
+					blended += sim_shifted.get_data_eigen_vec(onames) * factors[j];
+				}
+				shifted_oe.get_eigen_ptr_4_mod()->row(real_map.at(missing_real_name)) = blended;
+				blended_obs.update_without_clear(onames, blended);
+
+				if (pest_scenario.get_pestpp_options().get_mou_verbose_level() > 3)
+				{
+					for (int j = 0; j < nstack; j++)
+					{
+						if (factors[j] == 0.0)
+							continue;
+						frec << "member '" << missing_real_name << "' shares stack of '" << stack_names[j]
+							<< "': dec var part " << dv_part[j] << ", output part " << out_part[j]
+							<< ", stack size part " << size_part[j]
+							<< ", blended distance " << dists[j] << ", weight " << factors[j] << endl;
+					}
+				}
+
+				string nearest = stack_names[order[0]];
+				map<string, double> nmean, nstd;
+				stack_oe_map[nearest].fill_moment_maps(nmean, nstd);
+				for (auto& constraint : ctl_ord_obs_constraint_names) {
+					csv << missing_real_name << "," << nearest << "," << constraint << ",";
+					csv << _risk << "," << nmean.at(constraint) << "," << nstd.at(constraint)
+						<< ",";
+					csv << sim.get_rec(constraint) << "," << blended[oname_idx.at(constraint)] << endl;
+					//the stdev is the nearest sharing member's, as in the csv
+					member_chance_info[missing_real_name][constraint] = make_pair(nstd.at(constraint), blended[oname_idx.at(constraint)] - sim.get_rec(constraint));
+				}
+			}
+			if (outlier_share_count.size() > 0)
+			{
+				stringstream ss;
+				ss << "WARNING: stacks with flagged outlier runs are shared with members not in the stack:" << endl;
+				for (auto& oc : outlier_share_count)
+				{
+					ss << "  stack of '" << oc.first << "' shared with " << oc.second << " member(s), flagged stack run(s): ";
+					int k = 0;
+					for (auto& r : stack_outlier_members.at(oc.first))
+					{
+						if (k > 0)
+							ss << ", ";
+						ss << r;
+						k++;
+					}
+					ss << endl;
+				}
+				cout << ss.str();
+				frec << ss.str();
+				stack_outlier_share_reported = true;
 			}
 		}
 	}
-    if (!use_fosm)
+    if (!get_use_fosm())
     {
         csv.close();
     }
@@ -1511,7 +1631,7 @@ Observations Constraints::get_chance_shifted_constraints(Observations& current_o
 	//pure parameter-uncertainty margin on the current value, so it is zero for zero-variance
 	//constraints and never injects the base-vs-ensemble-mean bias.  see the note in
 	//sequentialLP::iter_solve.  the LP presolve and this postsolve/check path all use it.
-	return get_chance_shifted_constraints(current_obs, risk);
+	return get_chance_shifted_constraints(current_obs, get_risk());
 
 }
 
@@ -1538,7 +1658,7 @@ Observations Constraints::get_chance_shifted_constraints(Observations& current_o
 	double pr_offset, pt_offset;
 	Observations shifted_obs;
 	double _probit_val = get_probit(_risk);
-	if (use_fosm)
+	if (get_use_fosm())
 	{
 		for (auto& name : ctl_ord_obs_constraint_names)
 		{
@@ -1572,15 +1692,6 @@ Observations Constraints::get_chance_shifted_constraints(Observations& current_o
 				new_constraint_val = current_obs.get_rec(name);
 			shifted_obs.insert(name, new_constraint_val);
 		}
-	}
-	else if (use_stosag && pest_scenario.get_pestpp_options().get_opt_stack_size() < 0)
-	{
-		for (auto& name : ctl_ord_obs_constraint_names)
-		{
-			shifted_obs.insert(name, current_obs.get_rec(name));
-		}
-		f_rec << "  warning: get_chance_shifted_constraints called without ensemble in StoSAG mode - returning unshifted constraints" << endl;
-		f_rec << "  consider using ensemble-based overload for proper risk shifting" << endl;
 	}
 	else
 	{
@@ -1617,17 +1728,18 @@ pair<Eigen::VectorXd, Eigen::VectorXd> Constraints::get_obs_resid_constraint_vec
 {
 	Eigen::VectorXd rhs(cnames.size()), resid(cnames.size());
 	Observations sim = _constraints_sim;
-	if (use_chance)
+	if (get_use_chance())
 		sim = get_chance_shifted_constraints(_constraints_sim);
 	string cname;
 	Observations obs = pest_scenario.get_ctl_observations();
 	for (int i=0;i<cnames.size();i++)
 	{
 		cname = cnames[i];
-		if (sim.find(cname) != sim.end())
+		if (auto sim_it = sim.find(cname); sim_it != sim.end())
 		{
-			rhs[i] = obs[cname];
-			resid[i] = sim[cname] - obs[cname];
+			double oval = obs[cname];
+			rhs[i] = oval;
+			resid[i] = sim_it->second - oval;
 		}
 		else if (constraints_pi.find(cname) != constraints_pi.end())
 		{
@@ -1713,15 +1825,15 @@ Observations Constraints::get_stack_shifted_chance_constraints(Observations& cur
 	if (full_obs)
 		shifted_obs = Observations(current_obs);
 	//work out which realization index corresponds to the risk value
-	if (_stack_oe.shape().first < 3)
+	if (_stack_oe.shape().first < MIN_STACK_REALS)
 		throw_constraints_error("too few (<3) stack members, cannot continue with stack-based chance constraints/objectives");
 	int cur_num_reals = _stack_oe.shape().first;
 	//get the index (which realization number) represents the risk value according to constraint sense
 	//
 	//the "less than" realization index is just the risk value times the number of reals
-	int lt_idx = int(_risk * cur_num_reals);
-	//the greater than index is the opposite direction
-	int gt_idx = int((1.0 - _risk) * cur_num_reals);
+	int lt_idx = min(int(_risk * cur_num_reals), cur_num_reals - 1);
+	//the greater than index is the same place counted from the other end of the sorted stack
+	int gt_idx = (cur_num_reals - 1) - lt_idx;
 	//the equality constraint risk index
 	int eq_idx = int(0.5 * cur_num_reals);
 	//get the mean-centered anomalies - we want to subtract off the mean 
@@ -1750,9 +1862,10 @@ Observations Constraints::get_stack_shifted_chance_constraints(Observations& cur
 		//would silently insert and return 0 for a missing name, so a constraint absent from
 		//(or misnamed in) the stack would be shifted by an unrelated stack column (index 0)
 		//with no error.  require an explicit match instead.
-		if (var_map.find(name) == var_map.end())
+		auto vm_it = var_map.find(name);
+		if (vm_it == var_map.end())
 			throw_constraints_error("constraint '" + name + "' not found in the stack ensemble columns - cannot compute stack-based chance shift");
-		int cidx = var_map.at(name);
+		int cidx = vm_it->second;
 		// the realized values of this stack are the anomalies added to the
 		//current constraint value - this assumes the current value
 		//is the mean of the stack distribution
@@ -1795,8 +1908,10 @@ Observations Constraints::get_stack_shifted_chance_constraints(Observations& cur
 			//current constraint value
 			pt_offset = cvec[gt_idx] - old_constraint_val;
 			new_constraint_val = cvec[gt_idx];
-			post_constraint_offset[name] = -pt_offset;
-			prior_constraint_offset[name] = -pt_offset;
+			//the offset is added to the sim value, so it is shifted minus sim for both senses
+			//(pt_offset is already negative here when the shift is down), as the fosm path stores it
+			post_constraint_offset[name] = pt_offset;
+			prior_constraint_offset[name] = pt_offset;
 
 		}
 		else
@@ -1848,9 +1963,9 @@ pair<vector<double>,vector<double>> Constraints::get_constraint_bound_vectors(Pa
 	set to double max, for greater than constraints, the upper bound is set to double max.
 	These are needed for the simplex solve*/
 	vector<double> residuals;
-	if (use_chance)
+	if (get_use_chance())
 	{
-		Observations current_constraints_chance = get_chance_shifted_constraints(current_obs, risk, use_stack_anomalies);
+		Observations current_constraints_chance = get_chance_shifted_constraints(current_obs, get_risk(), use_stack_anomalies);
 		residuals = get_constraint_residual_vec(current_constraints_chance);
 	}
 	else
@@ -1862,20 +1977,17 @@ pair<vector<double>,vector<double>> Constraints::get_constraint_bound_vectors(Pa
 	for (int i = 0; i < num_obs_constraints(); ++i)
 	{
 		string name = ctl_ord_obs_constraint_names[i];
-		if (constraint_sense_map[name] == ConstraintSense::less_than)
+		// one pair of bounds per row: an equality row has both at its residual
+		ConstraintSense sense = constraint_sense_map[name];
+		if ((sense == ConstraintSense::less_than) || (sense == ConstraintSense::equal_to))
 			constraint_ub.push_back(residuals[i]);
 		else
 			constraint_ub.push_back(dbl_max);
 
-		if (constraint_sense_map[name] == ConstraintSense::greater_than)
+		if ((sense == ConstraintSense::greater_than) || (sense == ConstraintSense::equal_to))
 			constraint_lb.push_back(residuals[i]);
 		else
 			constraint_lb.push_back(-dbl_max);
-		if (constraint_sense_map[name] == ConstraintSense::equal_to)
-		{
-			constraint_ub.push_back(residuals[i]);
-			constraint_lb.push_back(residuals[i]);
-		}
 	}
 
 
@@ -1884,20 +1996,16 @@ pair<vector<double>,vector<double>> Constraints::get_constraint_bound_vectors(Pa
 	{
 		string name = ctl_ord_pi_constraint_names[i];
 		double residual = -constraints_pi.get_pi_rec(name).calc_residual(current_pars);
-		if (constraint_sense_map[name] == ConstraintSense::less_than)
+		ConstraintSense sense = constraint_sense_map[name];
+		if ((sense == ConstraintSense::less_than) || (sense == ConstraintSense::equal_to))
 			constraint_ub.push_back(residual);
 		else
 			constraint_ub.push_back(dbl_max);
 
-		if (constraint_sense_map[name] == ConstraintSense::greater_than)
+		if ((sense == ConstraintSense::greater_than) || (sense == ConstraintSense::equal_to))
 			constraint_lb.push_back(residual);
 		else
 			constraint_lb.push_back(-dbl_max);
-		if (constraint_sense_map[name] == ConstraintSense::equal_to)
-		{
-			constraint_ub.push_back(residual);
-			constraint_lb.push_back(residual);
-		}
 	}
 	current_bounds = pair<vector<double>, vector<double>>(constraint_lb, constraint_ub);
 	return current_bounds;
@@ -2012,7 +2120,7 @@ double  Constraints::ErfInv2(double x)
  */
 double Constraints::get_probit()
 {
-	return get_probit(risk);
+	return get_probit(get_risk());
 }
 
 /**
@@ -2104,9 +2212,9 @@ void Constraints::sqp_report(int iter, Parameters& current_pars, Observations& c
 		ss << setw(14) << right << constraint_sense_name[name];
 		ss << setw(12) << constraints_obs.get_rec(name);
 		ss << setw(15) << current_obs.get_rec(name);
-		if (infeas_dist.find(name) != infeas_dist.end())
+		if (auto inf_it = infeas_dist.find(name); inf_it != infeas_dist.end())
 		{
-			ss << setw(11) << "false" << setw(15) << infeas_dist[name];
+			ss << setw(11) << "false" << setw(15) << inf_it->second;
 		}
 		else
 		{
@@ -2182,9 +2290,9 @@ void Constraints::sqp_report(int iter, Parameters& current_pars, Observations& c
 			ss << setw(14) << right << constraint_sense_name[name];
 			ss << setw(12) << pi_rec.get_obs_value();
 			ss << setw(15) << pi_rec.calc_sim_and_resid(current_pars).first;
-			if (infeas_dist.find(name) != infeas_dist.end())
+			if (auto inf_it = infeas_dist.find(name); inf_it != infeas_dist.end())
 			{
-				ss << setw(11) << "false" << setw(15) << infeas_dist[name];
+				ss << setw(11) << "false" << setw(15) << inf_it->second;
 			}
 			else
 			{
@@ -2238,9 +2346,9 @@ void Constraints::mou_report(int iter, Parameters& current_pars, Observations& c
 			ss << setw(14) << right << constraint_sense_name[name];
 			ss << setw(12) << constraints_obs.get_rec(name);
 			ss << setw(15) << current_obs.get_rec(name);
-			if (infeas_dist.find(name) != infeas_dist.end())
+			if (auto inf_it = infeas_dist.find(name); inf_it != infeas_dist.end())
 			{
-				ss << setw(11) << "false" << setw(15) << infeas_dist[name];
+				ss << setw(11) << "false" << setw(15) << inf_it->second;
 				obs_infeas++;
 			}
 			else
@@ -2280,9 +2388,9 @@ void Constraints::mou_report(int iter, Parameters& current_pars, Observations& c
 			ss << setw(14) << right << constraint_sense_name[name];
 			ss << setw(12) << pi_rec.get_obs_value();
 			ss << setw(15) << pi_rec.calc_sim_and_resid(current_pars).first;
-			if (infeas_dist.find(name) != infeas_dist.end())
+			if (auto inf_it = infeas_dist.find(name); inf_it != infeas_dist.end())
 			{
-				ss << setw(11) << "false" << setw(15) << infeas_dist[name];
+				ss << setw(11) << "false" << setw(15) << inf_it->second;
 				pi_infeas++;
 			}
 			else
@@ -2332,7 +2440,7 @@ string Constraints::mou_population_observation_constraint_summary(int iter, Obse
         {
             current_obs.update(names, eigenvec_2_stlvec(oe.get_real_vector(real)));
             infeas_dist = get_unsatified_obs_constraints(current_obs, 0.0, false);
-            for (auto in : infeas_dist)
+            for (const auto& in : infeas_dist)
                 infeas_count[in.first]++;
         }
 
@@ -2381,7 +2489,7 @@ void Constraints::mou_report(int iter, ParameterEnsemble& pe, ObservationEnsembl
 	stringstream ss;
 	ss.str("");
 	string tag = "";
-	if (use_chance)
+	if (get_use_chance())
 	    tag = "chance-shifted";
 	string op_sum = mou_population_observation_constraint_summary(iter,oe,tag,obs_obj_names);
 	ss << op_sum;
@@ -2421,7 +2529,7 @@ void Constraints::mou_report(int iter, ParameterEnsemble& pe, ObservationEnsembl
 
 
 			}
-            for (auto in : infeas_dist)
+            for (const auto& in : infeas_dist)
                 infeas_count[in.first]++;
 		}
 		//report prior information constraints
@@ -2475,7 +2583,7 @@ void Constraints::presolve_report(int iter, Parameters& current_pars, Observatio
 	
 	//if we are using chances, then we need to account for that here
 	Observations current;
-	if (use_chance)
+	if (get_use_chance())
 	{
 		current = get_chance_shifted_constraints(current_obs);	
 	}
@@ -2521,7 +2629,7 @@ void Constraints::presolve_report(int iter, Parameters& current_pars, Observatio
 		}
 	}
 
-	if (use_chance)
+	if (get_use_chance())
 		presolve_chance_report(iter,current_obs);	 
 	
 	return;
@@ -2540,7 +2648,7 @@ void Constraints::write_res_files(Observations& constraints, Parameters& pars_an
 	/* one form of this method that doesn't require advanced knowledge of whether or not chances are being used.
 	write a pest-style residuals file, and, if using chances, write a sep file that includes the chance offset info*/
 	write_res_file(constraints, pars_and_dec_vars, tag, iter, false);
-	if (use_chance)
+	if (get_use_chance())
 		write_res_file(constraints, pars_and_dec_vars, tag, iter, true);
 }
 
@@ -2584,10 +2692,10 @@ void Constraints::write_res_file(Observations& constraints, Parameters& pars_and
  * @param echo Description.
  * @param header Description.
  */
-void Constraints::stack_summary(int iter, Observations& shifted_obs, bool echo, string header)
+void Constraints::stack_summary(int iter, Observations& shifted_obs, bool echo, string header, string member)
 {
 	/* write chance info to the rec file before undertaking the current iteration process*/
-	if (!use_chance)
+	if (!get_use_chance())
 		return;
 
 	//Observations current_constraints_chance = get_stack_shifted_chance_constraints(current_obs);
@@ -2611,17 +2719,42 @@ void Constraints::stack_summary(int iter, Observations& shifted_obs, bool echo, 
 	ss << setw(12) << "stdev" << setw(12) << "offset";
 	ss << setw(12) << "shifted val" << endl;
 	vector<string> out_of_bounds;
+	//with a stack for each member, the table is for one named member
+	bool per_member = (stack_oe_map.size() > 0) && (member.size() > 0);
+	auto m_it = member_chance_info.find(member);
 	for (int i = 0; i < num_obs_constraints(); ++i)
 	{
 		string name = ctl_ord_obs_constraint_names[i];
 		ss << setw(nsize) << left << name;
 		ss << setw(14) << right << constraint_sense_name[name];
 		ss << setw(12) << constraints_obs[name];
-		ss << setw(12) << post_constraint_stdev[name];
-		ss << setw(12) << post_constraint_offset[name];
+		if (per_member)
+		{
+			//the stdev and shift this member got when it was risk-shifted.  post_constraint_stdev
+			//and post_constraint_offset hold whatever member was shifted last, not this one
+			auto c_it = (m_it == member_chance_info.end()) ? map<string, pair<double, double>>::const_iterator() : m_it->second.find(name);
+			if ((m_it != member_chance_info.end()) && (c_it != m_it->second.end()))
+			{
+				//a space first: a round-off shift like -8.88178e-16 fills all 12 characters
+				ss << " " << setw(11) << c_it->second.first;
+				ss << " " << setw(11) << c_it->second.second;
+			}
+			else
+			{
+				ss << setw(12) << "na";
+				ss << setw(12) << "na";
+			}
+		}
+		else
+		{
+			ss << setw(12) << post_constraint_stdev[name];
+			ss << setw(12) << post_constraint_offset[name];
+		}
 		ss << setw(12) << shifted_obs[name] << endl;
 	}
 
+	if (per_member)
+		ss << "  note: the above are for member '" << member << "'" << ((m_it == member_chance_info.end()) ? ", which has not been risk-shifted yet." : ".") << endl;
 	ss << "  note: The above standard deviations and offset are empirical estimates from the stack." << endl;
 	ss <<"         The 'required' value only applies to constraint quantities." << endl;
 	
@@ -2641,15 +2774,15 @@ void Constraints::stack_summary(int iter, Observations& shifted_obs, bool echo, 
  * @param echo Description.
  * @param header Description.
  */
-void Constraints::presolve_chance_report(int iter, Observations& current_obs, bool echo, string header)
+void Constraints::presolve_chance_report(int iter, Observations& current_obs, bool echo, string header, string member)
 {
 	/* write chance info to the rec file before undertaking the current iteration process*/
-	if (!use_chance)
+	if (!get_use_chance())
 		return;
 	
-	if (!use_fosm)
+	if (!get_use_fosm())
 	{
-		stack_summary(iter, current_obs, echo, header);
+		stack_summary(iter, current_obs, echo, header, member);
 		return;
 	}
 
@@ -2689,7 +2822,7 @@ void Constraints::presolve_chance_report(int iter, Observations& current_obs, bo
 	ss << "        for the uncertainty in the constraint/objective value arsing from uncertainty in the " << endl;
 	ss << "        adjustable parameters identified in the control file." << endl;
     ss <<"         The 'required' value only applies to constraint quantities." << endl << endl;
-	if (!use_fosm)
+	if (!get_use_fosm())
 	{
 		ss << "  note: the above standard deviations are empirical estimates from the stack" << endl;
 	}
@@ -2704,10 +2837,10 @@ void Constraints::presolve_chance_report(int iter, Observations& current_obs, Ob
 {
 	/* write chance info to the rec file before undertaking the current iteration process
 	 * This overload uses ensemble-based risk shifting for SQP */
-	if (!use_chance)
+	if (!get_use_chance())
 		return;
 
-	if (ensemble_oe != nullptr && ensemble_oe->shape().first > 0 && !use_fosm)
+	if (ensemble_oe != nullptr && ensemble_oe->shape().first > 0 && !get_use_fosm())
 	{
 		Observations base_obs = current_obs;
 		
@@ -2764,13 +2897,13 @@ bool Constraints::should_update_chance(int iter)
 	/* this is a total hack - it tries to determine if it is time to update the chance
 	information, like should we queue up some JCO perturbation runs for FOSM chances or 
 	should we queue up some stack runs for stack-based chances*/
-	if (!use_chance)
+	if (!get_use_chance())
 		return false;
-	if (std_weights)
+	if (get_std_weights())
 		return false;
 	if (iter == 0)
 	{
-		if (use_fosm)
+		if (get_use_fosm())
 			return true;
 		if (pest_scenario.get_pestpp_options().get_opt_obs_stack().size() > 0)
 			return false;
@@ -2788,6 +2921,76 @@ bool Constraints::should_update_chance(int iter)
  *
  * @param frec Description.
  */
+void Constraints::initialize_stack_size_schedule(ofstream& frec)
+{
+	//opt_stack_size can be the name of a file with two columns, generation and stack size.  the
+	//largest size in the file is the full stack that gets loaded or drawn.  a generation with a
+	//smaller size uses the first rows of the full stack, so the realizations are common
+	stack_size_schedule.clear();
+	string fname = pest_scenario.get_pestpp_options().get_opt_stack_size_file();
+	if (fname.size() == 0)
+		return;
+	stringstream ss;
+	ss << "...reading opt_stack_size (generation and stack size) from file '" << fname << "' " << endl;
+	frec << ss.str();
+	cout << ss.str();
+	ifstream in(fname);
+	if (!in.good())
+		throw_constraints_error("error opening opt_stack_size file '" + fname + "'");
+	string line;
+	vector<string> tokens;
+	int lcount = 0, gen, size, max_size = 0;
+	while (getline(in, line))
+	{
+		lcount++;
+		tokens.clear();
+		pest_utils::tokenize(pest_utils::strip_cp(line), tokens, "\t ,");
+		if ((tokens.size() == 0) || (tokens[0].substr(0, 1) == "#"))
+			continue;
+		ss.str("");
+		ss << "opt_stack_size file '" << fname << "' line " << lcount << ": ";
+		if (tokens.size() < 2)
+			throw_constraints_error(ss.str() + "needs two entries, generation and stack size");
+		try
+		{
+			gen = stoi(tokens[0]);
+			size = stoi(tokens[1]);
+		}
+		catch (...)
+		{
+			throw_constraints_error(ss.str() + "error casting '" + tokens[0] + "' and '" + tokens[1] + "' to integers");
+		}
+		if (gen < 0)
+			throw_constraints_error(ss.str() + "generation can't be negative");
+		if (size < MIN_STACK_REALS)
+			throw_constraints_error(ss.str() + "stack size must be at least " + to_string(MIN_STACK_REALS));
+		stack_size_schedule[gen] = size;
+		max_size = max(max_size, size);
+	}
+	in.close();
+	if (stack_size_schedule.size() == 0)
+		throw_constraints_error("no entries found in opt_stack_size file '" + fname + "'");
+	stack_size = max_size;
+	frec << "...opt_stack_size (generation:stack size, a generation that isn't listed uses the last one listed before it, or the full stack of " << max_size << "):";
+	for (auto& item : stack_size_schedule)
+		frec << " " << item.first << ":" << item.second;
+	frec << endl;
+}
+
+int Constraints::get_scheduled_stack_size(int iter)
+{
+	//the stack size for a generation: the entry for the last listed generation at or before
+	//this one, or the full stack
+	int size = stack_size;
+	for (auto& item : stack_size_schedule)
+	{
+		if (item.first > iter)
+			break;
+		size = item.second;
+	}
+	return size;
+}
+
 void Constraints::initialize_chance_schedule(ofstream& frec)
 {
     stringstream ss;
@@ -2888,14 +3091,14 @@ void Constraints::postsolve_obs_constraints_report(Observations& old_obs, Observ
 		f_rec << "simplex status";
 	if (price_map.size() > 0)
 		f_rec << setw(15) << "price";
-	if (use_chance)
+	if (get_use_chance())
 		f_rec << setw(15) << "fosm offset";
 	f_rec << setw(15) << "current" << setw(15) << "residual";
 	f_rec << setw(15) << "new" << setw(15) << "residual" << endl;
 
 	vector<double> cur_residuals = get_constraint_residual_vec(old_obs);
 	vector<double> new_residuals;
-	if (use_chance)
+	if (get_use_chance())
 	{
 		Observations constraints_shift = get_chance_shifted_constraints(new_obs);
 		new_residuals = get_constraint_residual_vec(constraints_shift);
@@ -2914,7 +3117,7 @@ void Constraints::postsolve_obs_constraints_report(Observations& old_obs, Observ
 			f_rec << setw(25) << status_map[name];
 		if (price_map.size() > 0)
 			f_rec << setw(15) << price_map[name];
-		if (use_chance)
+		if (get_use_chance())
 		{
 			double offset = post_constraint_offset[name];
 			sim_val += offset;
@@ -2992,7 +3195,7 @@ void Constraints::postsolve_pi_constraints_report(Parameters& old_pars, Paramete
 	return;
 }
 
-pair<vector<int>,ObservationEnsemble> Constraints::process_stack_runs(string real_name, int iter, map<int, int> _stack_pe_run_map, 
+pair<vector<int>,ObservationEnsemble> Constraints::process_stack_runs(string real_name, int iter, map<string, int> _stack_pe_run_map, 
 	RunManagerAbstract* run_mgr_ptr, bool drop_fails, bool debug_fail)
 {
 	if (_stack_pe_run_map.size() == 0)
@@ -3000,7 +3203,7 @@ pair<vector<int>,ObservationEnsemble> Constraints::process_stack_runs(string rea
 	else
 		stack_runs_processed = true;
 	ObservationEnsemble _stack_oe(stack_oe);//copy
-	vector<int> failed_runs = _stack_oe.update_from_runs(_stack_pe_run_map, run_mgr_ptr);
+	vector<int> failed_runs = _stack_oe.update_from_runs(_stack_pe_run_map, run_mgr_ptr, stack_pe.get_real_names());
 	if (debug_fail)
 	{
 
@@ -3009,6 +3212,45 @@ pair<vector<int>,ObservationEnsemble> Constraints::process_stack_runs(string rea
 		file_mgr_ptr->rec_ofstream() << "debug = true, failing first stack realization for " << real_name <<  endl;
 	}
 	stringstream ss;
+	//a run that finished but gave nan/inf for a constraint can't go into the stack stats - one
+	//such value makes the constraint's stack mean and std nan, and every shifted value with them.
+	//treat it the same as a failed run
+	{
+		set<int> sfailed(failed_runs.begin(), failed_runs.end());
+		map<string, int> vmap = _stack_oe.get_var_map();
+		vector<int> ccols;
+		for (auto& cname : ctl_ord_obs_constraint_names)
+		{
+			auto it = vmap.find(cname);
+			if (it != vmap.end())
+				ccols.push_back(it->second);
+		}
+		const Eigen::MatrixXd* mat = _stack_oe.get_eigen_ptr();
+		int nbad = 0;
+		for (int i = 0; i < mat->rows(); i++)
+		{
+			if (sfailed.find(i) != sfailed.end())
+				continue;
+			for (auto j : ccols)
+			{
+				if (!std::isfinite((*mat)(i, j)))
+				{
+					failed_runs.push_back(i);
+					sfailed.insert(i);
+					nbad++;
+					break;
+				}
+			}
+		}
+		if (nbad > 0)
+		{
+			ss.str("");
+			ss << "WARNING: " << nbad << " stack runs for realization " << real_name
+				<< " gave nan/inf for a constraint, treating them as failed";
+			file_mgr_ptr->rec_ofstream() << ss.str() << endl;
+			cout << ss.str() << endl;
+		}
+	}
 	if (failed_runs.size() > 0)
 	{
 		ss.str("");
@@ -3025,6 +3267,22 @@ pair<vector<int>,ObservationEnsemble> Constraints::process_stack_runs(string rea
 	}
 		
 	return pair<vector<int>,ObservationEnsemble>(failed_runs,_stack_oe);
+}
+
+/**
+ * @brief The run manager ids of the chance-constraint stack runs.
+ */
+set<int> Constraints::get_stack_run_ids() const
+{
+	set<int> ids;
+	// the single-realization path (pestpp-opt)
+	for (const auto& kv : stack_pe_run_map)
+		ids.insert(kv.second);
+	// and the per-member path used by the population methods
+	for (const auto& real_map : population_stack_pe_run_map)
+		for (const auto& kv : real_map.second)
+			ids.insert(kv.second);
+	return ids;
 }
 
 /**
@@ -3123,31 +3381,10 @@ void Constraints::process_stack_runs(RunManagerAbstract* run_mgr_ptr, int iter)
 	if (population_stack_pe_run_map.size() > 0)
 	{
 		cout << "...processing nested stack runs" << endl;
-		{   // TEMP DEBUG: nested-chance run-id integrity (cross-check maps vs run manager n_runs)
-			int nr = run_mgr_ptr->get_nruns();
-			std::set<int> all_ids; int oor = 0, dups = 0;
-			cout << "...NESTED-CHANCE-DBG[process]: run_mgr n_runs=" << nr
-			     << "  members=" << population_stack_pe_run_map.size() << endl;
-			for (auto &mi : population_stack_pe_run_map)
-			{
-				int mn = -1, mx = -1; bool first = true;
-				for (auto &kv : mi.second)
-				{
-					int rid = kv.second;
-					if (first) { mn = mx = rid; first = false; }
-					else { if (rid < mn) mn = rid; if (rid > mx) mx = rid; }
-					if (rid < 0 || rid >= nr) oor++;
-					if (!all_ids.insert(rid).second) dups++;
-				}
-				cout << "   member '" << mi.first << "' nrun=" << mi.second.size()
-				     << " run_ids[" << mn << ".." << mx << "]" << ((mx >= nr || mn < 0) ? "  <<< OUT-OF-RANGE" : "") << endl;
-			}
-			cout << "...NESTED-CHANCE-DBG[process]: unique_ids=" << all_ids.size() << " out_of_range="
-			     << oor << " duplicates=" << dups << ((oor || dups) ? "  <<<<< CORRUPT RUN-ID TRACKING" : "  (ok)") << endl;
-		}
 		ObservationEnsemble nested_oe;
 		vector<string> keep_nested_names;
-		stack_oe_map.clear();
+		if (!keep_existing_stacks)
+			stack_oe_map.clear();
 		int i = 0;
 		stringstream ss;
 		
@@ -3174,12 +3411,6 @@ void Constraints::process_stack_runs(RunManagerAbstract* run_mgr_ptr, int iter)
 				should_fail = true;
 				test_failed = true;
 			}
-			{   // TEMP DEBUG: which member + run-ids are about to be read (last line before a crash = culprit)
-				int mn = -1, mx = -1; bool f = true;
-				for (auto &kv : real_info.second) { int r = kv.second; if (f) { mn = mx = r; f = false; } else { if (r < mn) mn = r; if (r > mx) mx = r; } }
-				cout << "   ...reading nested stack for member '" << real_info.first << "' run_ids["
-				     << mn << ".." << mx << "] (" << real_info.second.size() << " runs)" << endl << flush;
-			}
 			stack_info = process_stack_runs(real_info.first, iter, real_info.second, run_mgr_ptr, true, should_fail);
 
 			//test all but one stack runs failed
@@ -3193,20 +3424,35 @@ void Constraints::process_stack_runs(RunManagerAbstract* run_mgr_ptr, int iter)
 			}
 			if (stack_info.first.size() > 0)
 			{
-				if (stack_info.first.size() == stack_pe.shape().first)
+				// a member whose stack lost runs can end up with too few survivors to
+				// support a risk quantile.  get_stack_shifted_chance_constraints() needs
+				// MIN_STACK_REALS, so drop the member here rather than throwing later -
+				// same remedy as the all-failed case, just at the usable threshold.
+				// note this only fires when runs actually failed: a too-small *configured*
+				// stack still reaches the error downstream, which is the right diagnostic
+				int n_survive = stack_pe.shape().first - (int)stack_info.first.size();
+				if (n_survive <= 0)
 				{
 					ss.str("");
-					ss << "WARNING: all stack runs failed for population member '" << real_info.first << 
+					ss << "WARNING: all stack runs failed for population member '" << real_info.first <<
 						", removing this member from chance calcs" << endl;
 					file_mgr_ptr->rec_ofstream() << ss.str();
 					cout << ss.str();
 					drop_members.push_back(real_info.first);
 					continue;
 				}
-				else
+				else if (n_survive < MIN_STACK_REALS)
 				{
-					//nothing to do here since we have only stored the dec var values, not the full stack of par values.
+					ss.str("");
+					ss << "WARNING: only " << n_survive << " stack runs survived for population member '"
+						<< real_info.first << ", fewer than the " << MIN_STACK_REALS
+						<< " needed for a stack-based chance estimate, removing this member from chance calcs" << endl;
+					file_mgr_ptr->rec_ofstream() << ss.str();
+					cout << ss.str();
+					drop_members.push_back(real_info.first);
+					continue;
 				}
+				//otherwise nothing to do here since we have only stored the dec var values, not the full stack of par values.
 			}
 
 			names1 = stack_info.second.get_real_names();
@@ -3236,6 +3482,18 @@ void Constraints::process_stack_runs(RunManagerAbstract* run_mgr_ptr, int iter)
 		{
 			population_stack_pe_run_map.erase(d);
 			stack_pe_map.erase(d);
+		}
+		//every member lost too many stack runs: there is nothing to compute the chances from.
+		//going on would leave the nested stack unset (a crash when it is saved) and the
+		//constraints unshifted, so stop here and say why
+		if (stack_oe_map.size() == 0)
+		{
+			ss.str("");
+			ss << "all " << drop_members.size() << " population members were dropped from the chance calcs in generation "
+				<< iter << " because too few of their stack runs succeeded (each needs at least " << MIN_STACK_REALS
+				<< ") - the stack-based chance constraints/objectives can not be computed.  see the stack run "
+				<< "warnings above for each member";
+			throw_constraints_error(ss.str());
 		}
 		//update nested pe for any failed runs
 		nested_pe.keep_rows(nested_oe.get_real_names());
@@ -3276,6 +3534,7 @@ void Constraints::process_stack_runs(RunManagerAbstract* run_mgr_ptr, int iter)
 		nested_oe = ObservationEnsemble(&pest_scenario);
 		nested_pe = ParameterEnsemble(&pest_scenario);
 		nested_stack_stdev_summary(stack_oe_map);
+		check_stack_outliers(stack_oe_map, iter);
 		
 
 	}
@@ -3297,6 +3556,9 @@ void Constraints::process_stack_runs(RunManagerAbstract* run_mgr_ptr, int iter)
 		save_oe_stack(iter, "", stack_info.second);
 		save_pe_stack(iter, "", stack_pe);
 		stack_oe = stack_info.second;
+		map<string, ObservationEnsemble> single_stack;
+		single_stack[""] = stack_oe;
+		check_stack_outliers(single_stack, iter);
 	}
 }
 
@@ -3341,10 +3603,10 @@ void Constraints::nested_stack_stdev_summary(map<string, ObservationEnsemble>& _
 		mean = cvals.mean();
 		mn = cvals.minCoeff();
 		mx = cvals.maxCoeff();
-		cvals = cvals.array() - mn;
-		st = cvals.array().pow(2).sum();
-		if (st > 0)
-			st = sqrt(st);
+		//the stdev of the members' stack stdevs, about their mean
+		st = 0.0;
+		if (cvals.size() > 1)
+			st = sqrt((cvals.array() - mean).pow(2).sum() / double(cvals.size() - 1));
 		ss << setw(mxlen) << cname << " ";
 		ss << setw(8) << cvals.size() << " ";
 		ss << setw(12) << mean << " ";
@@ -3362,6 +3624,166 @@ void Constraints::nested_stack_stdev_summary(map<string, ObservationEnsemble>& _
  	
 }
 
+/**
+ * @brief flag stack runs that sit far from the rest of their stack.
+ *
+ * for each stack and each constraint, a run is flagged when its distance from the stack median is
+ * more than 10 robust standard deviations (1.4826 * median absolute deviation).
+ * this only warns - flagged runs are still used.  the flagged runs are written to
+ * <case>.<iter>.stack_outliers.csv and the members they belong to are kept in
+ * stack_outlier_members so sharing these stacks can be reported.
+ *
+ * @param _stack_oe_map member name to stack.  a single (not nested) stack uses an empty member name
+ * @param iter the generation/iteration, used in the csv file name
+ */
+void Constraints::check_stack_outliers(map<string, ObservationEnsemble>& _stack_oe_map, int iter)
+{
+	stack_outlier_members.clear();
+	stack_outlier_share_reported = false;
+	//a run is flagged when it sits more than this many robust stdevs from its stack median
+	double fac = 10.0;
+
+	struct flagged_run
+	{
+		string member, real, constraint;
+		double value, median, rsd, score;
+	};
+	vector<flagged_run> flagged;
+	set<string> flagged_constraints;
+
+	//median of a vector, averaging the two middle values for an even count
+	auto get_median = [](vector<double> v)
+	{
+		size_t n = v.size();
+		sort(v.begin(), v.end());
+		if (n % 2 == 0)
+			return 0.5 * (v[n / 2 - 1] + v[n / 2]);
+		return v[n / 2];
+	};
+
+	//the column of each constraint in a stack.  found by one pass over the stack's names against
+	//the (few) constraint names, rather than building a lookup over every obs - and reused when
+	//the next stack shares the same name list, which they normally do
+	std::unordered_map<string, int> want;
+	for (auto& cname : ctl_ord_obs_constraint_names)
+		want.emplace(cname, -1);
+	SharedNames last_names;
+	bool have_last = false;
+	vector<pair<string, int>> ccols;
+	for (auto& m : _stack_oe_map)
+	{
+		ObservationEnsemble& soe = m.second;
+		if (soe.shape().first < MIN_STACK_REALS)
+			continue;
+		const SharedNames& snames = soe.get_shared_var_names();
+		if ((!have_last) || (!snames.same_as(last_names)))
+		{
+			ccols.clear();
+			int j = 0;
+			for (auto& name : snames)
+			{
+				auto w = want.find(name);
+				if (w != want.end())
+					ccols.push_back(make_pair(name, j));
+				j++;
+			}
+			last_names = snames;
+			have_last = true;
+		}
+		const vector<string>& rnames = soe.get_real_names();
+		const Eigen::MatrixXd* mat = soe.get_eigen_ptr();
+		for (auto& cc : ccols)
+		{
+			const string& cname = cc.first;
+			int cidx = cc.second;
+			vector<double> vals;
+			for (int i = 0; i < mat->rows(); i++)
+				if (!std::isnan((*mat)(i, cidx)))
+					vals.push_back((*mat)(i, cidx));
+			if (vals.size() < MIN_STACK_REALS)
+				continue;
+			double med = get_median(vals);
+			vector<double> absdev;
+			for (auto v : vals)
+				absdev.push_back(abs(v - med));
+			double rsd = 1.4826 * get_median(absdev);
+			//most of the stack sits on one value (an output the stack pars don't change) - any
+			//difference would score as infinite, so skip it
+			if (rsd <= 1.0e-10 * (1.0 + abs(med)))
+				continue;
+			for (int i = 0; i < mat->rows(); i++)
+			{
+				double v = (*mat)(i, cidx);
+				if (std::isnan(v))
+					continue;
+				double score = abs(v - med) / rsd;
+				if (score > fac)
+				{
+					flagged.push_back(flagged_run{ m.first, rnames[i], cname, v, med, rsd, score });
+					flagged_constraints.insert(cname);
+				}
+			}
+		}
+	}
+	if (flagged.size() == 0)
+		return;
+
+	sort(flagged.begin(), flagged.end(), [](const flagged_run& a, const flagged_run& b) { return a.score > b.score; });
+	//unique flagged runs, worst first
+	vector<pair<string, string>> flagged_runs;
+	for (auto& f : flagged)
+	{
+		if (stack_outlier_members[f.member].insert(f.real).second)
+			flagged_runs.push_back(make_pair(f.member, f.real));
+	}
+
+	stringstream ss;
+	ss << file_mgr_ptr->get_base_filename() << "." << iter << ".stack_outliers.csv";
+	string csv_name = ss.str();
+	ofstream csv(csv_name);
+	if (!csv.good())
+		throw_constraints_error("error opening '" + csv_name + "' for writing");
+	csv << "member,stack_real,constraint,value,stack_median,robust_stdev,score" << endl;
+	csv << setprecision(12);
+	for (auto& f : flagged)
+		csv << f.member << "," << f.real << "," << f.constraint << "," << f.value << "," << f.median << ","
+			<< f.rsd << "," << f.score << endl;
+	csv.close();
+
+	ss.str("");
+	ss << "WARNING: " << flagged_runs.size() << " stack run(s)";
+	if ((_stack_oe_map.size() > 1) || (_stack_oe_map.begin()->first.size() > 0))
+		ss << " in " << stack_outlier_members.size() << " member stack(s)";
+	ss << " flagged as outliers for " << flagged_constraints.size() << " constraint(s): ";
+	ss << "|value - stack median| > " << fac << " robust stdevs. ";
+	ss << "these runs are still used. see " << csv_name << endl;
+	int nruns = min((int)flagged_runs.size(), 10);
+	ss << "  flagged stack runs (member : stack_real), worst first:" << endl;
+	for (int i = 0; i < nruns; i++)
+	{
+		ss << "    ";
+		if (flagged_runs[i].first.size() > 0)
+			ss << flagged_runs[i].first << " : ";
+		ss << flagged_runs[i].second << endl;
+	}
+	if (nruns < flagged_runs.size())
+		ss << "    ... and " << flagged_runs.size() - nruns << " more, see " << csv_name << endl;
+	cout << ss.str();
+	ofstream& frec = file_mgr_ptr->rec_ofstream();
+	frec << ss.str();
+	int nshow = min((int)flagged.size(), 10);
+	frec << "  worst " << nshow << " flagged stack runs:" << endl;
+	frec << "    " << left << setw(30) << "member" << " " << setw(30) << "stack_real" << " " << setw(25) << "constraint"
+		<< " " << setw(14) << "value" << " " << setw(14) << "stack_median" << " " << setw(14) << "score" << endl;
+	for (int i = 0; i < nshow; i++)
+	{
+		flagged_run& f = flagged[i];
+		frec << "    " << left << setw(30) << f.member << " " << setw(30) << f.real << " " << setw(25) << f.constraint
+			<< " " << setw(14) << f.value << " " << setw(14) << f.median << " " << setw(14) << f.score << endl;
+	}
+	frec << right;
+}
+
 
 /**
  * @brief Process runs.
@@ -3377,10 +3799,10 @@ void Constraints::process_runs(RunManagerAbstract* run_mgr_ptr,int iter)
 	*/
 	stringstream ss;
 	ofstream& f_rec = file_mgr_ptr->rec_ofstream();
-	if (!use_chance)
+	if (!get_use_chance())
 		return;
 	//if we are using fosm chances, then process some jco runs
-	if (use_fosm)
+	if (get_use_fosm())
 	{
 		if (jco.get_par_run_map().size() == 0)
 			return;
@@ -3418,10 +3840,12 @@ void Constraints::add_runs(int iter, Parameters& current_pars, Observations& cur
 	/* using the passed run mgr pointer, queue up chance runs
 	
 	*/
-	if (!use_chance)
+	if (!get_use_chance())
 		return;
+	if (stack_size_schedule.size() > 0)
+		throw_constraints_error("opt_stack_size as a file is only supported in pestpp-mou with opt_chance_points 'all' or 'pareto'");
 	//for fosm, we need to queue up parameter perturbation runs, centered at the current dec var values
-	if (use_fosm)
+	if (get_use_fosm())
 	{
 		pfm.log_event("building FOSM-based parameter perturbation runs");
 		ParamTransformSeq pts = pest_scenario.get_base_par_tran_seq();
@@ -3444,10 +3868,6 @@ void Constraints::add_runs(int iter, Parameters& current_pars, Observations& cur
 		cout << "...adding " << jco.get_par_run_map().size() << " model runs for FOSM-based chance constraints" << endl;
 
 	}
-	else if (use_stosag && pest_scenario.get_pestpp_options().get_opt_stack_size() < 0)
-	{
-		//do nothing -- we don't need stacks here
-	}
 	//for stacks, we need to queue up the stack realizations, but replace the dec var entries in each realization
 	//with the current dec var values.
 	else
@@ -3467,16 +3887,39 @@ void Constraints::add_runs(int iter, Parameters& current_pars, Observations& cur
  * @param current_obs Description.
  * @param run_mgr_ptr Description.
  */
-void Constraints::add_runs(int iter, ParameterEnsemble& current_pe, Observations& current_obs, RunManagerAbstract* run_mgr_ptr)
+void Constraints::add_runs(int iter, ParameterEnsemble& current_pe, Observations& current_obs, RunManagerAbstract* run_mgr_ptr, bool _keep_existing_stacks)
 {
-	if (!use_chance)
+	if (!get_use_chance())
 		return;
-	if (use_fosm)
+	if (get_use_fosm())
 	{
 		throw_constraints_error("add_runs() error: FOSM-based chance constraints not supported for ensemble/population-based algorithms");
 	}
+	keep_existing_stacks = _keep_existing_stacks;
+	if (stack_size_schedule.size() > 0)
+	{
+		//use the first rows of the full stack for this generation
+		if (full_stack_pe.shape().first == 0)
+			full_stack_pe = stack_pe;
+		vector<string> full_names = full_stack_pe.get_real_names();
+		int n = min(get_scheduled_stack_size(iter), (int)full_names.size());
+		stack_pe = full_stack_pe;
+		if (n < full_names.size())
+		{
+			vector<int> drop_rows;
+			for (int i = n; i < full_names.size(); i++)
+				drop_rows.push_back(i);
+			stack_pe.drop_rows(drop_rows);
+		}
+		file_mgr_ptr->rec_ofstream() << "...opt_stack_size for generation " << iter << ": using the first " << stack_pe.shape().first << " of " << full_names.size() << " stack realizations" << endl;
+		cout << "...opt_stack_size for generation " << iter << ": using the first " << stack_pe.shape().first << " of " << full_names.size() << " stack realizations" << endl;
+	}
 	population_stack_pe_run_map.clear();
-	stack_pe_map.clear();
+	if (!keep_existing_stacks)
+	{
+		stack_pe_map.clear();
+		stack_member_sim_map.clear();
+	}
 	pfm.log_event("queuing up nested-sets of chance runs for decision-variable ensemble ");
 	
 	Eigen::VectorXd par_vec;
@@ -3485,40 +3928,42 @@ void Constraints::add_runs(int iter, ParameterEnsemble& current_pe, Observations
 	pest_scenario.get_base_par_tran_seq().ctl2numeric_ip(real_pars);
 	current_pe.transform_ip(ParameterEnsemble::transStatus::NUM);
 	ofstream& f_rec = file_mgr_ptr->rec_ofstream();
-	f_rec << "queuing up nested sets of chance runs ('opt_chance_points' == 'all') for decision-variable ensemble " << endl;
+	f_rec << "queuing up nested sets of chance runs for " << current_pe.shape().first << " members of the decision-variable ensemble " << endl;
 	cout << "queuing up nested sets of chance runs for decision-variable ensemble " << endl;
-	map<int, int> _stack_pe_run_map;
+	map<string, int> _stack_pe_run_map;
 	int count = 0;
 	int i = 0;
 	stringstream ss;
 	
 	vector<string> names1, names2;
-	for (auto real_info : current_pe.get_real_map())
+	//size the nested stack once and fill each member's block in place - appending one
+	//member at a time reallocated and copied the whole (members * stack) x npar matrix
+	//every time
+	//the dec var values copied into each member's stack runs come from current_pe, so the stack
+	//has to be in the same (transformed or not) space.  a stack read back from nested stack files
+	//on a restart is in control file space while the population is numeric - writing numeric
+	//values into it ran every stack run at log10 of a log-transformed dec var
+	if (stack_pe.get_trans_status() != current_pe.get_trans_status())
+		stack_pe.transform_ip(current_pe.get_trans_status());
+	names1 = stack_pe.get_real_names();
+	int n_stack = names1.size();
+	for (const auto& real_info : current_pe.get_real_map())
+		for (auto n : names1)
+			names2.push_back(n + NESTED_STACK_NAME_SEP + real_info.first);
+	nested_pe = stack_pe;
+	nested_pe.reserve(names2, stack_pe.get_var_names());
+	Eigen::MatrixXd* nested_ptr = nested_pe.get_eigen_ptr_4_mod();
+	for (const auto& real_info : current_pe.get_real_map())
 	{
 
 		par_vec = current_pe.get_real_vector(real_info.first);
 		real_pars.update_without_clear(par_names, par_vec);
 		_stack_pe_run_map = add_stack_runs(iter, stack_pe, real_pars, current_obs, run_mgr_ptr);
 		population_stack_pe_run_map[real_info.first] = _stack_pe_run_map;
-		
-		stack_pe_map[real_info.first] = real_pars;
-		names1 = stack_pe.get_real_names();
-		names2.clear();
-		for (auto n : names1)
-			names2.push_back(n + NESTED_STACK_NAME_SEP + real_info.first);
-		stack_pe.set_real_names(names2,true);
+
+		stack_pe_map[real_info.first] = stack_member_dv_pars(real_pars);
 		//TODO: add a flag to decide if saving
-		if (i == 0)
-		{
-			//stack_pe.to_csv_by_reals(fstack, true);
-			nested_pe = stack_pe;
-		}
-		else
-		{
-			//stack_pe.to_csv_by_reals(fstack, false);
-			nested_pe.append_other_rows(stack_pe,true);
-		}
-		stack_pe.set_real_names(names1,true);
+		nested_ptr->middleRows(i * n_stack, n_stack) = *stack_pe.get_eigen_ptr();
 		//save_pe_stack(iter, real_info.first, stack_pe);
 		f_rec << "...added " << stack_pe.shape().first << " runs for decision variable solution '" << real_info.first << "'" << endl;
 		count = count + _stack_pe_run_map.size();
@@ -3551,34 +3996,81 @@ void Constraints::add_runs(int iter, ParameterEnsemble& current_pe, Observations
     }
 
 	cout << "...adding " << count << " runs nested stack-based chance constraints" << endl;
-	{   // TEMP DEBUG: nested-chance run-id integrity at QUEUE time (compare to [process] later)
-		int nr = run_mgr_ptr->get_nruns();
-		std::set<int> all_ids; int oor = 0, dups = 0;
-		cout << "...NESTED-CHANCE-DBG[queue]: run_mgr n_runs=" << nr
-		     << "  members=" << population_stack_pe_run_map.size() << endl;
-		for (auto &mi : population_stack_pe_run_map)
-		{
-			int mn = -1, mx = -1; bool first = true;
-			for (auto &kv : mi.second)
-			{
-				int rid = kv.second;
-				if (first) { mn = mx = rid; first = false; }
-				else { if (rid < mn) mn = rid; if (rid > mx) mx = rid; }
-				if (rid < 0 || rid >= nr) oor++;
-				if (!all_ids.insert(rid).second) dups++;
-			}
-			cout << "   member '" << mi.first << "' nrun=" << mi.second.size()
-			     << " run_ids[" << mn << ".." << mx << "]" << ((mx >= nr || mn < 0) ? "  <<< OUT-OF-RANGE" : "") << endl;
-		}
-		cout << "...NESTED-CHANCE-DBG[queue]: unique_ids=" << all_ids.size() << " out_of_range="
-		     << oor << " duplicates=" << dups << ((oor || dups) ? "  <<<<< CORRUPT RUN-ID TRACKING" : "  (ok)") << endl << flush;
-	}
 	stack_runs_processed = false;
 	//reset stack_oe to use the same real names as stack_pe
 	stack_oe.reserve(names1, stack_oe.get_var_names());
 	stack_oe.set_real_names(names1, true);
 	
 	
+}
+
+vector<string> Constraints::get_stacked_member_names()
+{
+	vector<string> names;
+	for (auto& s : stack_oe_map)
+		names.push_back(s.first);
+	return names;
+}
+
+void Constraints::keep_only_member_stacks(const set<string>& member_names)
+{
+	vector<string> drop;
+	for (auto& s : stack_oe_map)
+		if (member_names.find(s.first) == member_names.end())
+			drop.push_back(s.first);
+	for (auto& s : stack_pe_map)
+		if ((member_names.find(s.first) == member_names.end()) && (find(drop.begin(), drop.end(), s.first) == drop.end()))
+			drop.push_back(s.first);
+	for (auto& d : drop)
+	{
+		stack_oe_map.erase(d);
+		stack_pe_map.erase(d);
+		stack_member_sim_map.erase(d);
+		population_stack_pe_run_map.erase(d);
+	}
+}
+
+void Constraints::set_stack_member_sim(const string& member_name, Observations& sim, const vector<string>& obs_obj_names)
+{
+	stack_member_sim_map[member_name] = stack_member_out_sim(sim, obs_obj_names);
+}
+
+Parameters Constraints::stack_member_dv_pars(const Parameters& pars)
+{
+	//only the dec var values of a stacked member are used when stacks are shared, so that is
+	//all that is held for each stack - not a copy of every parameter in the control file
+	vector<string> names;
+	vector<double> vals;
+	for (auto& name : dec_var_names)
+	{
+		if (name == RISK_NAME)
+			continue;
+		names.push_back(name);
+		vals.push_back(pars.get_rec(name));
+	}
+	Parameters dv_pars;
+	dv_pars.insert(names, vals);
+	return dv_pars;
+}
+
+Observations Constraints::stack_member_out_sim(const Observations& sim, const vector<string>& obs_obj_names)
+{
+	//only the constraint and objective values of a stacked member's own run are used when stacks
+	//are shared, so that is all that is held for each stack - not every observation
+	vector<string> names = ctl_ord_obs_constraint_names;
+	set<string> s_names(names.begin(), names.end());
+	for (auto& name : obs_obj_names)
+		if (s_names.find(name) == s_names.end())
+		{
+			names.push_back(name);
+			s_names.insert(name);
+		}
+	vector<double> vals;
+	for (auto& name : names)
+		vals.push_back(sim.get_rec(name));
+	Observations out_sim;
+	out_sim.insert(names, vals);
+	return out_sim;
 }
 
 /**
@@ -3592,7 +4084,7 @@ void Constraints::add_runs(int iter, ParameterEnsemble& current_pe, Observations
  *
  * @return Description.
  */
-map<int, int> Constraints::add_stack_runs(int iter, ParameterEnsemble& _stack_pe, Parameters& current_pars, Observations& current_obs, RunManagerAbstract* run_mgr_ptr)
+map<string, int> Constraints::add_stack_runs(int iter, ParameterEnsemble& _stack_pe, Parameters& current_pars, Observations& current_obs, RunManagerAbstract* run_mgr_ptr)
 {
 	//update _stack_pe parameter values for decision variables using current_pars
 	int num_reals = _stack_pe.shape().first;
@@ -3604,7 +4096,7 @@ map<int, int> Constraints::add_stack_runs(int iter, ParameterEnsemble& _stack_pe
 		_stack_pe.replace_col(dname, dvec,false);
 	}
 	pfm.log_event("building stack-based parameter runs");
-	map<int,int> _stack_pe_run_map = _stack_pe.add_runs(run_mgr_ptr);
+	map<string,int> _stack_pe_run_map = _stack_pe.add_runs(run_mgr_ptr);
 	return _stack_pe_run_map;
 }
 
@@ -3616,7 +4108,7 @@ map<int, int> Constraints::add_stack_runs(int iter, ParameterEnsemble& _stack_pe
 vector<string> Constraints::get_fosm_par_names()
 {
 	/* get a vector of the fosm-based "parameter" names - adjustable, non-dec-var parameters in the control file*/
-	if (use_fosm)
+	if (get_use_fosm())
 		return adj_par_names;
 	else
 		return vector<string>();
@@ -3673,7 +4165,7 @@ map<string, map<string, double>> Constraints::get_ensemble_violations_map(Parame
 			throw_constraints_error("get_ensemble_violations_map(): pe reals != oe reals");
 
 	// Check if we should use ensemble-based risk shifting
-	bool use_ensemble_risk_shift = (shift_ensemble_oe != nullptr) && (risk_val != 0.5) && (risk_val >= 0.0) && (risk_val <= 1.0) && use_chance;
+	bool use_ensemble_risk_shift = (shift_ensemble_oe != nullptr) && (risk_val != 0.5) && (risk_val >= 0.0) && (risk_val <= 1.0) && get_use_chance();
 
 	Observations shifted_constraints;
 	if (use_ensemble_risk_shift && shift_ensemble_oe->shape().first > 0)
@@ -3713,21 +4205,24 @@ map<string, map<string, double>> Constraints::get_ensemble_violations_map(Parame
 		}
 		else
 		{
-			// Use standard approach (with internal state-based shifting if use_chance)
+			// Use standard approach (with internal state-based shifting if get_use_chance())
 			vmap = get_unsatified_obs_constraints(obs, tol, true, include_weight);
 		}
 		violations[name] = vmap;
 	}
 
-	Parameters pars = pest_scenario.get_ctl_parameters();
-	ParamTransformSeq pts = pest_scenario.get_base_par_tran_seq();
-	pts.ctl2numeric_ip(pars);
+	// prior info equations are written in control file values (log(x) in the equation takes
+	// the log itself), so each realization goes back to ctl values before the check
+	Parameters base_pars = pest_scenario.get_ctl_parameters();
+	const ParamTransformSeq& pts = pest_scenario.get_base_par_tran_seq();
+	pts.ctl2numeric_ip(base_pars);
 	pe.transform_ip(ParameterEnsemble::transStatus::NUM);
 	vnames = pe.get_var_names();
 	for (auto& name : pe_names)
 	{
-		v = pe.get_real_vector(name);
-		pars.update_without_clear(vnames, v);
+		Parameters pars = base_pars;
+		pars.update_without_clear(vnames, pe.get_real_vector(name));
+		pts.numeric2ctl_ip(pars);
 		vmap = get_unsatified_pi_constraints(pars);
 		violations[name].insert(vmap.begin(), vmap.end());
 	}
@@ -3785,7 +4280,7 @@ map<string, double> Constraints::get_unsatified_obs_constraints(Observations& co
 	double sim_val, obs_val, scaled_diff;
 	map<string, double> unsatisfied;
 	Observations _constraints_sim(constraints_sim);
-	if ((do_shift) && (use_chance))
+	if ((do_shift) && (get_use_chance()))
 		_constraints_sim = get_chance_shifted_constraints(constraints_sim);
 	ObservationInfo oi = pest_scenario.get_ctl_observation_info();
 	double weight;
@@ -3793,7 +4288,7 @@ map<string, double> Constraints::get_unsatified_obs_constraints(Observations& co
 	{
 		string name = ctl_ord_obs_constraint_names[i];
 		sim_val = constraints_sim[name];
-		if ((do_shift) && (use_chance))
+		if ((do_shift) && (get_use_chance()))
 		{
 			double offset = post_constraint_offset[name];
 			sim_val += offset;
@@ -3844,14 +4339,14 @@ map<string, double> Constraints::get_constraint_map(Parameters& par_and_dec_vars
 	double sim_val, obs_val;
 	map<string, double> constraint_map;
 	Observations _constraints_sim(constraints_sim);
-	if ((do_shift) && (use_chance))
+	if ((do_shift) && (get_use_chance()))
 		_constraints_sim = get_chance_shifted_constraints(constraints_sim);
 	//for (int i = 0; i < num_obs_constraints(); ++i)
 	for (auto& name : ctl_ord_obs_constraint_names)
 	{
 		//string name = ctl_ord_obs_constraint_names[i];
 		sim_val = constraints_sim[name];
-		if ((do_shift) && (use_chance))
+		if ((do_shift) && (get_use_chance()))
 		{
 			double offset = post_constraint_offset[name];
 			sim_val += offset;
@@ -4140,8 +4635,43 @@ pair<Mat, bool> Constraints::get_working_set_constraint_matrix(Parameters& par_a
  */
 void Constraints::augment_constraint_mat_with_pi(Mat& mat, vector<string>& pi_names)
 {
-    
-
+    //a prior information constraint is linear in the pars, so its row of the constraint
+    //jacobian is its factors on the dec vars.  the rows go after the obs constraint rows
+    if (pi_names.size() == 0)
+        return;
+    vector<string> row_names = mat.get_row_names(), col_names = mat.get_col_names();
+    Eigen::MatrixXd dense;
+    if (col_names.size() == 0)
+    {
+        col_names = dec_var_names;
+        dense.resize(0, col_names.size());
+    }
+    else
+        dense = mat.e_ptr()->toDense();
+    map<string, int> col_idx;
+    for (int i = 0; i < col_names.size(); i++)
+        col_idx[col_names[i]] = i;
+    int nrow = dense.rows();
+    Eigen::MatrixXd aug = Eigen::MatrixXd::Zero(nrow + pi_names.size(), col_names.size());
+    if (nrow > 0)
+        aug.topRows(nrow) = dense;
+    for (int i = 0; i < pi_names.size(); i++)
+    {
+        for (auto& atom : constraints_pi.get_pi_rec(pi_names[i]).get_atoms())
+        {
+            //a par that is not a dec var is a constant here
+            auto c_it = col_idx.find(atom.par_name);
+            if (c_it == col_idx.end())
+                continue;
+            if (atom.log_trans)
+                throw_constraints_error("prior information constraint '" + pi_names[i] + "' has a log term for dec var '" +
+                    atom.par_name + "': its gradient is not constant, which is not supported for a working set constraint");
+            aug(nrow + i, c_it->second) = atom.factor;
+        }
+        row_names.push_back(pi_names[i]);
+    }
+    Eigen::SparseMatrix<double> aug_sparse = aug.sparseView();
+    mat = Mat(row_names, col_names, aug_sparse);
 }
 pair<vector<string>,vector<string>> Constraints::get_working_set(Parameters& par_and_dec_vars, Observations& constraints_sim, bool do_shift, double working_set_tol)
 {

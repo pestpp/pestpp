@@ -1,7 +1,6 @@
 # This CMake file is part of PEST++
 
-# This library depends on pestpp_com; avoid cyclic dependency
-add_library(rm_abstract STATIC
+add_library(rm_abstract
   debug.cpp
   linpackc.cpp
   model_interface.cpp
@@ -14,8 +13,9 @@ target_include_directories(rm_abstract INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}")
 
 target_compile_options(rm_abstract PRIVATE ${PESTPP_CXX_WARN_FLAGS})
 
-target_link_libraries(rm_abstract pestpp_com)
+# rm_abstract sits BELOW pestpp_com in the stack: it depends only on the shared low-level
+# pieces. Linking it back to pestpp_com was the other half of the dependency cycle that
+# made any shared-library build impossible to even configure.
+target_link_libraries(rm_abstract common)
 
-if(BUILD_SHARED_LIBS)
-  set_property(TARGET rm_abstract PROPERTY POSITION_INDEPENDENT_CODE ON)
-endif()
+# PIC is set globally now (CMAKE_POSITION_INDEPENDENT_CODE in the top-level CMakeLists)

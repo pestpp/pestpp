@@ -13,6 +13,7 @@
 #include "system_variables.h"
 #include "utilities.h"
 #include <regex>
+#include <filesystem>
 #include "network_package.h"
 #include "OutputFileWriter.h"
 #include "Pest.h"
@@ -22,6 +23,50 @@
 using namespace pest_utils;
 
 int  linpack_wrap(void);
+
+/** What this machine has right now, as key:value tokens ready to drop into an info text.
+ *
+ * Only the agent can answer this - the master is on a different machine and cannot see it.
+ *
+ * key:value tokens, one word each and no second colon, because the master copies them into the
+ * rmr log and pyemu's parse_rmr_file turns every colon-bearing token into a column. megabytes
+ * rather than bytes to keep the numbers short, and whole numbers so there is no decimal
+ * separator to vary by locale.
+ *
+ * A figure that cannot be read is left out entirely rather than sent as zero: zero reads as
+ * "none left", which is worse than saying nothing.
+ *
+ * Leading space so it appends cleanly. Sampled at the moment of the call - which is the point
+ * for a failed run, where the interesting question is what the machine looked like when it
+ * failed, not when the agent started.
+ */
+static string resource_info_txt()
+{
+	stringstream res;
+	const long long to_mb = 1048576;
+	SysMemory mem = get_system_memory();
+	if (mem.valid)
+		res << " mem_total_mb:" << (mem.total_bytes / to_mb)
+		    << " mem_avail_mb:" << (mem.available_bytes / to_mb);
+	// "." on purpose: the agent has already moved into its own working directory, and that is
+	// the disk that fills up, not whichever one holds /
+	SysStorage disk = get_system_storage(".");
+	if (disk.valid)
+		res << " disk_total_mb:" << (disk.total_bytes / to_mb)
+		    << " disk_avail_mb:" << (disk.available_bytes / to_mb);
+	// and what THIS AGENT is using, which the machine figures above cannot tell you: on a host
+	// running eight agents those are shared and these are not. agent_ prefix for the same
+	// reason.
+	//
+	// peak, not just current, because it is a high-water mark the kernel keeps - so a run that
+	// ballooned and then freed still reports what it cost, which is exactly the case where
+	// current on its own would look innocent.
+	SysProcessMemory pm = get_process_memory();
+	if (pm.valid)
+		res << " agent_mem_mb:" << (pm.current_bytes / to_mb)
+		    << " agent_peak_mem_mb:" << (pm.peak_bytes / to_mb);
+	return res.str();
+}
 
 /**
  * @brief P a n t h e r agent.
@@ -98,6 +143,35 @@ void PANTHERAgent::init_network(const string &host, const string &port)
 	fdmax = sockfd;
 	FD_ZERO(&master);
 	FD_SET(sockfd, &master);
+
+	if (hmac_on)
+	{
+		// prove this agent holds the panther_secret and get this connection's own keys. the
+		// first wait is for the master to get round to accepting us, which can take as long
+		// as whatever the master is busy with - so it is only bounded when the user set a
+		// no-ping timeout. after that the master answers straight away
+		int first_timeout_ms = (max_time_without_master_ping_seconds > 0) ? max_time_without_master_ping_seconds * 1000 : -1;
+		string why;
+		bool ok = false;
+		try
+		{
+			ok = panther_auth::agent_handshake(sockfd, hmac_base_key, hmac_session, first_timeout_ms, 60000, why);
+		}
+		catch (exception& e)
+		{
+			why = e.what();
+		}
+		if (!ok)
+		{
+			report("hmac handshake with master failed: " + why, true);
+			w_close(sockfd);
+			w_cleanup();
+			if (restart_on_error)
+				throw PANTHERAgentRestartError("hmac handshake with master failed: " + why);
+			throw PestError("hmac handshake with master failed: " + why);
+		}
+		report("hmac handshake with master ok - messages are signed", true);
+	}
 	// send run directory to master
 }
 
@@ -179,6 +253,14 @@ void PANTHERAgent::process_ctl_file(const string &ctl_filename)
     mi.set_sleep_ms(5);
 	restart_on_error = pest_scenario.get_pestpp_options().get_panther_agent_restart_on_error();
 	max_time_without_master_ping_seconds = pest_scenario.get_pestpp_options().get_panther_agent_no_ping_timeout_secs();
+	string secret = pest_scenario.get_pestpp_options().get_panther_secret();
+	hmac_on = !secret.empty();
+	if (hmac_on)
+	{
+		// throws if the secret is too short - better to stop here than be turned away by the master
+		hmac_base_key = panther_auth::derive_base_key(secret);
+		report("panther_secret set: messages to and from the master will be hmac signed", true);
+	}
 	FileManager fm("panther_agent");
 	OutputFileWriter of(fm, pest_scenario);
 	of.scenario_report(frec);
@@ -229,7 +311,7 @@ pair<int,string> PANTHERAgent::recv_message(NetPackage &net_pack, struct timeval
 		}
 		for (int i = 0; i <= fdmax; i++) {
 			if (FD_ISSET(i, &read_fds)) { // got message to read
-				err = net_pack.recv(i); // error or lost connection
+				err = net_pack.recv(i, session_ptr()); // error or lost connection
 				if (err.first == -2) {
 					vector<string> sock_name = w_getnameinfo_vec(i);
 					ss.str("");
@@ -340,12 +422,13 @@ void PANTHERAgent::transfer_files(const vector<string>& tfiles, int group, int r
         pack = NetPackage(NetPackage::PackType::START_FILE_WRKR2MSTR,group,run_id,filename_desc);
         send_message(pack);
         report("starting file transfer of '" + filename + "' for info '" + filename_desc + "' ",true);
-        int total_size = 0;
+        // int64_t, not int: an int overflows on any file over 2 GB
+        int64_t total_size = 0;
         pack = NetPackage(NetPackage::PackType::CONT_FILE_WRKR2MSTR,group,run_id,filename_desc);
         char buf[NetPackage::FILE_TRANS_BUF_SIZE]={'\0'};
         in.seekg(0,in.end);
 
-        int file_size = in.tellg();
+        int64_t file_size = in.tellg();
         in.seekg(0,in.beg);
         if (file_size > NetPackage::FILE_TRANS_BUF_SIZE) {
             while ((total_size < file_size) && (in.read(buf, sizeof(buf)))) {
@@ -391,7 +474,7 @@ pair<int,string> PANTHERAgent::send_message(NetPackage &net_pack, const void *da
 	stringstream ss;
 	for (err.first = -1, n = 0; err.first != 1 && n < max_send_fails; ++n)
 	{
-		err = net_pack.send(sockfd, data, data_len);
+		err = net_pack.send(sockfd, data, data_len, session_ptr());
 		if (err.first <= 0)
 		{
 			ss.str("");
@@ -446,6 +529,54 @@ std::pair<NetPackage::PackType,std::string> PANTHERAgent::run_model(Parameters &
     }
 
     vector<double> obs_vec;
+    // Close the stale-output window BEFORE the thread starts, not inside it. The message loop
+    // below can answer REQ_PARTIAL from the instant this thread is launched, and the run thread
+    // may not have reached remove_existing() yet - in that gap the previous realization's
+    // output files are still on disk, complete and readable, and a partial read would report
+    // them as this run's. That is not hypothetical: it abandoned a non-violating realization on
+    // one platform and not another, because the window is only a few instructions wide.
+    mi.mark_outputs_stale();
+
+    // Same hazard, same window, for the status file: whatever the LAST run wrote is still on
+    // disk right now, and a REQ_PARTIAL answered in the first moments of this run would read
+    // it and report the previous realization's progress as if it were this one's. The model
+    // is about to start writing its own, so remove what is there first - the same way
+    // ModelInterface::remove_existing() clears the model input and output files.
+    //
+    // Never fatal, unlike the model files. A stale or undeletable status file makes the
+    // progress text wrong; it does not make the RESULTS wrong, and losing a run over a
+    // cosmetic file would be a poor trade.
+    const string& status_file_to_clear = pest_scenario.get_pestpp_options()
+        .get_panther_worker_status_file();
+    if (!status_file_to_clear.empty())
+    {
+        try
+        {
+            // one call: true means it was there and is gone, false means there was nothing
+            // to remove, and the error_code is set only on a real failure. no separate
+            // existence test, so nothing can change between the two
+            std::error_code ec;
+            bool was_removed = std::filesystem::remove(status_file_to_clear, ec);
+            if (ec)
+                report("WARNING: could not remove existing 'panther_worker_status_file' '"
+                    + status_file_to_clear + "': " + ec.message() + " - a partial reply early "
+                    "in this run may report the previous run's progress", false);
+            else if (was_removed)
+                report("removed existing 'panther_worker_status_file' '"
+                    + status_file_to_clear + "' before starting the run", false);
+        }
+        catch (const exception& e)
+        {
+            report(string("WARNING: error removing existing 'panther_worker_status_file' '")
+                + status_file_to_clear + "': " + e.what(), false);
+        }
+        catch (...)
+        {
+            report("WARNING: unknown error removing existing 'panther_worker_status_file' '"
+                + status_file_to_clear + "'", false);
+        }
+    }
+
     thread run_thread(&PANTHERAgent::run_async, this, &f_terminate, &f_finished, std::ref(run_exception),
                       &pars, &obs);
 
@@ -522,6 +653,176 @@ std::pair<NetPackage::PackType,std::string> PANTHERAgent::run_model(Parameters &
 				smessage << "received kill request signal from master";
 				break;
 			}
+			else if (net_pack.get_type() == NetPackage::PackType::REQ_PARTIAL)
+			{
+				// Answer with whatever the output files hold RIGHT NOW. The run is NOT
+				// disturbed: no flag is set, no thread is signalled, and this returns to the
+				// loop either way. A request we cannot answer is simply not answered.
+				//
+				// Safe to run while the model thread is going because it reads the output
+				// FILES into a fresh Observations - it never touches `obs`, which the run
+				// thread owns and is writing - and try_read_output_files() only reads the
+				// interface's file-name vectors, which are fixed for the life of the run.
+				report("received partial results request from master", false);
+				try
+				{
+					// A user command run FIRST, if one was supplied: some models buffer their
+					// output, so a mid-run read of the files means nothing until the model has
+					// been told to flush or checkpoint. Its failure is FORGIVEN on purpose -
+					// answering a partial-results request is a courtesy, and must never be able
+					// to damage the run being asked about. Same reason the outer catch forgives.
+					const string& partial_cmd = pest_scenario.get_pestpp_options()
+						.get_panther_worker_partial_obs_command();
+					if (!partial_cmd.empty())
+					{
+						try
+						{
+							report("running panther_worker_partial_obs_command: " + partial_cmd, false);
+							pest_utils::run_command(partial_cmd, nullptr, false,
+								poll_interval_seconds * 1000);
+						}
+						catch (const std::exception& e)
+						{
+							report(string("panther_worker_partial_obs_command failed, "
+								"continuing with whatever the output files hold: ") + e.what(), false);
+						}
+						catch (...)
+						{
+							report("panther_worker_partial_obs_command failed with an unknown "
+								"error, continuing with whatever the output files hold", false);
+						}
+					}
+
+					Observations partial;
+					vector<string> missing, problems;
+					// only read once this run owns the files on disk - see
+					// ModelInterface::outputs_are_current()
+					if (mi.outputs_are_current())
+						mi.try_read_output_files(&partial, missing, problems);
+					else
+					{
+						for (auto& on : master_obs_name_vec)
+							missing.push_back(on);
+						problems.push_back("the previous run's output files have not been "
+							"cleared yet, so nothing here belongs to this run");
+					}
+					// captured BEFORE reset(), which overwrites them on the same object
+					int p_group = net_pack.get_group_id();
+					int p_run = net_pack.get_run_id();
+					// the master's ordering, not ours - the codec is positional
+					vector<int8_t> sdata = Serialization::serialize(pars, par_name_vec,
+						partial, master_obs_name_vec, 0.0);
+					stringstream pss;
+					pss << "partial: " << (master_obs_name_vec.size() - missing.size())
+						<< " of " << master_obs_name_vec.size() << " observations";
+					// say WHY when nothing came back - an empty partial result with no reason
+					// is indistinguishable from a broken exchange, which cost real debugging
+					if ((missing.size() == master_obs_name_vec.size()) && (problems.size() > 0))
+						pss << " (" << problems[0] << ")";
+
+					// whatever the model last said, if the user named a file to read it from.
+					// this is all that goes in info_txt - the master rebuilds the observation
+					// counts from the data it just unpacked, so sending our own copy would just
+					// print the same numbers twice. and if the two ever disagreed, the data is
+					// the one that is right.
+					//
+					// keep it inside DESC_LEN instead of sending whatever length it happens to
+					// be. reset() quietly cuts it off at 1000 bytes and drops anything that
+					// isnt printable ascii, so going over doesnt overflow - it just gets
+					// silently shortened, which is worse.
+					string status_txt;
+					const string& status_file = pest_scenario.get_pestpp_options()
+						.get_panther_worker_status_file();
+					if (status_file.empty())
+					{
+						// the single most likely reason a master's rmr shows no status line,
+						// and it is invisible from the master: this option is read from the
+						// control file THIS AGENT parsed, so a stale .pst in the agent
+						// directory silently means no status. said once per agent rather than
+						// once per request, because requests can arrive every second
+						if (!status_file_reported)
+						{
+							status_file_reported = true;
+							report("no 'panther_worker_status_file' in this agent's control "
+								"file, so no model status will be sent with partial results",
+								false);
+						}
+					}
+					else
+					{
+						try
+						{
+							// fill the packet. read_file_tail() bounds its OUTPUT to this many
+							// chars - newlines are already collapsed to " | " by then, and it
+							// cuts from the FRONT at a line boundary so the newest text is what
+							// survives - and reset() carries DESC_LEN-1 printable chars. so
+							// asking for exactly that transfers as much of the model's own words
+							// as the wire allows, and cannot be silently shortened by reset().
+							//
+							// this was 120, which is a couple of lines: enough for "what is the
+							// model doing right now" and not enough for anything else. the cost
+							// of the full width is volume - it lands in the master's rmr once
+							// per request per agent, so a one second poll across many agents
+							// writes a lot of rmr. ++preemption_poll_interval_minutes is the
+							// knob for that, since it decides how often this happens at all.
+							const int STATUS_CHARS = NetPackage::DESC_LEN - 1;
+							status_txt = pest_utils::read_file_tail(status_file, STATUS_CHARS);
+							// say what was captured BEFORE it goes anywhere. if the master's
+							// rmr has no status line, this is what tells you which end lost
+							// it: an agent that read nothing, an agent that read something,
+							// or an agent that never got the option
+							if (status_txt.empty())
+							{
+								report("'panther_worker_status_file' '" + status_file
+									+ "' yielded no text to send (missing, empty, or nothing "
+									"printable in the last " + to_string(STATUS_CHARS)
+									+ " chars)", false);
+							}
+							else
+							{
+								pss << " | status: " << status_txt;
+								report("captured " + to_string(status_txt.size())
+									+ " chars from 'panther_worker_status_file' '" + status_file
+									+ "' to send with partial results: '" + status_txt + "'",
+									false);
+							}
+						}
+						catch (const exception& e)
+						{
+							// reporting status must never cost the caller its partial results,
+							// but it should not vanish either - this used to be silent, which
+							// left "no status in the rmr" with no way to tell why
+							report(string("error reading 'panther_worker_status_file' '")
+								+ status_file + "' (partial results still sent): " + e.what(),
+								false);
+						}
+						catch (...)
+						{
+							report("unknown error reading 'panther_worker_status_file' '"
+								+ status_file + "' (partial results still sent)", false);
+						}
+					}
+
+					net_pack.reset(NetPackage::PackType::PARTIAL_OBS, p_group, p_run,
+						status_txt);
+					err = send_message(net_pack, sdata.data(), sdata.size());
+					if (err.first != 1)
+						report("error sending partial results to master: " + err.second, false);
+					else
+						report(pss.str(), false);
+				}
+				catch (const exception& e)
+				{
+					// a partial-results request must never be able to damage the run it is
+					// asking about, so nothing here is fatal
+					report(string("error gathering partial results (run continues): ")
+						+ e.what(), false);
+				}
+				catch (...)
+				{
+					report("unknown error gathering partial results (run continues)", false);
+				}
+			}
 			else if (net_pack.get_type() == NetPackage::PackType::TERMINATE)
 			{
 				ss.str("");
@@ -536,13 +837,13 @@ std::pair<NetPackage::PackType,std::string> PANTHERAgent::run_model(Parameters &
 			else
 			{
 				ss.str("");
-				ss << "Received unsupported message from master, only PING REQ_KILL or TERMINATE can be sent during model run, not: ";
-				ss << net_pack.pack_strings[static_cast<int>(net_pack.get_type())] <<  " run_id:" << net_pack.get_run_id();
+				ss << "Received unsupported message from master, only PING REQ_KILL REQ_PARTIAL or TERMINATE can be sent during model run, not: ";
+				ss << net_pack.type_name() <<  " run_id:" << net_pack.get_run_id();
 				report(ss.str(), true);
 				f_terminate.set(true);
 				final_run_status = NetPackage::PackType::CORRUPT_MESG;
-				smessage << "Received unsupported message from master, only PING REQ_KILL or TERMINATE can be sent during model run, not:";
-				smessage << net_pack.pack_strings[static_cast<int>(net_pack.get_type())] << " run_id:" << net_pack.get_run_id();
+				smessage << "Received unsupported message from master, only PING REQ_KILL REQ_PARTIAL or TERMINATE can be sent during model run, not:";
+				smessage << net_pack.type_name() << " run_id:" << net_pack.get_run_id();
 				//terminate_or_restart(-1);
 				break;
 			}
@@ -690,7 +991,7 @@ void PANTHERAgent::start_impl(const string &host, const string &port)
 			report(ss.str(), true);
 			//terminate = true;
 			net_pack.reset(NetPackage::PackType::CORRUPT_MESG, 0, 0, "recv security message error");
-			char data;
+			char data = '\0';
 			err = send_message(net_pack, &data, 0);
 			//if (err != 1)
 			//{
@@ -762,7 +1063,7 @@ void PANTHERAgent::start_impl(const string &host, const string &port)
 				ss << "terminating execution ..." << endl << endl;
 				report(ss.str(), true);
 				net_pack.reset(NetPackage::PackType::CORRUPT_MESG, 0, 0, "");
-				char data;
+				char data = '\0';
 				pair<int,string> np_err = send_message(net_pack, &data, 0);
 				terminate_or_restart(-1);
 			}
@@ -793,7 +1094,9 @@ void PANTHERAgent::start_impl(const string &host, const string &port)
 				err = send_message(net_pack);
 				w_close(sockfd);
 				w_cleanup();
-				exit(-1);
+				// sockets are already closed above; throw rather than exit so the stack
+				// unwinds and a caller that embedded this can recover
+				throw PestError(ss.str());
 			}	
 			snames.clear();
 			snames.insert(par_name_vec.begin(), par_name_vec.end());
@@ -816,7 +1119,9 @@ void PANTHERAgent::start_impl(const string &host, const string &port)
 				err = send_message(net_pack);
 				w_close(sockfd);
 				w_cleanup();
-				exit(-1);
+				// sockets are already closed above; throw rather than exit so the stack
+				// unwinds and a caller that embedded this can recover
+				throw PestError(ss.str());
 			}
 
 		}
@@ -832,11 +1137,12 @@ void PANTHERAgent::start_impl(const string &host, const string &port)
 				ss << "received corrupt observation name packet from master" << endl;
 				report(ss.str(), true);
 				net_pack.reset(NetPackage::PackType::CORRUPT_MESG, 0, 0, "");
-				char data;
+				char data = '\0';
 				pair<int,string> np_err = send_message(net_pack, &data, 0);
 				terminate_or_restart(-1);
 			}
 			Serialization::unserialize(net_pack.get_data(), obs_name_vec);
+			master_obs_name_vec = obs_name_vec;
 			//make sure all par names are found in the scenario
 			//vector<string> vnames = pest_scenario.get_ctl_ordered_obs_names();
             vector<string> vnames = pest_scenario.get_ctl_observations().get_keys();
@@ -864,7 +1170,9 @@ void PANTHERAgent::start_impl(const string &host, const string &port)
 				err = send_message(net_pack);
 				w_close(sockfd);
 				w_cleanup();
-				exit(-1);
+				// sockets are already closed above; throw rather than exit so the stack
+				// unwinds and a caller that embedded this can recover
+				throw PestError(ss.str());
 			}
 			snames.clear();
 			snames.insert(obs_name_vec.begin(), obs_name_vec.end());
@@ -887,15 +1195,28 @@ void PANTHERAgent::start_impl(const string &host, const string &port)
 				err = send_message(net_pack);
 				w_close(sockfd);
 				w_cleanup();
-				exit(-1);
+				// sockets are already closed above; throw rather than exit so the stack
+				// unwinds and a caller that embedded this can recover
+				throw PestError(ss.str());
 			}
 		}
 		else if(net_pack.get_type() == NetPackage::PackType::REQ_LINPACK)
 		{
 			report("received REQ_LINPACK",true);
 			//linpack_wrap();
-			net_pack.reset(NetPackage::PackType::LINPACK, 0, 0,"");
-			char data;
+			// LINPACK is the first message the master parses from us, and it happens BEFORE
+			// the first run is handed out, so this is where partial-results support has to be
+			// announced. It used to be announced only in READY, which an agent does not send
+			// until it has FINISHED a run - so the master skipped it for the whole of the
+			// first run, which is exactly the run a user wants to interrupt. The text is
+			// free-form and an older master ignores it.
+			//
+			// the machine's memory and disk ride along with the capability tag - this handshake
+			// is the last quiet moment before runs start arriving. see resource_info_txt().
+			stringstream cap;
+			cap << NetPackage::PARTIAL_CAPABILITY_TAG << resource_info_txt();
+			net_pack.reset(NetPackage::PackType::LINPACK, 0, 0, cap.str());
+			char data = '\0';
 			err = send_message(net_pack, &data, 0);
 			if (err.first != 1)
 			{
@@ -955,13 +1276,14 @@ void PANTHERAgent::start_impl(const string &host, const string &port)
 							pest_scenario.assign_da_cycles(frec);
 							Pest childPest = pest_scenario.get_child_pest(da_cycle);
 							const ParamTransformSeq& base_trans_seq = childPest.get_base_par_tran_seq();
-							Parameters cur_ctl_parameters = childPest.get_ctl_parameters();
+							const Parameters& cur_ctl_parameters = childPest.get_ctl_parameters();
 							vector<string> par_names = base_trans_seq.ctl2model_cp(cur_ctl_parameters).get_keys();
 							sort(par_names.begin(), par_names.end());
 							vector<string> obs_names = childPest.get_ctl_observations().get_keys();
 							sort(obs_names.begin(), obs_names.end());
 							par_name_vec = par_names;
 							obs_name_vec = obs_names;
+							master_obs_name_vec = obs_name_vec;
 							mi = ModelInterface(childPest.get_tplfile_vec(), childPest.get_inpfile_vec(),
 								childPest.get_insfile_vec(), childPest.get_outfile_vec(), childPest.get_comline_vec());
 							obs = childPest.get_ctl_observations();
@@ -1030,7 +1352,7 @@ void PANTHERAgent::start_impl(const string &host, const string &port)
 							frec << ss.str() << endl;
 							cout << ss.str() << endl;
 							net_pack.reset(NetPackage::PackType::RUN_FAILED, group_id, run_id, ss.str());
-							char data;
+							char data = '\0';
 							err = send_message(net_pack, &data, 0);
 							terminate = true;
 							continue;
@@ -1042,7 +1364,7 @@ void PANTHERAgent::start_impl(const string &host, const string &port)
 							frec << ss.str() << endl;
 							cout << ss.str() << endl;
 							net_pack.reset(NetPackage::PackType::RUN_FAILED, group_id, run_id, ss.str());
-							char data;
+							char data = '\0';
 							err = send_message(net_pack, &data, 0);
 							terminate = true;
 							continue;
@@ -1108,8 +1430,11 @@ void PANTHERAgent::start_impl(const string &host, const string &port)
 				ss.str("");
 				ss << "sending ready signal to master";
 				report(ss.str(), true);
-				net_pack.reset(NetPackage::PackType::READY, 0, 0, "lets do it");
-				char data;
+				// the READY text is free-form and older masters ignore it, so it is where this
+				// agent says it can answer REQ_PARTIAL without changing the handshake
+				net_pack.reset(NetPackage::PackType::READY, 0, 0,
+					string("lets do it ") + NetPackage::PARTIAL_CAPABILITY_TAG);
+				char data = '\0';
 				err = send_message(net_pack, &data, 0);
 				if (err.first != 1)
 				{
@@ -1155,7 +1480,7 @@ void PANTHERAgent::start_impl(const string &host, const string &port)
 				ss << "run took: " << run_time << " seconds";
 				report(ss.str(), true);
 				ss.str("");
-				ss << " worker_time:" << run_time/60.0;
+				ss << " worker_time:" << run_time/60.0 << resource_info_txt();
 				string message = info_txt + " " + final_run_status.second + ss.str();
 				serialized_data = Serialization::serialize(pars, par_name_vec, obs, obs_name_vec, run_time);
 				net_pack.reset(NetPackage::PackType::RUN_FINISHED, group_id, run_id, message);
@@ -1180,9 +1505,19 @@ void PANTHERAgent::start_impl(const string &host, const string &port)
 				ss << "run failed for run_id: " << run_id << " " << info_txt << "  " << final_run_status.second;
 				report(ss.str(), true);
 				ss.str("");
-				ss << "group_id:" << group_id << " run_id:" << run_id << " " << info_txt << " " << final_run_status.second;
+				// the machine's memory and disk go in BEFORE the model's error text, not after.
+				// info text is capped at NetPackage::DESC_LEN and silently truncated past it,
+				// and a model that fails can produce a great deal of error text - putting these
+				// last is how they would go missing on exactly the runs worth explaining.
+				//
+				// a host that starts failing runs because it is out of memory or has filled its
+				// disk looks identical, from the master, to one failing for any other reason.
+				// these two numbers are what tells them apart, and they have to be sampled here,
+				// at the failure, rather than read from the handshake hours earlier.
+				ss << "group_id:" << group_id << " run_id:" << run_id << resource_info_txt()
+				   << " " << info_txt << " " << final_run_status.second;
 				net_pack.reset(NetPackage::PackType::RUN_FAILED, group_id, run_id,ss.str());
-				char data;
+				char data = '\0';
 				err = send_message(net_pack, &data, 0);
 				if (err.first != 1)
 				{
@@ -1199,7 +1534,7 @@ void PANTHERAgent::start_impl(const string &host, const string &port)
 					ss << "debug_panther_fail_freeze = true, entering frozen state...";
 					report(ss.str(), true);
 					net_pack.reset(NetPackage::PackType::DEBUG_FAIL_FREEZE, group_id, run_id, final_run_status.second);
-					char data;
+					char data = '\0';
 					err = send_message(net_pack, &data, 0);
 					if (err.first != 1)
 					{
@@ -1227,8 +1562,9 @@ void PANTHERAgent::start_impl(const string &host, const string &port)
 				ss.str("");
 				ss << "run_id:" << run_id << " " << info_txt << " killed";
 				report(ss.str(), true);
-				net_pack.reset(NetPackage::PackType::RUN_KILLED, group_id, run_id, final_run_status.second);
-				char data;
+				net_pack.reset(NetPackage::PackType::RUN_KILLED, group_id, run_id,
+				               final_run_status.second + resource_info_txt());
+				char data = '\0';
 				err = send_message(net_pack, &data, 0);
 				if (err.first != 1)
 				{
@@ -1245,7 +1581,7 @@ void PANTHERAgent::start_impl(const string &host, const string &port)
 			{
 				ss << "corrupt/incorrect message received from master:" << final_run_status.second << " " << info_txt << " quitting for safety";
 				net_pack.reset(NetPackage::PackType::RUN_KILLED, group_id, run_id, ss.str());
-				char data;
+				char data = '\0';
 				err = send_message(net_pack, &data, 0);
 				if (err.first != 1)
 				{
@@ -1272,8 +1608,9 @@ void PANTHERAgent::start_impl(const string &host, const string &port)
 				ss.str("");
 				ss << "sending ready signal to master";
 				report(ss.str(), true);
-				net_pack.reset(NetPackage::PackType::READY, 0, 0, final_run_status.second);
-				char data;
+				net_pack.reset(NetPackage::PackType::READY, 0, 0,
+					final_run_status.second + " " + NetPackage::PARTIAL_CAPABILITY_TAG);
+				char data = '\0';
 				err = send_message(net_pack, &data, 0);
 				if (err.first != 1)
 				{
@@ -1340,7 +1677,13 @@ void PANTHERAgent::terminate_or_restart(int error_code) const
 	w_sleep(poll_interval_seconds * 10000);
 	if(!restart_on_error)
 	{
-		exit(error_code);
+		// deliberately NOT PANTHERAgentRestartError - that type means "restart", and this
+		// branch is the one where the agent is meant to stop
+		stringstream ess;
+		ess << "PANTHER agent terminating, error code " << error_code;
+		w_close(sockfd);
+		w_cleanup();
+		throw PestError(ess.str());
 	}
 	
 	// Cleanup sockets and throw exception to signal restart

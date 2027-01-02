@@ -69,8 +69,8 @@ map<string, double> get_obj_comps(string &filename)
 					pest_utils::tokenize(line, tokens);
 					pest_utils::convert_ip(tokens[4], resid);
 					pest_utils::convert_ip(tokens[5], weight);
-					if (obj_comps.find(tokens[1]) != obj_comps.end())obj_comps[tokens[1]] += pow(resid * weight, 2);
-					else obj_comps[tokens[1]] = pow(resid * weight, 2);
+					// [] starts a new component at 0.0, so both branches are the same +=
+					obj_comps[tokens[1]] += pow(resid * weight, 2);
 				}
 				break;
 			}
@@ -127,8 +127,8 @@ pair<ObservationInfo,map<string,double>> normalize_weights_by_residual(Pest &pes
 	map<string, double> obs_std = pest_scenario.get_ext_file_double_map(efile_name, sname);
 	map<string,vector<pest_utils::ExternalCtlFile>>& efiles_map = pest_scenario.get_efiles_map();
 	vector<pest_utils::ExternalCtlFile> obs_efiles;
-	if (efiles_map.find(efile_name) != efiles_map.end()) {
-		obs_efiles = efiles_map.at(efile_name);
+	if (auto ef_it = efiles_map.find(efile_name); ef_it != efiles_map.end()) {
+		obs_efiles = ef_it->second;
 	}
 	set<string> col_set;
 	map<string,string> idx_map;
@@ -151,10 +151,10 @@ pair<ObservationInfo,map<string,double>> normalize_weights_by_residual(Pest &pes
 		else if (new_weight >= numeric_limits<double>::max())
 			new_weight = 1.0e+30;
 		obs_info.set_weight(oname, new_weight);
-		if (obs_std.find(oname) != obs_std.end()) {
+		if (auto os_it = obs_std.find(oname); os_it != obs_std.end()) {
 			new_weight = 1.0 / new_weight;
-			if (new_weight < obs_std.at(oname))
-				new_weight = obs_std.at(oname);
+			if (new_weight < os_it->second)
+				new_weight = os_it->second;
 			else if (new_weight <= numeric_limits<double>::min())
 				new_weight = 1e-30;
 			else if (new_weight >= numeric_limits<double>::max())
@@ -312,7 +312,7 @@ void LinearAnalysis::glm_iter_fosm(ModelRun& optimum_run, OutputFileWriter& outp
 		"'" << endl << endl;
 
 	//write a parameter prior and posterior summary to the rec file
-	const ParamTransformSeq trans = pest_scenario.get_base_par_tran_seq();
+	const ParamTransformSeq& trans = pest_scenario.get_base_par_tran_seq();
 	Parameters pars = pest_scenario.get_ctl_parameters();
 	ss.str("");
 	if (iter != -999)
@@ -369,12 +369,12 @@ void LinearAnalysis::glm_iter_fosm(ModelRun& optimum_run, OutputFileWriter& outp
 
 }
 
-pair<ParameterEnsemble,map<int,int>> LinearAnalysis::draw_fosm_reals(RunManagerAbstract* run_mgr_ptr, int iter, 
+pair<ParameterEnsemble,map<string,int>> LinearAnalysis::draw_fosm_reals(RunManagerAbstract* run_mgr_ptr, int iter, 
 	ModelRun& optimum_run)
 {
 	set<string> args = pest_scenario.get_pestpp_options().get_passed_args();
 	ofstream& fout_rec = file_manager.rec_ofstream();
-	map<int, int> run_map;
+	map<string, int> run_map;
 	Covariance cov = posterior_parameter_matrix();
 	//check for missing adjustable pars
 	/*vector<string> adj_names = pest_scenario.get_ctl_ordered_adj_par_names();
@@ -439,11 +439,11 @@ pair<ParameterEnsemble,map<int,int>> LinearAnalysis::draw_fosm_reals(RunManagerA
 			oe.to_csv(ss.str() + ".csv");*/
 	}
 	//fout_rec << "  ---  finished uncertainty analysis calculations  ---  " << endl << endl << endl;
-	return pair<ParameterEnsemble,map<int,int>>(pe,run_map);
+	return pair<ParameterEnsemble,map<string,int>>(pe,run_map);
 }
 
 
-pair<ObservationEnsemble,map<string,double>> LinearAnalysis::process_fosm_reals(RunManagerAbstract* run_mgr_ptr, pair<ParameterEnsemble,map<int, int>>& fosm_real_info, int iter,
+pair<ObservationEnsemble,map<string,double>> LinearAnalysis::process_fosm_reals(RunManagerAbstract* run_mgr_ptr, pair<ParameterEnsemble,map<string, int>>& fosm_real_info, int iter,
 														double last_best_phi)
 {
 	int num_reals = pest_scenario.get_pestpp_options().get_glm_num_reals();
@@ -455,7 +455,9 @@ pair<ObservationEnsemble,map<string,double>> LinearAnalysis::process_fosm_reals(
 	//Covariance obscov = get_obscov();
 	//oe.draw(num_reals, obscov, &pfm, 1);
 	oe.reserve(oe.get_generic_real_names(num_reals), pest_scenario.get_ctl_ordered_obs_names());
-	oe.update_from_runs(fosm_real_info.second, run_mgr_ptr);
+	//oe here is reserved with generic real names, which need not match the par ensemble's,
+	//so resolve the name-keyed run map against the par side explicitly
+	oe.update_from_runs(fosm_real_info.second, run_mgr_ptr, fosm_real_info.first.get_real_names());
 	if (pest_scenario.get_pestpp_options().get_glm_debug_real_fail())
 	{
 		vector<string> drop;
@@ -942,6 +944,10 @@ double LinearAnalysis::prior_prediction_variance(string &pred_name)
 	double val;
 	try
 	{
+		// the prediction vector is in jacobian column order, so parcov has to be too
+		vector<string> jco_names = jacobian.get_col_names();
+		if (jco_names != parcov.get_col_names())
+			parcov = parcov.get(jco_names);
 		Eigen::SparseMatrix<double> result = (*p_iter->second.transpose().e_ptr() * *parcov.e_ptr() * *p_iter->second.e_ptr());
 		val = result.valuePtr()[0];
 	}

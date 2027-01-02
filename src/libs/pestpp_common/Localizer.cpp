@@ -3,6 +3,7 @@
  * @brief Implementation of Localizer.
  */
 #include <random>
+#include <algorithm>
 #include <iomanip>
 #include <unordered_set>
 #include <iterator>
@@ -119,6 +120,28 @@ bool Localizer::initialize(PerformanceLog *performance_log, ofstream& frec, bool
 	
 	performance_log->log_event("processing localizer matrix");
 	_localizer_map = process_mat(performance_log,org_mat,forgive_missing);
+	if ((filename.size() > 0) && (pest_scenario_ptr->get_pestpp_options().get_ies_localizer_combine_common()))
+	{
+		CombineStats st = combine_common(_localizer_map, how, frec);
+		ss.str("");
+		ss << "...ies_localizer_combine_common: " << st.n_in << " local solves combined into " << st.n_out
+		   << " by common nonzero pattern (largest combined set " << st.largest << ")";
+		frec << ss.str() << endl;
+		cout << ss.str() << endl;
+		performance_log->log_event(ss.str());
+		if (!pest_scenario_ptr->get_pestpp_options().get_ies_use_approx())
+		{
+			//with the full solution the prior term is factored over the parameters in each
+			//local solve, so a combined solve is the group-column answer, not the per-column one
+			ss.str("");
+			ss << "WARNING: ies_localizer_combine_common with ies_use_approx = false: the combined local solves give the "
+			   << "result the same columns would give as one parameter group, which differs from solving the columns one "
+			   << "at a time because the prior term is factored over the parameters in each solve";
+			frec << ss.str() << endl << endl;
+			cout << ss.str() << endl;
+			performance_log->log_event(ss.str());
+		}
+	}
     vector<string> missing_from_loc;
 	if ((filename.size() > 0) && (how == How::PARAMETERS))
     {
@@ -209,10 +232,10 @@ void Localizer::update_obs_info_from_mat(Mat& mat, vector<vector<string>>& obs_m
 				dups.push_back(o);
 			dup_check.emplace(o);
 		}
-		else if (obgnme_map.find(o) != obgnme_map.end())
+		else if (auto og_it = obgnme_map.find(o); og_it != obgnme_map.end())
 		{
 
-			if (obgnme_map[o].size() == 0) {
+			if (og_it->second.size() == 0) {
                 if (!forgive_missing) {
                     cout << "Localizer::process_mat() error: listed observation group '" << o <<
                          "' has no non-zero weight observations" << endl;
@@ -226,9 +249,9 @@ void Localizer::update_obs_info_from_mat(Mat& mat, vector<vector<string>>& obs_m
             }
             else
             {
-                    obs_map.push_back(obgnme_map[o]);
+                    obs_map.push_back(og_it->second);
 
-                    for (auto &oo : obgnme_map[o]) {
+                    for (auto &oo : og_it->second) {
                         obs2row_map[oo] = i;
                         if (dup_check.find(oo) != dup_check.end())
                             dups.push_back(oo);
@@ -273,17 +296,17 @@ void Localizer::update_par_info_from_mat(Mat& mat, vector<vector<string>>& par_m
 				dups.push_back(p);
 			dup_check.emplace(p);
 		}
-		else if (pargp_map.find(p) != pargp_map.end())
+		else if (auto pg_it = pargp_map.find(p); pg_it != pargp_map.end())
 		{
-			par_map.push_back(pargp_map[p]);
-			if (pargp_map[p].size() == 0) {
+			par_map.push_back(pg_it->second);
+			if (pg_it->second.size() == 0) {
 			    cout << "Localizer::process_mat() error:  listed parameter group '" << p <<
                         "' has no adjustable parameters" << endl;
                 throw runtime_error("Localizer::process_mat() error:  listed parameter group '" + p +
                                     "' has no adjustable parameters");
             }
 
-			for (auto& pp : pargp_map[p])
+			for (auto& pp : pg_it->second)
 			{
 				par2col_map[pp] = i;
 				if (dup_check.find(pp) != dup_check.end())
@@ -455,10 +478,9 @@ unordered_map<string, pair<vector<string>, vector<string>>> Localizer::process_m
 		{
 			for (Eigen::SparseMatrix<double>::InnerIterator it(*mat.e_ptr(), k); it; ++it)
 			{
-				if (idx_map.find(it.col()) == idx_map.end())
-					idx_map[it.col()] = vector<int>{ (int)it.row() };
-				else
-					idx_map[it.col()].push_back(it.row());
+				// [] starts a new column with an empty vector, so both branches are the
+				// same push_back - one lookup instead of two
+				idx_map[it.col()].push_back(it.row());
 			}
 		}
 		//populate the localizer map
@@ -483,10 +505,8 @@ unordered_map<string, pair<vector<string>, vector<string>>> Localizer::process_m
 		{
 			for (Eigen::SparseMatrix<double>::InnerIterator it(*mat.e_ptr(), k); it; ++it)
 			{
-				if (idx_map.find(it.row()) == idx_map.end())
-					idx_map[it.row()] = vector<int>{ (int)it.col() };
-				else
-					idx_map[it.row()].push_back(it.col());
+				// same as above - [] seeds the empty vector for us
+				idx_map[it.row()].push_back(it.col());
 			}
 		}
 		//populate the localizer map
@@ -512,6 +532,99 @@ unordered_map<string, pair<vector<string>, vector<string>>> Localizer::process_m
  *
  * @param f_rec Description.
  */
+Localizer::CombineStats Localizer::combine_common(unordered_map<string, pair<vector<string>, vector<string>>>& lmap, How how,
+	ostream& frec, const string& when, int max_sets)
+{
+	CombineStats st;
+	st.n_in = (int)lmap.size();
+	//the side that defines the solve, sorted, is the key; the members of each key are sorted
+	//too so the merged entry and its parameter order do not depend on hash order
+	map<string, vector<string>> members;
+	for (auto& kv : lmap)
+	{
+		vector<string> side = (how == How::PARAMETERS) ? kv.second.first : kv.second.second;
+		sort(side.begin(), side.end());
+		string key;
+		for (auto& n : side)
+		{
+			key += n;
+			key += '\n';
+		}
+		members[key].push_back(kv.first);
+	}
+	unordered_map<string, pair<vector<string>, vector<string>>> merged;
+	map<string, vector<string>> merged_members;
+	map<int, int> size_counts;
+	for (auto& m : members)
+	{
+		vector<string>& names = m.second;
+		sort(names.begin(), names.end());
+		if (names.size() == 1)
+		{
+			merged[names[0]] = lmap[names[0]];
+			continue;
+		}
+		pair<vector<string>, vector<string>> p = lmap[names[0]];
+		for (size_t i = 1; i < names.size(); i++)
+		{
+			pair<vector<string>, vector<string>>& other = lmap[names[i]];
+			if (how == How::PARAMETERS)
+				p.second.insert(p.second.end(), other.second.begin(), other.second.end());
+			else
+				p.first.insert(p.first.end(), other.first.begin(), other.first.end());
+		}
+		string mname = names[0] + "+" + to_string(names.size() - 1);
+		merged[mname] = p;
+		merged_members[mname] = names;
+		size_counts[(int)names.size()] += 1;
+		st.largest = max(st.largest, (int)names.size());
+	}
+	lmap = merged;
+	st.n_out = (int)lmap.size();
+
+	//the rec block
+	frec << endl << "  ---  ies_localizer_combine_common summary" << (when.size() ? " (" + when + ")" : "") << "  ---  " << endl;
+	frec << "    local solves before combining: " << st.n_in << endl;
+	frec << "    local solves after combining:  " << st.n_out << endl;
+	if (merged_members.empty())
+	{
+		frec << "    no two localizer columns share a nonzero pattern, nothing was combined" << endl << endl;
+		return st;
+	}
+	frec << "    columns left on their own:     " << (st.n_out - (int)merged_members.size()) << endl;
+	frec << "    combined sets by size (columns per solve: number of solves):";
+	for (auto& sc : size_counts)
+		frec << " " << sc.first << ":" << sc.second;
+	frec << endl;
+	frec << "    largest combined set:          " << st.largest << " columns" << endl;
+	int listed = 0;
+	for (auto& m : merged_members)
+	{
+		if (listed >= max_sets)
+		{
+			frec << "    ... " << ((int)merged_members.size() - listed) << " more combined sets not listed" << endl;
+			break;
+		}
+		frec << "    " << m.first << " (" << m.second.size() << " columns):";
+		int shown = 0;
+		for (auto& c : m.second)
+		{
+			if (shown >= 20)
+			{
+				frec << " ... +" << ((int)m.second.size() - shown);
+				break;
+			}
+			frec << " " << c;
+			shown++;
+		}
+		frec << endl;
+		listed++;
+	}
+	frec << endl;
+	return st;
+}
+
+
 void Localizer::report(ofstream &f_rec)
 {
 	vector<string> zeros;
@@ -611,13 +724,29 @@ unordered_map<string, pair<vector<string>, vector<string>>> Localizer::get_local
 
 
 
-	map<string, set<string>> listed_obs;
-	for (auto i : lmap)
+	//which obs each par can be paired with: one 0/1 mask over act_obs_names per localizer
+	//entry, and for each par in act_par_names the index of its mask (-1 = no obs at all).
+	//pars in the same localizer entry share a mask, so this stays small no matter how many
+	//pars and obs the localizer covers.  both are empty with no localizer: every pair is tested
+	vector<vector<char>> obs_masks;
+	vector<int> par_mask_idx;
+	if (lmap.size() > 0)
 	{
-		set<string> oset(i.second.first.begin(), i.second.first.end());
-		for (auto pname : i.second.second)
+		unordered_map<string, int> act_obs_idx, act_par_idx;
+		for (int i = 0; i < act_obs_names.size(); i++)
+			act_obs_idx[act_obs_names[i]] = i;
+		for (int i = 0; i < act_par_names.size(); i++)
+			act_par_idx[act_par_names[i]] = i;
+		par_mask_idx.assign(act_par_names.size(), -1);
+		obs_masks.reserve(lmap.size());
+		for (const auto& i : lmap)
 		{
-			listed_obs[pname] = oset;
+			obs_masks.emplace_back(act_obs_names.size(), 0);
+			vector<char>& mask = obs_masks.back();
+			for (const auto& oname : i.second.first)
+				mask[act_obs_idx.at(oname)] = 1;
+			for (const auto& pname : i.second.second)
+				par_mask_idx[act_par_idx.at(pname)] = obs_masks.size() - 1;
 		}
 	}
 
@@ -696,7 +825,7 @@ unordered_map<string, pair<vector<string>, vector<string>>> Localizer::get_local
 	for (int jpar = 0; jpar < npar; jpar++)
 		par_indices.push_back(jpar);
 	vector<Eigen::Triplet<double>> triplets;
-	AutoAdaLocThread worker(performance_log, &f_out, iter, ies_verbose, npar, nobs, par_indices, pe_diff, oe_diff, par_std, obs_std, act_par_names, act_obs_names, triplets,sigma_dist_use,listed_obs);
+	AutoAdaLocThread worker(performance_log, &f_out, iter, ies_verbose, npar, nobs, par_indices, pe_diff, oe_diff, par_std, obs_std, act_par_names, act_obs_names, triplets,sigma_dist_use,obs_masks,par_mask_idx);
 
 	int num_threads = pe.get_pest_scenario_ptr()->get_pestpp_options().get_ies_num_threads();
 
@@ -832,7 +961,7 @@ unordered_map<string, pair<vector<string>, vector<string>>> Localizer::get_local
 	}
 	triplets.clear();
 	vector<int> zeros;
-	for (auto p : par_count)
+	for (const auto& p : par_count)
 		if (p.second == 0)
 			zeros.push_back(p.first);
 	if (zeros.size() > 0) {
@@ -842,7 +971,7 @@ unordered_map<string, pair<vector<string>, vector<string>>> Localizer::get_local
 
 
         zeros.clear();
-	for (auto o : obs_count)
+	for (const auto& o : obs_count)
 		if (o.second == 0)
 			zeros.push_back(o.first);
 
@@ -857,6 +986,16 @@ unordered_map<string, pair<vector<string>, vector<string>>> Localizer::get_local
 	ss << "autoadaloc matrix constructed with " << cur_mat.e_ptr()->nonZeros() << " non-zero elements";
 	performance_log->log_event(ss.str());
 	lmap = process_mat(performance_log, cur_mat);
+	if (pest_scenario_ptr->get_pestpp_options().get_ies_localizer_combine_common())
+	{
+		//the screen above rebuilt the map one parameter per entry, so the merge is redone here
+		CombineStats st = combine_common(lmap, how, frec, "after autoadaloc, iteration " + to_string(iter));
+		ss.str("");
+		ss << "...ies_localizer_combine_common after autoadaloc: " << st.n_in << " local solves combined into "
+		   << st.n_out << " (largest combined set " << st.largest << ")";
+		frec << ss.str() << endl;
+		performance_log->log_event(ss.str());
+	}
 	cout << "automatic adaptive localization calculations done" << endl;
 	return lmap;
 }
@@ -887,8 +1026,8 @@ void aal_upgrade_thread_function(int id, AutoAdaLocThread &worker, exception_ptr
 
 AutoAdaLocThread::AutoAdaLocThread(PerformanceLog *_performance_log, ofstream *_f_out, int _iter, int _ies_verbose, int _npar, int _nobs, vector<int> &_par_indices,
 	Eigen::MatrixXd &_pe_diff, Eigen::MatrixXd &_oe_diff, Eigen::ArrayXd &_par_std, Eigen::ArrayXd &_obs_std, vector<string> &_par_names, vector<string> &_obs_names,
-	vector<Eigen::Triplet<double>> &_triplets, double _sigma_dist,map<string,set<string>> &_list_obs): pe_diff(_pe_diff), oe_diff(_oe_diff), par_indices(_par_indices), par_std(_par_std), obs_std(_obs_std),par_names(_par_names),
-	obs_names(_obs_names),triplets(_triplets), list_obs(_list_obs)
+	vector<Eigen::Triplet<double>> &_triplets, double _sigma_dist, const vector<vector<char>> &_obs_masks, const vector<int> &_par_mask_idx): pe_diff(_pe_diff), oe_diff(_oe_diff), par_indices(_par_indices), par_std(_par_std), obs_std(_obs_std),par_names(_par_names),
+	obs_names(_obs_names),triplets(_triplets), obs_masks(_obs_masks), par_mask_idx(_par_mask_idx)
 {
 	iter = _iter;
 	npar = _npar;
@@ -898,8 +1037,6 @@ AutoAdaLocThread::AutoAdaLocThread(PerformanceLog *_performance_log, ofstream *_
 	f_out = _f_out;
 	sigma_dist = _sigma_dist;
 	par_count = 0;
-	for (int i = 0; i < obs_names.size(); i++)
-		idx2obs[i] = obs_names[i];
 
 }
 
@@ -923,14 +1060,15 @@ void AutoAdaLocThread::work(int thread_id)
 	obs_ss.resize(nreals);
 	obs_ss_shift.resize(nreals);
 	Eigen::ArrayXd bg_cc_vec(nreals - 1);
-	set<string> sobs;
 	unique_lock<mutex> par_indices_guard(par_indices_lock, defer_lock);
 	unique_lock<mutex> oe_diff_gaurd(oe_diff_lock, defer_lock);
 	unique_lock<mutex> f_out_guard(f_out_lock, defer_lock);
 	unique_lock<mutex> triplets_guard(triplets_lock, defer_lock);
 	unique_lock<mutex>pfm_guard(pfm_lock, defer_lock);
 	unique_lock<mutex>par_names_guard(par_names_lock, defer_lock);
-	bool use_list_obs = true;
+	//the obs mask for the current par (null = all obs) and whether it has no obs at all
+	const vector<char>* obs_mask = nullptr;
+	bool no_listed_obs = false;
 	vector<Eigen::Triplet<double>> otrips;
 	while (true)
 	{
@@ -992,21 +1130,17 @@ void AutoAdaLocThread::work(int thread_id)
 		}
 
         par_ss = pe_diff.col(jpar) * (1.0 / par_std[jpar]);
-        if (list_obs.size() > 0)
+        obs_mask = nullptr;
+        no_listed_obs = false;
+        if (par_mask_idx.size() > 0)
         {
-            if (list_obs.find(par_names[jpar]) != list_obs.end())
-                sobs = list_obs[par_names[jpar]]; // dont use at here - this way, any missing pars just get no obs
+            // a par that isnt in the localizer gets no obs
+            if (par_mask_idx[jpar] < 0)
+                no_listed_obs = true;
             else
-                sobs.clear();
-            use_list_obs = true;
-        }
-        else
-        {
-            use_list_obs = false;
+                obs_mask = &obs_masks[par_mask_idx[jpar]];
         }
 
-		
-		string oname;
 		bool no_obs = true;
 		otrips.clear();
 		for (int iobs = 0; iobs < nobs; iobs++)
@@ -1017,15 +1151,11 @@ void AutoAdaLocThread::work(int thread_id)
 				continue;
 			}
 
-			if ((use_list_obs) && (sobs.size() == 0))
+			if (no_listed_obs)
+				continue;
+			if ((obs_mask != nullptr) && (!(*obs_mask)[iobs]))
 				continue;
 			obs_ss = oe_diff.col(iobs);
-            oname = obs_names[iobs];
-
-			if ((sobs.size() > 0) && (sobs.find(oname) == sobs.end()))
-			{
-				continue;
-			}
 			obs_ss = obs_ss * (1.0 / obs_std[iobs]);
 			cc = (par_ss.transpose() * obs_ss)[0] * scale;
             (cc < 0.0) ? sign = -1. : sign = 1.;
@@ -1033,6 +1163,15 @@ void AutoAdaLocThread::work(int thread_id)
 			thres = bg_mean + (sign * sigma_dist * bg_std);
 			if (ies_verbose > 1)
 			{
+				//the background correlations for the csv: this par with the obs shifted
+				//(circularly) 1 to n-1 realizations.  they are a record only - the cutoff above
+				//uses the background mean and standard deviation in theory (0 and sqrt(1/(n-2)))
+				for (int k = 1; k < nreals; k++)
+				{
+					for (int i = 0; i < nreals; i++)
+						obs_ss_shift[i] = obs_ss[(i + k) % nreals];
+					bg_cc_vec[k - 1] = (par_ss.transpose() * obs_ss_shift)[0] * scale;
+				}
 				
 				while (true)
 				{
@@ -1163,12 +1302,13 @@ Eigen::VectorXd Localizer::get_obs_hadamard_vector(string par_name, vector<strin
  */
 Eigen::MatrixXd Localizer::get_obsdiff_hadamard_matrix(int num_reals, string col_name, vector<string> &obs_names)
 {
-	if (colname2col_map.find(col_name) == colname2col_map.end()) {
+	auto col_it = colname2col_map.find(col_name);
+	if (col_it == colname2col_map.end()) {
         cout << "Localizer::get_obsdiff_hadamard_matrix error: col_name not found in localizer matrix: " << col_name << endl;
         throw runtime_error(
                 "Localizer::get_obsdiff_hadamard_matrix error: col_name not found in localizer matrix: " + col_name);
     }
-	int idx = colname2col_map.at(col_name);
+	int idx = col_it->second;
 	Eigen::VectorXd mat_vec = cur_mat.e_ptr()->col(idx);
 	Eigen::MatrixXd loc(obs_names.size(), num_reals);
 	loc.setZero();
@@ -1191,12 +1331,13 @@ Eigen::MatrixXd Localizer::get_obsdiff_hadamard_matrix(int num_reals, string col
  */
 Eigen::MatrixXd Localizer::get_pardiff_hadamard_matrix(int num_reals, string row_name, vector<string> &par_names)
 {
-	if (rowname2row_map.find(row_name) == rowname2row_map.end()) {
+	auto row_it = rowname2row_map.find(row_name);
+	if (row_it == rowname2row_map.end()) {
         cout << "Localizer::get_pardiff_hadamard_matrix error: row_name not found in localizer matrix: " << row_name << endl;
         throw runtime_error(
                 "Localizer::get_pardiff_hadamard_matrix error: row_name not found in localizer matrix: " + row_name);
     }
-	int idx = rowname2row_map.at(row_name);
+	int idx = row_it->second;
 	Eigen::VectorXd mat_vec = cur_mat.e_ptr()->row(idx);
 	Eigen::MatrixXd loc(par_names.size(), num_reals);
 	loc.setZero();

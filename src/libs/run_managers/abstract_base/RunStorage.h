@@ -27,7 +27,6 @@
 #include <cstdint>
 #include <Eigen/Dense>
 #include "network_package.h"
-#include "Pest.h"
 
 class Parameters;
 class Observations;
@@ -63,6 +62,30 @@ public:
 	void copy(const RunStorage &rhs_rs);
 	void update_run(int run_id, const Parameters &pars, const Observations &obs);
 	void update_run(int run_id, const Observations &obs);
+	/**
+	 * @brief Write a run's observation block WITHOUT touching its status.
+	 *
+	 * For partial results from a run that is still executing - see
+	 * docs/api_part1/panther_preemption.md. update_run() marks the run complete as it writes,
+	 * which is exactly what must not happen here: the run is still going, and anything that
+	 * counts completed runs or decides what to re-run on restart reads that byte.
+	 *
+	 * The status byte is deliberately NOT given a fifth "partial" value. Three of its four
+	 * meanings are load-bearing in get_failed_run_ids(), get_num_good_runs() and the restart
+	 * logic; a new one would have to be handled correctly at every one of those sites, and
+	 * the failure mode if it were not is silent. Partial-ness is live, in-flight state and
+	 * belongs with the live run state instead. A partial run therefore still reads back with
+	 * status 0 - not completed - and get_run() hands back whatever has been written so far.
+	 *
+	 * `obs` must span obs_names; observations that were not read carry no_data, so the caller
+	 * gets a full block plus a separate list of which entries are real.
+	 *
+	 * Unlike update_run() this does NOT use the end-of-file recovery buffer. A torn partial
+	 * write is not worth recovering: the run is still executing, the next partial write or
+	 * its eventual completion overwrites the block, and on restart an in-flight run is re-run
+	 * regardless.
+	 */
+	void update_run_partial(int run_id, const Observations &obs);
 	void update_run(int run_id, const std::vector<char> serial_data);
 	void update_run_failed(int run_id);
 	/** @brief Set the failure count for a run record.
@@ -119,6 +142,27 @@ private:
 	void check_rec_id(int run_id);
 	std::int8_t get_run_status_native(int run_id);
 	std::streamoff get_stream_pos(int run_id);
+
+	/** @brief everything we know about a stream operation that failed, in one message.
+	 *
+	 * every one of these used to fail with the same bare "<function>() stream not good", which
+	 * only tells you something went wrong - not whether the file was short, the position was
+	 * past the end, the counter didnt match the records, or the os threw an error. these show
+	 * up in ci and dont reproduce, so the message thrown right when it happens is the only shot
+	 * you get at figuring it out. this builds that message: the stream state bits, where we
+	 * were trying to read or write, how big the file really is, the record sizes, the run
+	 * counter, and errno.
+	 *
+	 * never throws and never fails on its own - if this could fail while it was explaining
+	 * something you would end up with no error at all. anything it cant figure out comes back
+	 * as "?".
+	 *
+	 * @param where     the function calling it, e.g. "get_run_status_native"
+	 * @param run_id    the record being read/written, or -1 if it isnt a per-run operation
+	 * @param expected_pos  the byte offset we used, or -1 if that doesnt apply
+	 */
+	std::string stream_diagnostic(const std::string &where, int run_id = -1,
+		std::streamoff expected_pos = -1) const;
 };
 
 #endif //RUN_STORAGE_H_

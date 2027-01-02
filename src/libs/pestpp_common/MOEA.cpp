@@ -19,12 +19,45 @@
 
 using namespace std;
 
+/**
+ * @brief Drive one batch of model runs through the run manager's sliced interface.
+ *
+ * Does the same work as run_mgr_ptr->run(), but in slices, so control comes back between
+ * them. That gap is the seam an API caller uses to watch run states, read timings or cancel
+ * runs while the batch is in flight; driving the in-tree path through it too keeps both on
+ * the same code. Run managers that cannot yield mid-batch finish it in the first slice.
+ */
+static void drive_run_batch(RunManagerAbstract* run_mgr_ptr, double slice_sec = 0.05)
+{
+	run_mgr_ptr->begin_batch();
+	while (run_mgr_ptr->run_slice(slice_sec) == RunManagerAbstract::RUN_SLICE_STATUS::RUNNING)
+	{
+		// control is here between slices - nothing the tools need to do yet, but this is
+		// where a caller-supplied progress/cancel hook would go
+	}
+	run_mgr_ptr->end_batch();
+}
+
+
 //util functions
 typedef std::function<bool(std::pair<std::string, double>, std::pair<std::string, double>)> Comparator;
-// Defining a lambda function to compare two pairs. It will compare two pairs using second field
+// Compare two (name, value) pairs by value, with a deterministic tie-break on the NAME.
+//
+// The name tie-break is not cosmetic, and it is needed for two separate reasons:
+//
+//  1. std::sort is UNSTABLE, so with a value-only comparator equal values come out in an order
+//     that depends on the implementation and the optimizer.  This is the same defect already
+//     fixed in SQP's FilterRec, where it ordered differently on libstdc++ vs MSVC.
+//  2. This comparator is also used as the ordering for `sortedset` (std::set) below.  There, two
+//     pairs with equal values compare EQUIVALENT, so the set silently DROPS one of them - a
+//     member disappears from the crowding/fitness ordering depending on insertion order.
+//
+// Ties are the common case here, not the rare one: every boundary member gets CROWDING_EXTREME.
 Comparator compFunctor = [](std::pair<std::string, double> elem1, std::pair<std::string, double> elem2)
 {
-	return elem1.second < elem2.second;
+	if (elem1.second != elem2.second)
+		return elem1.second < elem2.second;
+	return elem1.first < elem2.first;
 };
 
 typedef std::set<std::pair<std::string, double>, Comparator> sortedset;
@@ -115,7 +148,7 @@ map<string, map<string, double>> ParetoObjectives::get_member_struct(Observation
 	for (auto real_name : real_names)
 	{
 		map<string, double> obj_map;
-		for (auto t : temp)
+		for (auto& t : temp)
 		{
 			//obj_map[t.second[real_name]] = t.first;
 			obj_map[t.first] = t.second[real_name];
@@ -135,13 +168,19 @@ map<string, map<string, double>> ParetoObjectives::get_member_struct(Observation
 		PriorInformation* pi_ptr = pest_scenario.get_prior_info_ptr();
 		
 		pair<double, double> pi_res_sim;
-		ParamTransformSeq pts = pest_scenario.get_base_par_tran_seq();
+		const ParamTransformSeq& pts = pest_scenario.get_base_par_tran_seq();
 		vector<string> pnames = dp.get_var_names();
+		// the member goes on top of the matching base values (numeric or ctl), then back to
+		// ctl values.  going back on the ctl pars themselves takes 10^ of the other log pars
+		bool is_num = dp.get_trans_status() == ParameterEnsemble::transStatus::NUM;
+		Parameters base_pars = pest_scenario.get_ctl_parameters();
+		if (is_num)
+			pts.ctl2numeric_ip(base_pars);
 		for (auto real_name : real_names)
 		{
-			Parameters pars = pest_scenario.get_ctl_parameters(); 
+			Parameters pars = base_pars;
 			pars.update_without_clear(pnames, dp.get_real_vector(real_name));
-			if (dp.get_trans_status() == ParameterEnsemble::transStatus::NUM)
+			if (is_num)
 				pts.numeric2ctl_ip(pars);
 			for (auto obj_name : *pi_obj_names_ptr)
 			{
@@ -166,18 +205,21 @@ map<string, map<string, double>> ParetoObjectives::get_member_struct(Observation
  */
 bool ParetoObjectives::compare_two(string& first, string& second, MouEnvType envtyp)
 {
-    if (infeas.find(first) != infeas.end())
+	// look both up once - this is the sort comparator, so it runs n log n times a generation
+	auto first_it = infeas.find(first);
+	auto second_it = infeas.find(second);
+    if (first_it != infeas.end())
 	{	//if both are infeas, select the solution that is less infeasible
-		if (infeas.find(second) != infeas.end())
+		if (second_it != infeas.end())
 		{
-			if (infeas[first] > infeas[second])
+			if (first_it->second > second_it->second)
 				return false;
 			else
 				return true;
 		}
 		return false;
 	}
-	if (infeas.find(second) != infeas.end())
+	if (second_it != infeas.end())
 		return true;
 	if (envtyp == MouEnvType::NSGA)
 		return compare_two_nsga(first, second);
@@ -241,7 +283,7 @@ void ParetoObjectives::drop_duplicates(map<string, map<string, double>>& _member
 	vector<string> names;
 	map<string, double> solution_p,solution_q;
 	string name_p,name_q;
-	for (auto m : _member_struct)
+	for (const auto& m : _member_struct)
 		names.push_back(m.first);
 
 	for (int i=0;i<names.size();i++)
@@ -445,20 +487,75 @@ map<string, double> ParetoObjectives::get_mopso_fitness(vector<string> members, 
  */
 void ParetoObjectives::get_spea2_archive_names_to_keep(int num_members, vector<string>& keep, const ObservationEnsemble& op, const ParameterEnsemble& dp)
 {
+	//the spea2 truncation rule (zitzler et al 2001): take out the member whose nearest neighbour
+	//is closest, ties broken by the second nearest and so on, one member at a time
 	ParameterEnsemble temp_dp = dp;
 	ObservationEnsemble temp_op = op;
-	string rm;
-	map<string, double> kdist = get_spea2_kth_nn_crowding_distance(temp_op, temp_dp);
-	while (keep.size() > num_members)
+	map<string, map<string, double>> ms = get_member_struct(temp_op, temp_dp);
+	map<string, Eigen::VectorXd> ovals;
+	for (auto& k : keep)
 	{
-		temp_dp.keep_rows(keep);
-		temp_op.keep_rows(keep);
-		kdist = get_spea2_kth_nn_crowding_distance(temp_op, temp_dp);
-		sortedset fit_sorted(kdist.begin(), kdist.end(), compFunctor);
-		rm = fit_sorted.begin()->first;
-		keep.erase(remove(keep.begin(), keep.end(), rm), keep.end());
-		//cout << keep.size() << endl;
+		const map<string, double>& mm = ms.at(k);
+		Eigen::VectorXd v(mm.size());
+		int i = 0;
+		for (auto& o : mm)
+			v[i++] = o.second;
+		ovals[k] = v;
 	}
+	//all the distances once, then one member out per pass
+	int n = keep.size();
+	Eigen::MatrixXd dist(n, n);
+	for (int i = 0; i < n; i++)
+		for (int j = 0; j < n; j++)
+			dist(i, j) = (ovals[keep[i]] - ovals[keep[j]]).squaredNorm();
+	vector<bool> alive(n, true);
+	int n_alive = n;
+	// sorted distances from member i to the other members still kept
+	auto sorted_dists = [&](int i)
+	{
+		vector<double> d;
+		for (int j = 0; j < n; j++)
+			if ((j != i) && (alive[j]))
+				d.push_back(dist(i, j));
+		sort(d.begin(), d.end());
+		return d;
+	};
+	while ((n_alive > num_members) && (n_alive > 1))
+	{
+		//the nearest neighbour distance of each member, and the smallest of those
+		vector<double> nearest(n, numeric_limits<double>::max());
+		double smallest = numeric_limits<double>::max();
+		for (int i = 0; i < n; i++)
+		{
+			if (!alive[i])
+				continue;
+			for (int j = 0; j < n; j++)
+				if ((j != i) && (alive[j]) && (dist(i, j) < nearest[i]))
+					nearest[i] = dist(i, j);
+			smallest = min(smallest, nearest[i]);
+		}
+		//the full sorted lists are only needed to split the members that tie
+		int rm = -1;
+		vector<double> rm_dists;
+		for (int i = 0; i < n; i++)
+		{
+			if ((!alive[i]) || (nearest[i] != smallest))
+				continue;
+			vector<double> d = sorted_dists(i);
+			if ((rm == -1) || (lexicographical_compare(d.begin(), d.end(), rm_dists.begin(), rm_dists.end())))
+			{
+				rm = i;
+				rm_dists = d;
+			}
+		}
+		alive[rm] = false;
+		n_alive--;
+	}
+	vector<string> kept;
+	for (int i = 0; i < n; i++)
+		if (alive[i])
+			kept.push_back(keep[i]);
+	keep = kept;
 }
 
 
@@ -528,7 +625,14 @@ void ParetoObjectives::update(ObservationEnsemble& op, ParameterEnsemble& dp, Co
             map<string, double> violations;
             double vsum;
             Observations obs = pest_scenario.get_ctl_observations();
-            Parameters pars = pest_scenario.get_ctl_parameters();
+            // prior info equations are written in ctl values and dp is often held in numeric
+            // (log10) values here, so each member goes on top of the matching base values and
+            // back to ctl values
+            bool dp_is_num = dp.get_trans_status() == ParameterEnsemble::transStatus::NUM;
+            const ParamTransformSeq& pts = pest_scenario.get_base_par_tran_seq();
+            Parameters base_pars = pest_scenario.get_ctl_parameters();
+            if (dp_is_num)
+                pts.ctl2numeric_ip(base_pars);
             vector<string> onames = op.get_var_names(), pnames = dp.get_var_names();
             set<string> obs_obj_set(obs_obj_names_ptr->begin(), obs_obj_names_ptr->end());
 			set<string> obs_obj_sd_set(obs_obj_sd_names_ptr->begin(), obs_obj_sd_names_ptr->end());
@@ -546,14 +650,17 @@ void ParetoObjectives::update(ObservationEnsemble& op, ParameterEnsemble& dp, Co
                 // 'op' has already been shifted
                 violations = constraints_ptr->get_unsatified_obs_constraints(obs, 0.0, false);
                 end = obs_obj_set.end();
-                for (auto v : violations) {
+                for (const auto& v : violations) {
                     if (obs_obj_set.find(v.first) == end)
                         vsum += pow(v.second * oi->get_weight(v.first), 2);
                 }
+                Parameters pars = base_pars;
                 pars.update_without_clear(pnames, dp.get_real_vector(real_name));
+                if (dp_is_num)
+                    pts.numeric2ctl_ip(pars);
                 violations = constraints_ptr->get_unsatified_pi_constraints(pars, 0.0);
                 end = pi_obj_set.end();
-                for (auto v : violations) {
+                for (const auto& v : violations) {
                     if (pi_obj_set.find(v.first) == end)
                         vsum += pow(v.second * pi->get_pi_rec(v.first).get_weight(), 2);
                 }
@@ -587,7 +694,7 @@ void ParetoObjectives::update(ObservationEnsemble& op, ParameterEnsemble& dp, Co
             std::sort(infeas_vec.begin(), infeas_vec.end(),
                       compFunctor);
 
-            for (auto inf : infeas_vec)
+            for (const auto& inf : infeas_vec)
                 infeas_ordered.push_back(inf.first);
         }
 		else
@@ -601,6 +708,18 @@ void ParetoObjectives::update(ObservationEnsemble& op, ParameterEnsemble& dp, Co
 	pair<map<string, double>, map<string, double>> fitness_maps = get_spea2_fitness(member_struct);
 	spea2_constrained_fitness_map = fitness_maps.first;
 	spea2_unconstrained_fitness_map = fitness_maps.second;
+
+	//a fitness below 1.0 reads as nondominated.  the duplicates that were dropped have no
+	//entry, which reads as 0.0, the best there is, so they are put behind everything
+	double worst_fitness = 0.0;
+	for (auto& f : spea2_constrained_fitness_map)
+		worst_fitness = max(worst_fitness, f.second);
+	double behind = floor(worst_fitness) + 1.0;
+	for (auto& d : duplicates)
+	{
+		spea2_constrained_fitness_map[d] = 2.0 * behind + 1.0;
+		spea2_unconstrained_fitness_map[d] = 2.0 * behind + 1.0;
+	}
 
 	//remove infeasible solutions - after spea fitness calcs
 	if (check_constraints)
@@ -626,9 +745,13 @@ void ParetoObjectives::update(ObservationEnsemble& op, ParameterEnsemble& dp, Co
 	
 	if (all_infeas)
 	{
+		//one front per member, least infeasible first. fronts are numbered from 1, the same as
+		//sort_members_by_dominance_into_fronts(), because get_nsga2_pareto_dominance() takes
+		//front 1 as the nondominated set - starting at 0 handed the archive and pso the second
+		//least infeasible member instead of the least
 		front_map.clear();
 		for (int i = 0; i < infeas_ordered.size(); i++)
-			front_map[i].push_back(infeas_ordered[i]);	
+			front_map[i + 1].push_back(infeas_ordered[i]);
 	}
 		
 	else
@@ -657,6 +780,10 @@ map<string, double> ParetoObjectives::get_spea2_fitness(int generation, Observat
 	ofstream& frec = file_manager.rec_ofstream();
 	ss << "ParetoObjectives::get_spea2_fitness() for " << op.shape().first << " population members";
 	performance_log->log_event(ss.str());
+	// spea does not use probabilistic dominance. this has to be set before update() sorts, the
+	// same as get_nsga2_pareto_dominance() does - it was left unset, and whatever was in memory
+	// could send the sort down the ppd path and die looking for _sd entries that are not there
+	ppd_sort = false;
 	update(op, dp, constraints_ptr);
 
 	if (member_struct.size() == 0)
@@ -690,7 +817,7 @@ pair<vector<string>, vector<string>> ParetoObjectives::get_nsga2_pareto_dominanc
 	{
 		frec << "...pareto dominance sort yielded " << front_map.size() << " domination fronts" << endl;
 
-		for (auto front : front_map)
+		for (const auto& front : front_map)
 		{
 			if (front.second.size() == 0)
 			{
@@ -710,7 +837,7 @@ pair<vector<string>, vector<string>> ParetoObjectives::get_nsga2_pareto_dominanc
 	vector<string> crowd_ordered_front;
 	crowd_map.clear();
 	member_front_map.clear();
-	for (auto front : front_map)
+	for (auto& front : front_map)
 	{	
 		for (auto m : front.second)
 			member_front_map[m] = front.first;
@@ -722,15 +849,18 @@ pair<vector<string>, vector<string>> ParetoObjectives::get_nsga2_pareto_dominanc
 			crowd_ordered_front = front.second;
 			crowd_map[front.second[0]] = -999.0;
 			fitness_map[front.second[0]] = -999;
-			if (sort_ppd)
+			
+			if (prob_pareto)
 			{
 				for (auto& obj_name : *obs_obj_names_ptr)
 				{
-					if (member_struct[front.second[0]].at(ppd_obj_to_sd_ptr->at(obj_name)) < min_sd.at(obj_name) - FLOAT_EPSILON)
-						member_struct[front.second[0]][ppd_obj_to_sd_ptr->at(obj_name) + "_SYN"] = min_sd.at(obj_name);
-					else
-						member_struct[front.second[0]][ppd_obj_to_sd_ptr->at(obj_name) + "_SYN"] = member_struct[front.second[0]].at(ppd_obj_to_sd_ptr->at(obj_name));
-					//member_struct[front.second[0]][ppd_obj_to_sd_ptr->at(obj_name) + "_SYN"] = min_sd.at(obj_name);
+					const string& sd_name = ppd_obj_to_sd_ptr->at(obj_name);
+					double sd = member_struct[front.second[0]].at(sd_name);
+					//min_sd is only set once a multi-member front has been through
+					//get_cluster_crowding_fitness() - keep the member's own sd until then
+					if (auto min_it = min_sd.find(obj_name); (min_it != min_sd.end()) && (sd < min_it->second - FLOAT_EPSILON))
+						sd = min_it->second;
+					member_struct[front.second[0]][sd_name + "_SYN"] = sd;
 				}
 			}
 		}
@@ -810,26 +940,29 @@ void ParetoObjectives::write_pareto_summary(string& sum_tag, int generation, Obs
 	ofstream& sum = file_manager.get_ofstream(sum_tag);
 	for (auto member : op.get_real_names())
 	{
-		if (member_struct.find(member) == member_struct.end())
+		// one lookup for the member, then reuse it - the loops below used to re-find the
+		// member for every objective
+		auto ms_it = member_struct.find(member);
+		if (ms_it == member_struct.end())
 			continue;
 		sum << generation << "," << pest_utils::lower_cp(member);
 		for (auto obj : *obs_obj_names_ptr)
 		{
-			sum << "," << obj_dir_mult_ptr->at(obj) * member_struct[member][obj];
+			sum << "," << obj_dir_mult_ptr->at(obj) * ms_it->second[obj];
 		}
 		for (auto obj : *pi_obj_names_ptr)
 		{
-			sum << "," << obj_dir_mult_ptr->at(obj) * member_struct[member][obj];
+			sum << "," << obj_dir_mult_ptr->at(obj) * ms_it->second[obj];
 		}
 		if (prob_pareto)
 		{
 			for (auto objsd : *obs_obj_sd_names_ptr)
 			{
-				sum << "," << member_struct[member].at(objsd);
+				sum << "," << ms_it->second.at(objsd);
 			}
 			for (auto objsd : *obs_obj_sd_names_ptr)
 			{
-				sum << "," << member_struct[member].at(objsd + "_SYN");
+				sum << "," << ms_it->second.at(objsd + "_SYN");
 			}
 		}
 		sum << "," << member_front_map[member];
@@ -837,11 +970,12 @@ void ParetoObjectives::write_pareto_summary(string& sum_tag, int generation, Obs
 		if (prob_pareto)
 			sum << "," << nn_map[member];
 		
-		sum << "," << spea2_constrained_fitness_map[member];
+		//same order as the header
 		sum << "," << spea2_unconstrained_fitness_map[member];
-		if (infeas.find(member) != infeas.end())
+		sum << "," << spea2_constrained_fitness_map[member];
+		if (auto inf_it = infeas.find(member); inf_it != infeas.end())
 		{
-			sum << "," << 0 << "," << infeas[member];
+			sum << "," << 0 << "," << inf_it->second;
 		}
 		else
 		{
@@ -907,7 +1041,7 @@ map<string, double> ParetoObjectives::get_spea2_kth_nn_crowding_distance(Observa
 map<string, double> ParetoObjectives::get_spea2_kth_nn_crowding_distance(map<string, map<string, double>>& _member_struct)
 {
 	vector<string> members;
-	for (auto m : _member_struct)
+	for (const auto& m : _member_struct)
 		members.push_back(m.first);
 	return get_spea2_kth_nn_crowding_distance(members, _member_struct);
 }
@@ -936,7 +1070,7 @@ map<string, double> ParetoObjectives::get_spea2_kth_nn_crowding_distance(vector<
 	
 	string m = members[0];
 	vector<string> obj_names;
-	for (auto obj_map : _member_struct[m])
+	for (const auto& obj_map : _member_struct[m])
 	{
 		obj_names.push_back(obj_map.first);
 	}
@@ -997,7 +1131,7 @@ map<string, double> ParetoObjectives::get_cuboid_crowding_distance(ObservationEn
 map<string, double> ParetoObjectives::get_cuboid_crowding_distance(map<string, map<string, double>>& _member_struct)
 {
 	vector<string> members;
-	for (auto m : _member_struct)
+	for (const auto& m : _member_struct)
 		members.push_back(m.first);
 	return get_cuboid_crowding_distance(members, _member_struct);
 }
@@ -1040,10 +1174,13 @@ map<string, double> ParetoObjectives::get_cuboid_crowding_distance(vector<string
 	for (auto member : members)
 	{
 		crowd_distance_map[member] = 0.0;
-		/*for (auto obj_map : _member_struct[member])
+		/*for (const auto& obj_map : _member_struct[member])
 			obj_member_map[obj_map.first][member] = obj_map.second;*/
 
 		for (auto obj_map : *obs_obj_names_ptr) //need to make sure the SDs are not included
+			obj_member_map[obj_map][member] = _member_struct[member][obj_map];
+		//the prior info objectives count too
+		for (auto obj_map : *pi_obj_names_ptr)
 			obj_member_map[obj_map][member] = _member_struct[member][obj_map];
 	}
 
@@ -1051,7 +1188,7 @@ map<string, double> ParetoObjectives::get_cuboid_crowding_distance(vector<string
 	map<string, double> omap;
 	double obj_range;
 
-	for (auto obj_map : obj_member_map)
+	for (const auto& obj_map : obj_member_map)
 	{
 		omap = obj_map.second;
 		//note: for members with identical distances, only the first one gets into the 
@@ -1062,6 +1199,9 @@ map<string, double> ParetoObjectives::get_cuboid_crowding_distance(vector<string
 		sortedset::iterator start = crowd_sorted.begin(), last = prev(crowd_sorted.end(), 1);
 
 		obj_range = last->second - start->second;
+		//an objective that is the same for every member says nothing about crowding
+		if (obj_range == 0.0)
+			continue;
 
 		//the obj extrema - makes sure they are retained 
 		crowd_distance_map[start->first] = CROWDING_EXTREME;
@@ -1124,26 +1264,12 @@ vector<double> ParetoObjectives::get_euclidean_distance(map<string, double> firs
 	return euclidean_dist;
 }
 
-/**
- * @brief Get euclidean fitness.
- *
- * @param E Description.
- * @param V Description.
- *
- * @return Description.
- */
-double ParetoObjectives::get_euclidean_fitness(double E, double V)
-{
-	//double beta = pest_scenario.get_pestpp_options().get_mou_fit_beta();
-	double val;
-
-	/*if (beta < 0)
-		val = pow(E / exp(pow(V, 0.5)),0.5);
-	else
-		val = pow(E / (beta * pow(V, 0.5) + 1),0.5);*/
-	
-	return val;
-}
+// get_euclidean_fitness() was removed here. Its whole body was commented out, so it returned an
+// uninitialized double - whatever happened to be on the stack - and nothing called it. Left in
+// place it was a trap: wiring it up would have fed garbage fitness into the sort with nothing to
+// show where the numbers came from. The commented-out formula is in the history if it is wanted:
+//   beta < 0 : pow(E / exp(pow(V, 0.5)), 0.5)
+//   else     : pow(E / (beta * pow(V, 0.5) + 1), 0.5)
 
 /**
  * @brief Get cluster crowding fitness.
@@ -1171,17 +1297,14 @@ map<string, double> ParetoObjectives::get_cluster_crowding_fitness(vector<string
 	map<string, map<string, double>> obj_member_map;
 	map<string, double> nondomprob_map, fit_map;
 	
-	vector<string> obj_names;
-
-	for (auto obj_map : *obs_obj_names_ptr)
-		obj_names.push_back(obj_map);
-
+	//every objective, prior info ones (and _risk_) included - they have no sd, so they are
+	//not padded below, but they still mark the ends of the front
 	for (auto member : members)
 	{
 		nondomprob_map[member] = 0.0;
 		fit_map[member] = 0.0;
 
-		for (auto obj_map : *obs_obj_names_ptr) //need to make sure the SDs are not included
+		for (auto& obj_map : *obj_names_ptr) //need to make sure the SDs are not included
 			obj_member_map[obj_map][member] = _member_struct[member][obj_map];
 	}
 
@@ -1190,7 +1313,7 @@ map<string, double> ParetoObjectives::get_cluster_crowding_fitness(vector<string
 	double fitness;
 	vector<double> nonuniq_obj;
 
-	for (auto obj_map : obj_member_map)
+	for (const auto& obj_map : obj_member_map)
 	{
 		omap = obj_map.second;
 		//note: for members with identical distances, only the first one gets into the 
@@ -1200,28 +1323,34 @@ map<string, double> ParetoObjectives::get_cluster_crowding_fitness(vector<string
 
 		sortedset::iterator start = crowd_sorted.begin(), last = prev(crowd_sorted.end(), 1);
 
-		if (members.size() <= pest_scenario.get_pestpp_options().get_mou_max_archive_size())
-			min_sd[obj_map.first] = (last->second - start->second) / (members.size());
-		else
-			min_sd[obj_map.first] = (last->second - start->second) / (pest_scenario.get_pestpp_options().get_mou_max_archive_size());
-
-		for (auto m : members)
+		//minimum sd padding, only for objectives that have an sd - one without (prior info,
+		//_risk_) is known exactly and stays that way
+		auto sd_it = ppd_obj_to_sd_ptr->find(obj_map.first);
+		if (sd_it != ppd_obj_to_sd_ptr->end())
 		{
+			const string& sd_name = sd_it->second;
+			if (members.size() <= pest_scenario.get_pestpp_options().get_mou_max_archive_size())
+				min_sd[obj_map.first] = (last->second - start->second) / (members.size());
+			else
+				min_sd[obj_map.first] = (last->second - start->second) / (pest_scenario.get_pestpp_options().get_mou_max_archive_size());
 
-            if (_member_struct.at(m).at(ppd_obj_to_sd_ptr->at(obj_map.first)) < min_sd.at(obj_map.first) - FLOAT_EPSILON)
-                _member_struct[m][ppd_obj_to_sd_ptr->at(obj_map.first)+"_SYN"] = min_sd.at(obj_map.first);
-            else
-                _member_struct[m][ppd_obj_to_sd_ptr->at(obj_map.first)+"_SYN"] = _member_struct.at(m).at(ppd_obj_to_sd_ptr->at(obj_map.first));
+			for (auto m : members)
+			{
+				if (_member_struct.at(m).at(sd_name) < min_sd.at(obj_map.first) - FLOAT_EPSILON)
+					_member_struct[m][sd_name + "_SYN"] = min_sd.at(obj_map.first);
+				else
+					_member_struct[m][sd_name + "_SYN"] = _member_struct.at(m).at(sd_name);
+			}
 		}
 
 		nonuniq_obj.clear();
 
 		if (omap.size() != crowd_sorted.size())
 		{
-			for (auto o : omap)
+			for (const auto& o : omap)
 			{
 				int count = 0;
-				for (auto cd : crowd_sorted)
+				for (const auto& cd : crowd_sorted)
 					if ((cd.second == o.second) && (cd.first != o.first))
 						count++;
 
@@ -1239,89 +1368,8 @@ map<string, double> ParetoObjectives::get_cluster_crowding_fitness(vector<string
 			}
 		}
 
-		if (iter > 0)
-		{
-			map<string, map<string, double>> lower_extreme_candidates, upper_extreme_candidates;
-			map<string, double> curr;
-			vector<string> all_extreme_set;
-
-			for (auto m : incumbent_front_extreme)
-				curr[m.first] = incumbent_front_extreme[m.first][obj_map.first];
-
-			sortedset curr_sorted(curr.begin(), curr.end(), compFunctor);
-			double lb = incumbent_front_extreme[curr_sorted.begin()->first][obj_map.first];
-			//double ub = incumbent_front_extreme[prev(curr_sorted.end(), 1)->first][obj_map.first];
-
-			//get the lower and upper objective bounds of the incumbent true front
-			for (auto m : members)
-			{
-				if (_member_struct[m][obj_map.first] < lb)
-					lower_extreme_candidates[m] = _member_struct[m];
-			}
-
-			//assign the lower extreme in current population
-			if (lower_extreme_candidates.size() == 0) //if size is 0, the extreme is an incumbent front member
-				fit_map[start->first] = CROWDING_EXTREME;
-
-			else //use ei to assign the end member
-			{
-				double mx = 0, ei;
-				string endmem;
-				for (auto l : lower_extreme_candidates)
-				{
-					ei = get_ei(_member_struct[l.first], obj_map.first, lb);
-					if (ei > mx)
-					{
-						mx = ei;
-						endmem = l.first;
-					}
-				}
-
-				if (mx == 0)
-					fit_map[start->first] = CROWDING_EXTREME;
-				else
-				{
-					if (find(nonuniq_obj.begin(), nonuniq_obj.end(), lower_extreme_candidates[endmem][obj_map.first]) != nonuniq_obj.end())
-					{
-						map<string, double> ext_mems_pd;
-						for (auto l : lower_extreme_candidates)
-						{
-							if (lower_extreme_candidates[l.first][obj_map.first] != lower_extreme_candidates[endmem][obj_map.first])
-								continue;
-
-							double pd = 1;
-							for (auto m : lower_extreme_candidates)
-							{
-								if (l.first != m.first)
-									pd *= dominance_probability(_member_struct[l.first], _member_struct[m.first]);
-							}
-							ext_mems_pd[l.first] = pd;
-						}
-
-						double mx = 0;
-						string extreme_member_name;
-						for (auto em : ext_mems_pd)
-						{
-							if (em.second > mx)
-							{
-								mx = em.second;
-								extreme_member_name = em.first;
-							}
-						}
-						for (auto em : ext_mems_pd)
-						{
-							if (em.first == extreme_member_name)
-								fit_map[em.first] = CROWDING_EXTREME;
-
-						}
-					}
-					else
-						fit_map[endmem] = CROWDING_EXTREME;
-				}
-			}
-		}
-		else
-			fit_map[start->first] = CROWDING_EXTREME;
+		//the member with the lowest value of this objective is the end of the front
+		fit_map[start->first] = CROWDING_EXTREME;
 	}
 
 	//crowding distance calculation for non extreme members;
@@ -1377,7 +1425,7 @@ vector<string> ParetoObjectives::sort_members_by_crowding_distance(int front, ve
 		fit_map = get_cuboid_crowding_distance(members, _member_struct);
 
 	vector <pair<string, double>> cs_vec;
-	for (auto cd : fit_map)
+	for (const auto& cd : fit_map)
 	{
 		cs_vec.push_back(cd);
 		/*pair <string, double> pnd {cd.first, probnondom_map[cd.first]};
@@ -1395,7 +1443,7 @@ vector<string> ParetoObjectives::sort_members_by_crowding_distance(int front, ve
 	reverse(cs_vec.begin(), cs_vec.end());
 
 	vector<string> crowd_ordered;
-	for (auto cs : cs_vec)
+	for (const auto& cs : cs_vec)
 		crowd_ordered.push_back(cs.first);
 
 	//TODO: check here that all solutions made it thru the crowd distance sorting
@@ -1425,17 +1473,24 @@ pair<map<string, double>, map<string, double>> ParetoObjectives::get_spea2_fitne
 	for (auto& in : infeas)
 		max_infeas = max(max_infeas, in.second);
 
+	//the raw fitness of a member is the summed strength of the members that dominate it, where
+	//the strength of a member is how many members it dominates (zitzler et al 2001)
+	map<string, int> raw_fitness;
+	for (auto& sol_map : solutions_dominated_map)
+		raw_fitness[sol_map.first] = 0;
+	for (auto& sol_map : solutions_dominated_map)
+		for (auto& sol : sol_map.second)
+			raw_fitness[sol] += (int)sol_map.second.size();
+
 	for (auto& sol_map : solutions_dominated_map)
 	{
-		dom = 0;
-		for (auto& sol : sol_map.second)
-			dom = dom + num_dominating_map[sol];
+		dom = raw_fitness[sol_map.first];
 		_unconstrained_fitness_map[sol_map.first] = (double)dom + (1.0/(kdist[sol_map.first] + 2.0)); //convert the distance to density
 		_fitness_map[sol_map.first] = _unconstrained_fitness_map[sol_map.first];
 
 		//include scaled infeasibility sum in fitness...
-		if (infeas.find(sol_map.first) != infeas.end())
-			_fitness_map[sol_map.first] += (infeas[sol_map.first] / (max_infeas + 2.0)); // +2.0 to make sure it is less than 0.5, similar to distance penalty
+		if (auto inf_it = infeas.find(sol_map.first); inf_it != infeas.end())
+			_fitness_map[sol_map.first] += (inf_it->second / (max_infeas + 2.0)); // +2.0 to make sure it is less than 0.5, similar to distance penalty
 	}
 	return pair<map<string, double>, map<string, double>>(_fitness_map,_unconstrained_fitness_map);
 
@@ -1449,11 +1504,11 @@ void ParetoObjectives::fill_domination_containers(map<string, map<string, double
 	int domination_counter;
 	vector<string> solutions_dominated, first_front;
 	performance_log->log_event("fill domination containers");
-		for (auto solution_p : _member_struct)
+		for (const auto& solution_p : _member_struct)
 		{
 			domination_counter = 0;
 			solutions_dominated.clear();
-			for (auto solution_q : _member_struct)
+			for (const auto& solution_q : _member_struct)
 			{
 				if (solution_p.first == solution_q.first) //string compare real name
 					continue;
@@ -1497,7 +1552,7 @@ map<int,vector<string>> ParetoObjectives::sort_members_by_dominance_into_fronts(
 	fill_domination_containers(_member_struct, solutions_dominated_map, num_dominating_map); 
 	vector<string> solutions_dominated, first_front;
 	performance_log->log_event("finding first front");
-	for (auto  num_dom : num_dominating_map)
+	for (const auto& num_dom : num_dominating_map)
 	{	
 		//solution_p is in the first front
 		if (num_dom.second == 0)
@@ -1599,13 +1654,23 @@ map<int,vector<string>> ParetoObjectives::sort_members_by_dominance_into_fronts(
  *
  * @return Description.
  */
-double ParetoObjectives::dominance_probability(map<string, double>& first, map<string, double>& second)
+double ParetoObjectives::get_obj_sd(const map<string, double>& member, const string& obj_name) const
+{
+	//only observation objectives have an sd.  prior info objectives (including _risk_) are
+	//treated as known exactly
+	auto it = ppd_obj_to_sd_ptr->find(obj_name);
+	if (it == ppd_obj_to_sd_ptr->end())
+		return 0.0;
+	return member.at(it->second);
+}
+
+double ParetoObjectives::dominance_probability(const map<string, double>& first, const map<string, double>& second)
 {
 	double prob_dom = 1;
 
 	for (auto obj_name : *obj_names_ptr)
 	{
-		prob_dom *= (std_norm_df(0, first.at(obj_name) - second.at(obj_name), sqrt(pow(first.at(ppd_obj_to_sd_ptr->at(obj_name)),2) + pow(second.at(ppd_obj_to_sd_ptr->at(obj_name)),2)), true));
+		prob_dom *= (std_norm_df(0, first.at(obj_name) - second.at(obj_name), sqrt(pow(get_obj_sd(first, obj_name),2) + pow(get_obj_sd(second, obj_name),2)), true));
 	}
 
 	return prob_dom;
@@ -1624,6 +1689,9 @@ double ParetoObjectives::dominance_prob_adhoc(map<string, double>& first, map<st
 	map<string, double> f = first, s = second;
 	for (auto obj_name : *obj_names_ptr)
 	{
+		//objectives without an sd (prior info objectives, _risk_) have nothing to pad
+		if ((ppd_obj_to_sd_ptr->find(obj_name) == ppd_obj_to_sd_ptr->end()) || (min_sd.find(obj_name) == min_sd.end()))
+			continue;
 
         if (f.at(ppd_obj_to_sd_ptr->at(obj_name)) < min_sd.at(obj_name) - FLOAT_EPSILON)
             f.at(ppd_obj_to_sd_ptr->at(obj_name)) = min_sd.at(obj_name);
@@ -1646,11 +1714,13 @@ double ParetoObjectives::dominance_prob_adhoc(map<string, double>& first, map<st
  *
  * @return Description.
  */
-bool ParetoObjectives::first_equals_second(map<string, double>& first, map<string, double>& second)
+bool ParetoObjectives::first_equals_second(const map<string, double>& first, const map<string, double>& second)
 {
-	for (auto f : first)
+	// objectives only, as in first_dominates_second() - members with the same objectives but
+	// different sd are duplicates
+	for (const auto& obj_name : *obj_names_ptr)
 	{
-		if (abs(f.second - second[f.first]) >= FLOAT_EPSILON)
+		if (abs(first.at(obj_name) - second.at(obj_name)) >= FLOAT_EPSILON)
 			return false;
 	}
 	return true;
@@ -1664,7 +1734,7 @@ bool ParetoObjectives::first_equals_second(map<string, double>& first, map<strin
  *
  * @return Description.
  */
-bool ParetoObjectives::first_dominates_second(map<string, double>& first, map<string, double>& second)
+bool ParetoObjectives::first_dominates_second(const map<string, double>& first, const map<string, double>& second)
 {
 
 	if (ppd_sort)
@@ -1679,9 +1749,9 @@ bool ParetoObjectives::first_dominates_second(map<string, double>& first, map<st
 	}
 	else
 	{
-		for (auto f : first)
+		for (const auto& obj_name : *obj_names_ptr)
 		{
-			if (f.second > second[f.first] + FLOAT_EPSILON)
+			if (first.at(obj_name) > second.at(obj_name) + FLOAT_EPSILON)
 				return false;
 		}
 		return true;
@@ -1718,220 +1788,6 @@ double ParetoObjectives::std_norm_df(double x, double mu, double sd, bool cumdf)
 	return val;
 }
 
-/**
- * @brief Psi function.
- *
- * @param aa Description.
- * @param bb Description.
- * @param mu Description.
- * @param sd Description.
- *
- * @return Description.
- */
-double ParetoObjectives::psi_function(double aa, double bb, double mu, double sd)
-{
-	double a = std_norm_df(bb, mu, sd, false);
-	double b = std_norm_df(bb, mu, sd, true);
-	double psi = sd * std_norm_df(bb, mu, sd, false) + (aa - mu) * std_norm_df(bb, mu, sd, true);
-	return psi;
-}
-
-//hypervolume works for two-objective problems for now
-/**
- * @brief Set hypervolume partitions.
- *
- * @param _hv_pts Description.
- */
-void ParetoObjectives::set_hypervolume_partitions(map<string, map<string, double>> _hv_pts)
-{
-	stringstream ss;
-	ofstream& frec = file_manager.rec_ofstream();
-	ss << "ParetoObjectives::set_hypervolume_partitions() for outer pareto archive members";
-	performance_log->log_event(ss.str());
-		
-	map<string, map<string, double>> hv_parts;
-	map<int, vector<double>> hypervolume;
-	map<string, double> hv_partition;
-	vector<double> hpv;
-	double hv_extreme = pest_scenario.get_pestpp_options().get_mou_hypervolume_extreme();
-	
-	//initialize reference values
-	int mult = 1;
-	vector <string> ref_tags {"r_0", "rfty"};
-	for (string reftags : ref_tags)
-	{
-		for (auto obj_map : *obj_names_ptr)
-		{
-			hv_parts[reftags][obj_map] = hv_extreme * mult;
-			mult *= -1;
-		}
-		mult *= -1;
-
-		hv_partition[reftags] = hv_parts[reftags][obj_names_ptr->at(1)];
-	}
-	
-	//set partition boundaries: rectangular strips along obj 2
-	for (auto member : _hv_pts)
-	{
-		for (auto obj_map : *obj_names_ptr)
-		{
-			hv_parts[member.first][obj_map] = _hv_pts[member.first][obj_map]; //get only objective values, leave SDs, for easy referencing later
-		}
-		hv_partition[member.first] = _hv_pts[member.first][obj_names_ptr->at(1)];
-	}
-
-	//order points by increasing obj 2 values
-	sortedset hv_parts_sorted(hv_partition.begin(), hv_partition.end(), compFunctor); 
-
-	int i = 0;
-	for (auto hv : hv_parts_sorted)
-	{
-		hpv.clear();
-		for (auto obj_map : *obj_names_ptr)
-		{
-			hpv.push_back(hv_parts[hv.first][obj_map]);
-		}
-		hypervolume[i] = hpv;
-		i++;
-	}
-	
-	hypervolume_partitions = hypervolume;
-
-	//get the extreme points of the incumbent front to be used for identifying extreme points of pareto cloud thru ehvi
-	map<string, double> obj_map;
-	for (auto pts : _hv_pts)
-		obj_map[pts.first] = _hv_pts[pts.first][obj_names_ptr->at(1)];
-
-	sortedset sortedpts(obj_map.begin(), obj_map.end(), compFunctor);
-
-	sortedset::iterator start = sortedpts.begin(), end = prev(sortedpts.end(), 1);
-	incumbent_front_extreme[start->first] = _hv_pts[start->first];
-	incumbent_front_extreme[end->first] = _hv_pts[end->first];
-}
-
-//this works only for two objectives following the method of Yang et al (2019)
-/**
- * @brief Get ehvi.
- *
- * @param op Description.
- * @param dp Description.
- */
-void ParetoObjectives::get_ehvi(ObservationEnsemble& op, ParameterEnsemble& dp)
-{
-	map<string, map<string, double>> _member_struct = get_member_struct(op, dp);
-	string member;
-	double ehvi_m;
-
-	for (auto m : _member_struct)
-	{
-		member = m.first;
-		ehvi_m = get_ehvi(member, _member_struct);
-		ehvi_member_map[member] = ehvi_m;
-	}
-	
-}
-
-/**
- * @brief Get ei.
- *
- * @param phi Description.
- * @param obj Description.
- * @param curr_opt Description.
- *
- * @return Description.
- */
-double ParetoObjectives::get_ei(map<string, double> phi, string obj, double curr_opt)
-{
-    double stdnorm = std_norm_df(curr_opt, phi.at(obj), phi.at(ppd_obj_to_sd_ptr->at(obj)),false);
-    double ei = (curr_opt - phi[obj]) * std_norm_df(curr_opt, phi.at(obj), phi.at(ppd_obj_to_sd_ptr->at(obj)), true) + phi.at(ppd_obj_to_sd_ptr->at(obj)) * stdnorm;
-	return ei;
-}
-
-/**
- * @brief Get ehvi.
- *
- * @param members Description.
- *
- * @return Description.
- */
-map<string, double> ParetoObjectives::get_ehvi(vector<string>& members)
-{
-	map<string, double> ehvi_map;
-	double ehvi_mem;
-
-	for (auto m : members)
-	{
-		ehvi_mem = get_ehvi(m, member_struct);
-		ehvi_map[m] = ehvi_mem;
-	}
-
-	return ehvi_map;
-}
-
-/**
- * @brief Get ehvi.
- *
- * @param member Description.
- * @param _member_struct Description.
- *
- * @return Description.
- */
-double ParetoObjectives::get_ehvi(string& member, map<string, map<string, double>>& _member_struct)
-{
-	map<int, vector<double>> hv_i = hypervolume_partitions;
-	stringstream ss;
-	double t1, t2, p1, p2, p3, ehvi=0;
-	vector<double> obj, obj_sd;
-
-	obj.clear();
-	obj_sd.clear();
-	for (auto& obj_map : *obj_names_ptr)
-	{
-		obj.push_back(_member_struct.at(member).at(obj_map));
-		obj_sd.push_back(_member_struct.at(member).at(ppd_obj_to_sd_ptr->at(obj_map)));
-	}
-
-	t1 = 0;
-	t2 = 0;
-	ehvi = 0;
-
-	map<int, vector<double>>::iterator it = next(hv_i.begin(), 1), iprev;
-	for (; it != hv_i.end(); it++)
-	{
-		iprev = prev(it, 1);
-
-		p1 = hv_i[iprev->first][0] - hv_i[it->first][0];
-		p2 = std_norm_df(hv_i[it->first][0], obj.at(0), obj_sd.at(0), true);
-		p3 = psi_function(hv_i[it->first][1], hv_i[it->first][1], obj.at(1), obj_sd.at(1));
-		t1 += p1 * p2 * p3;
-
-		p1 = psi_function(hv_i[iprev->first][0], hv_i[iprev->first][0], obj.at(0), obj_sd.at(0));
-		p2 = psi_function(hv_i[iprev->first][0], hv_i[it->first][0], obj.at(0), obj_sd.at(0));
-		p3 = psi_function(hv_i[it->first][1], hv_i[it->first][1], obj.at(1), obj_sd.at(1));
-		t2 += (p1 - p2) * p3;
-	}
-
-	ehvi = t1 + t2;
-
-	if (ehvi < -FLOAT_EPSILON) //Sometimes the value is only a little bit negative. Perhaps, due to the approximation of std normal. This happened only few times, though, but when it does, temporarily set the value to 0. Will revisit this later.
-	{
-		ss.str("");
-		ss << "WARNING: EHVI of " << member << " is negative = " << ehvi << ". Resetting to 0.0.";
-		performance_log->log_event(ss.str());
-        cout << ss.str() << endl;
-		ehvi = 0;
-	}
-
-	//if (ehvi <= -0.1) //If it is way too negative, something must be really wrong.
-	//{
-	//	ss.str("");
-	//	ss << "EHVI of " << member << " is negative: " << ehvi;
-	//	performance_log->log_event(ss.str());
-	//	throw runtime_error(ss.str());
-	//}
-
-	return ehvi;
-}
 
 
 MOEA::MOEA(Pest &_pest_scenario, FileManager &_file_manager, OutputFileWriter &_output_file_writer, 
@@ -2024,9 +1880,82 @@ void MOEA::throw_moea_error(const string& message)
 	performance_log->log_event("MOEA error: " + message);
 	cout << endl << "   ************   " << endl << "    MOEA error: " << message << endl << endl;
 	file_manager.rec_ofstream() << endl << "   ************   " << endl << "    MOEA error: " << message << endl << endl;
-	file_manager.close_file("rec");
-	performance_log->~PerformanceLog();
+	//flush rather than close, and do NOT destroy the performance log.
+	//
+	//This used to close_file("rec") and then explicitly call performance_log->~PerformanceLog()
+	//before throwing. Under the executables that is invisible - the process exits moments later.
+	//Under the API it is not: a caller that CATCHES this error and carries on is left with a
+	//FileManager whose "rec" ofstream has been deleted and erased from the map, so the next
+	//rec_ofstream() throws PestFileErrorAccess. When that next call happens during teardown, the
+	//exception escapes a destructor and the process is terminated outright - no error, no stack,
+	//just gone. That is what it did on windows while linux and macos happened to survive it.
+	//
+	//The explicit destructor call was pure undefined behaviour for no gain besides: the object is
+	//owned elsewhere and destroyed again later, and PerformanceLog's destructor is empty anyway.
+	file_manager.rec_ofstream().flush();
 	throw runtime_error("MOEA error: " + message);
+}
+
+/**
+ * @brief The environmental selector, derived live from 'mou_env_selector'.
+ *
+ * Was cached during initialize(); read at point of use now so the selector can be
+ * switched between generations. NSGA_PPD shares the NSGA type - the probabilistic
+ * pareto part rides on `prob_pareto`, which is still set during initialize().
+ */
+MouEnvType MOEA::get_envtype()
+{
+	string env = pest_scenario.get_pestpp_options().get_mou_env_selector();
+	if ((env == "NSGA") || (env == "NSGA_PPD"))
+		return MouEnvType::NSGA;
+	else if (env == "SPEA")
+		return MouEnvType::SPEA;
+	throw_moea_error("'mou_env_selector' type not recognized: " + env + ", should be 'NSGA' or 'SPEA'");
+	return MouEnvType::NSGA;   // not reached
+}
+
+/**
+ * @brief The mating pool selector, derived live from 'mou_mating_selector'.
+ */
+MouMateType MOEA::get_mattype()
+{
+	string mate = pest_scenario.get_pestpp_options().get_mou_mating_selector();
+	if (mate == "RANDOM")
+		return MouMateType::RANDOM;
+	else if (mate == "TOURNAMENT")
+		return MouMateType::TOURNAMENT;
+	throw_moea_error("'mou_mating_selector' type not recognized: " + mate + ", should be 'RANDOM' or 'TOURNAMENT'");
+	return MouMateType::RANDOM;   // not reached
+}
+
+/**
+ * @brief The generator list, parsed live from 'mou_generator'.
+ *
+ * Was accumulated into a member during initialize() (and never cleared, so a second
+ * initialize() doubled it); parsing at point of use lets the generator mix change
+ * between generations.
+ */
+vector<MouGenType> MOEA::get_gen_types()
+{
+	vector<MouGenType> types;
+	vector<string> tokens;
+	pest_utils::tokenize(pest_utils::upper_cp(pest_scenario.get_pestpp_options().get_mou_generator()), tokens, ",");
+	for (auto token : tokens)
+	{
+		if (token == "DE")
+			types.push_back(MouGenType::DE);
+		else if (token == "SBX")
+			types.push_back(MouGenType::SBX);
+		else if (token == "PM")
+			types.push_back(MouGenType::PM);
+		else if (token == "PSO")
+			types.push_back(MouGenType::PSO);
+		else if (token == "SIMPLEX")
+			types.push_back(MouGenType::SMP);
+		else
+			throw_moea_error("unrecognized generator type '" + token + "', should be in {'DE','SBX','PM','PSO'}");
+	}
+	return types;
 }
 
 /**
@@ -2264,18 +2193,20 @@ map<string, map<string, double>> MOEA::obj_func_change_report(map<string, map<st
 	for (auto pi_obj : pi_obj_names)
 	{
 		change_summary[pi_obj] = map<string, double>();
-		if (previous_obj_summary.find(pi_obj) == previous_obj_summary.end())
+		auto prev_it = previous_obj_summary.find(pi_obj);
+		if (prev_it == previous_obj_summary.end())
 			throw_moea_error("obj_func_change_report() error: pi obj '" + pi_obj + "' not in previous summary");
-		if (current_obj_summary.find(pi_obj) == current_obj_summary.end())
+		auto cur_it = current_obj_summary.find(pi_obj);
+		if (cur_it == current_obj_summary.end())
 			throw_moea_error("obj_func_change_report() error: pi obj '" + pi_obj + "' not in current summary");
 		ss << left << setw(max_len) << pi_obj;
 		for (auto tag : tags)
 		{
-			change = previous_obj_summary[pi_obj][tag] - current_obj_summary[pi_obj][tag];
-			if ((previous_obj_summary[pi_obj][tag] <= 0.0) || (change == 0.0))
+			change = prev_it->second[tag] - cur_it->second[tag];
+			if ((prev_it->second[tag] <= 0.0) || (change == 0.0))
 				percent_change = 0.0;
 			else
-				percent_change = 100.0 * (change / previous_obj_summary[pi_obj][tag]);
+				percent_change = 100.0 * (change / prev_it->second[tag]);
 			
 			ss << right << setw(12) << change;
 			ss << setw(12) << percent_change;
@@ -2323,7 +2254,7 @@ map<string, map<string, double>> MOEA::get_obj_func_summary_stats(ParameterEnsem
 	var_map = _dp.get_var_map();
 	vector<string> dp_names = _dp.get_var_names();
 	Parameters pars = pest_scenario.get_ctl_parameters();
-	ParamTransformSeq pts = pest_scenario.get_base_par_tran_seq();
+	const ParamTransformSeq& pts = pest_scenario.get_base_par_tran_seq();
 	pts.ctl2numeric_ip(pars);
 	_dp.transform_ip(ParameterEnsemble::transStatus::NUM);
 	Eigen::VectorXd vec;
@@ -2403,7 +2334,7 @@ void MOEA::sanity_checks()
 		ss.str("");
 		ss << "population_size < " << error_min_members << ", this is redic, increasing to " << warn_min_members;
 		warnings.push_back(ss.str());
-		ppo->set_ies_num_reals(warn_min_members);
+		ppo->set_mou_population_size(warn_min_members);   // was set_ies_num_reals (wrong option)
 	}
 	if ((ppo->get_mou_population_size() < warn_min_members) && (population_dv_file.size() == 0))
 	{
@@ -2413,11 +2344,12 @@ void MOEA::sanity_checks()
 	}
 	
 	bool use_pso = false;
-	for (auto gt : gen_types)
+	vector<MouGenType> check_gen_types = get_gen_types();
+	for (auto gt : check_gen_types)
 		if (gt == MouGenType::PSO)
 			use_pso = true;
 	if (use_pso)
-		if (gen_types.size() > 1)
+		if (check_gen_types.size() > 1)
 			errors.push_back("'PSO' generator cannot be used with other generators...");
 
 	
@@ -2488,8 +2420,9 @@ void MOEA::update_archive_nsga(ObservationEnsemble& _op, ParameterEnsemble& _dp)
         message(2, ss.str());
         Eigen::MatrixXd other = _op.get_eigen(keep, vector<string>());
         op_archive.append_other_rows(keep, other);
-        other = _dp.get_eigen(keep, vector<string>());
-        dp_archive.append_other_rows(keep, other);
+        //carries the per-realization parameter values too, so an archived solution still
+        //reports what it was actually run with
+        dp_archive.append_rows_with_fixed(_dp, keep);
         other.resize(0, 0);
         message(2, "pareto dominance sorting archive of size", op_archive.shape().first);
         DomPair dompair = objectives.get_nsga2_pareto_dominance(iter, op_archive, dp_archive, &constraints, prob_pareto, true, ARC_SUM_TAG);
@@ -2502,15 +2435,15 @@ void MOEA::update_archive_nsga(ObservationEnsemble& _op, ParameterEnsemble& _dp)
         dp_archive.keep_rows(dompair.first);
     }
 
-	if (op_archive.shape().first > archive_size)
+	if (op_archive.shape().first > pest_scenario.get_pestpp_options().get_mou_max_archive_size())
 	{
 	    vector<string> keep;
 		ss.str("");
-		ss << "trimming archive size from " << op_archive.shape().first << " to max archive size " << archive_size;
+		ss << "trimming archive size from " << op_archive.shape().first << " to max archive size " << pest_scenario.get_pestpp_options().get_mou_max_archive_size();
 		message(2, ss.str());
 		vector<string> members = op_archive.get_real_names();
 		keep.clear();
-		for (int i = 0; i < archive_size; i++)
+		for (int i = 0; i < pest_scenario.get_pestpp_options().get_mou_max_archive_size(); i++)
 			keep.push_back(members[i]);
 		op_archive.keep_rows(keep);
 		dp_archive.keep_rows(keep);
@@ -2533,7 +2466,7 @@ void MOEA::update_archive_nsga(ObservationEnsemble& _op, ParameterEnsemble& _dp)
  */
 void MOEA::update_archive_spea(ObservationEnsemble& _op, ParameterEnsemble& _dp)
 {
-    int current_archive_size = population_schedule[iter] * 2;
+    int current_archive_size = get_scheduled_population_size(iter) * 2;
 	message(2, "updating archive");
 	stringstream ss;
 	if (op_archive.shape().first != dp_archive.shape().first)
@@ -2575,8 +2508,7 @@ void MOEA::update_archive_spea(ObservationEnsemble& _op, ParameterEnsemble& _dp)
     message(2, ss.str());
     Eigen::MatrixXd other = _op.get_eigen(keep, vector<string>());
     op_archive.append_other_rows(keep, other);
-    other = _dp.get_eigen(keep, vector<string>());
-    dp_archive.append_other_rows(keep, other);
+    dp_archive.append_rows_with_fixed(_dp, keep);
     other.resize(0, 0);
     message(2, "spea fitness calculation for archive of size ", op_archive.shape().first);
     map<string, double> fit = objectives.get_spea2_fitness(iter, op_archive, dp_archive, &constraints, true,
@@ -2608,17 +2540,6 @@ void MOEA::update_archive_spea(ObservationEnsemble& _op, ParameterEnsemble& _dp)
 		save_populations(dp_archive, op_archive, "archive");
 	}
 }
-
-/**
- * @brief Queue resample runs.
- *
- * @param _dp Description.
- */
-void MOEA::queue_resample_runs(ParameterEnsemble& _dp)
-{
-	//insert outer iter scripts
-}
-
 
 /**
  * @brief Queue chance runs.
@@ -2658,7 +2579,96 @@ void MOEA::queue_chance_runs(ParameterEnsemble& _dp)
 		}
 		else if (chancepoints == chancePoints::ALL)
 		{
-			constraints.add_runs(iter, _dp, obs, run_mgr_ptr);
+			//mou_cumulative_stack: the stacks from earlier generations are kept, so members that
+			//dont get a stack of their own can share any stack that has been run so far
+			bool cumulative = pest_scenario.get_pestpp_options().get_mou_cumulative_stack();
+			if (cumulative)
+			{
+				ss.str("");
+				ss << "'mou_cumulative_stack': holding " << constraints.get_stacked_member_names().size() << " stacks from earlier generations";
+				message(1, ss.str());
+			}
+			int num = get_num_chance_points(iter);
+			if ((num > 0) && (num < _dp.shape().first))
+			{
+				//the stack is only run at opt_num_chance_points members of the population being run,
+				//picked to fill the dec var space. everyone else shares those stacks.  these members
+				//are all new, so no stack is run twice
+				vector<string> picked = get_space_filling_members(_dp, num);
+				ss.str("");
+				ss << "'opt_chance_points' = ALL with 'opt_num_chance_points' = " << num << ", running the stack at " << picked.size() << " members:";
+				for (auto& p : picked)
+					ss << " " << p;
+				message(1, ss.str());
+				ParameterEnsemble stack_dp = _dp;
+				stack_dp.keep_rows(picked);
+				stack_dp.transform_ip(ParameterEnsemble::transStatus::NUM);
+				constraints.add_runs(iter, stack_dp, obs, run_mgr_ptr, cumulative);
+			}
+			else
+			{
+				constraints.add_runs(iter, _dp, obs, run_mgr_ptr, cumulative);
+			}
+		}
+		else if (chancepoints == chancePoints::PARETO)
+		{
+			//the stack is only run at up to opt_num_chance_points members, everyone else shares
+			//those stacks.  a member that already has a stack isn't run again
+			//if opt_num_chance_points isn't set, 5 members are used
+			int cap = get_num_chance_points(iter);
+			if (cap < 1)
+				cap = 5;
+			vector<string> picked;
+			ParameterEnsemble stack_dp(&pest_scenario, &rand_gen);
+			if (iter == 0)
+			{
+				//nothing has been run yet so there is nothing to rank: fill the dec var space
+				picked = get_space_filling_members(_dp, cap);
+				stack_dp = _dp;
+			}
+			else
+			{
+				//the stacks of members that have left the population aren't kept, unless
+				//mou_cumulative_stack is on
+				if (pest_scenario.get_pestpp_options().get_mou_cumulative_stack())
+				{
+					ss.str("");
+					ss << "'mou_cumulative_stack': holding " << constraints.get_stacked_member_names().size() << " stacks from earlier generations";
+					message(1, ss.str());
+				}
+				else
+				{
+					vector<string> pnames = dp.get_real_names();
+					constraints.keep_only_member_stacks(set<string>(pnames.begin(), pnames.end()));
+				}
+				picked = get_pareto_chance_members(cap);
+				stack_dp = dp;
+			}
+			ss.str("");
+			ss << "'opt_chance_points' = PARETO, running the stack at " << picked.size() << " members:";
+			for (auto& p : picked)
+				ss << " " << p;
+			message(1, ss.str());
+			if (picked.size() > 0)
+			{
+				stack_dp.keep_rows(picked);
+				stack_dp.transform_ip(ParameterEnsemble::transStatus::NUM);
+				constraints.add_runs(iter, stack_dp, obs, run_mgr_ptr, true);
+				if (iter > 0)
+				{
+					//these members were run in an earlier generation, so record their own
+					//(unshifted) outputs for the sharing
+					vector<string> onames = op_unshifted.get_var_names();
+					Observations sim;
+					Eigen::VectorXd vec;
+					for (auto& p : picked)
+					{
+						vec = op_unshifted.get_real_vector(p);
+						sim.update_without_clear(onames, vec);
+						constraints.set_stack_member_sim(p, sim, obs_obj_names);
+					}
+				}
+			}
 		}
 		 
 		else
@@ -2670,6 +2680,182 @@ void MOEA::queue_chance_runs(ParameterEnsemble& _dp)
 }
 
 /**
+ * @brief read opt_num_chance_points: either a single number, used for every generation, or the
+ * name of a file with two columns, generation and the number of members to run the stack at.
+ */
+void MOEA::initialize_num_chance_points()
+{
+	num_chance_points_schedule.clear();
+	string arg = pest_scenario.get_pestpp_options().get_opt_num_chance_points();
+	if (arg.size() == 0)
+		return;
+	stringstream ss;
+	int gen, num;
+	if (arg.find_first_not_of("+-0123456789") == string::npos)
+	{
+		try
+		{
+			num = stoi(arg);
+		}
+		catch (...)
+		{
+			throw_moea_error("error casting 'opt_num_chance_points' value '" + arg + "' to an integer");
+		}
+		if (num < 0)
+			throw_moea_error("'opt_num_chance_points' can't be negative");
+		num_chance_points_schedule[0] = num;
+		ss << "'opt_num_chance_points' = " << num << " for every generation";
+		message(1, ss.str());
+		return;
+	}
+	ifstream in(arg);
+	if (!in.good())
+		throw_moea_error("error opening 'opt_num_chance_points' file '" + arg + "'");
+	message(1, "reading 'opt_num_chance_points' from file '" + arg + "'");
+	string line;
+	vector<string> tokens;
+	int lcount = 0;
+	while (getline(in, line))
+	{
+		lcount++;
+		tokens.clear();
+		pest_utils::tokenize(pest_utils::strip_cp(line), tokens, "\t ,");
+		if ((tokens.size() == 0) || (tokens[0].substr(0, 1) == "#"))
+			continue;
+		ss.str("");
+		ss << "'opt_num_chance_points' file '" << arg << "' line " << lcount << ": ";
+		if (tokens.size() < 2)
+			throw_moea_error(ss.str() + "needs two entries, generation and number of members");
+		try
+		{
+			gen = stoi(tokens[0]);
+			num = stoi(tokens[1]);
+		}
+		catch (...)
+		{
+			throw_moea_error(ss.str() + "error casting '" + tokens[0] + "' and '" + tokens[1] + "' to integers");
+		}
+		if ((gen < 0) || (num < 0))
+			throw_moea_error(ss.str() + "generation and number of members can't be negative");
+		num_chance_points_schedule[gen] = num;
+	}
+	in.close();
+	if (num_chance_points_schedule.size() == 0)
+		throw_moea_error("no entries found in 'opt_num_chance_points' file '" + arg + "'");
+	ss.str("");
+	ss << "'opt_num_chance_points' (generation:number of members, a generation that isn't listed uses the last one listed before it):";
+	for (auto& item : num_chance_points_schedule)
+		ss << " " << item.first << ":" << item.second;
+	message(1, ss.str());
+}
+
+/**
+ * @brief the number of members to run the stack at in a generation: the opt_num_chance_points
+ * entry for the last listed generation at or before this one. 0 means it isn't set.
+ */
+int MOEA::get_num_chance_points(int gen)
+{
+	int num = 0;
+	for (auto& item : num_chance_points_schedule)
+	{
+		if (item.first > gen)
+			break;
+		num = item.second;
+	}
+	return num;
+}
+
+/**
+ * @brief pick members that fill the dec var space, for the first stack evaluation with
+ * opt_chance_points = pareto.
+ *
+ * the first pick is the member nearest the mean of the population. each later pick is the member
+ * farthest from the ones already picked. distance is in numeric dec var space with each dec var
+ * scaled by its bound range, and the risk dec var is left out - the same as the stack sharing.
+ */
+vector<string> MOEA::get_space_filling_members(ParameterEnsemble& _dp, int num_members)
+{
+	vector<string> rnames = _dp.get_real_names();
+	int nreal = rnames.size();
+	num_members = min(max(num_members, 1), nreal);
+	vector<string> dvnames = dv_names;
+	vector<string>::iterator rit = find(dvnames.begin(), dvnames.end(), RISK_NAME);
+	if (rit != dvnames.end())
+		dvnames.erase(rit);
+	ParameterEnsemble pe_num(_dp);
+	pe_num.transform_ip(ParameterEnsemble::transStatus::NUM);
+	Eigen::MatrixXd mat = pe_num.get_eigen(rnames, dvnames);
+	ParameterInfo pinfo = pest_scenario.get_ctl_parameter_info();
+	vector<string> all_par_names = pest_scenario.get_ctl_ordered_par_names();
+	Parameters lbnd = pinfo.get_low_bnd(all_par_names);
+	Parameters ubnd = pinfo.get_up_bnd(all_par_names);
+	pest_scenario.get_base_par_tran_seq().ctl2numeric_ip(lbnd);
+	pest_scenario.get_base_par_tran_seq().ctl2numeric_ip(ubnd);
+	for (int k = 0; k < dvnames.size(); k++)
+	{
+		double r = abs(ubnd.get_rec(dvnames[k]) - lbnd.get_rec(dvnames[k]));
+		if (r > 0.0)
+			mat.col(k) /= r;
+		else
+			mat.col(k).setZero();
+	}
+	Eigen::RowVectorXd mean = mat.colwise().mean();
+	vector<double> min_dist(nreal);
+	int idx = 0;
+	for (int i = 0; i < nreal; i++)
+	{
+		min_dist[i] = (mat.row(i) - mean).squaredNorm();
+		if (min_dist[i] < min_dist[idx])
+			idx = i;
+	}
+	vector<int> picked_idx;
+	picked_idx.push_back(idx);
+	for (int i = 0; i < nreal; i++)
+		min_dist[i] = (mat.row(i) - mat.row(idx)).squaredNorm();
+	while (picked_idx.size() < num_members)
+	{
+		idx = 0;
+		for (int i = 0; i < nreal; i++)
+			if (min_dist[i] > min_dist[idx])
+				idx = i;
+		picked_idx.push_back(idx);
+		for (int i = 0; i < nreal; i++)
+			min_dist[i] = min(min_dist[i], (mat.row(i) - mat.row(idx)).squaredNorm());
+	}
+	vector<string> picked;
+	for (auto i : picked_idx)
+		picked.push_back(rnames[i]);
+	return picked;
+}
+
+/**
+ * @brief pick the members of the current population that get a stack, for opt_chance_points =
+ * pareto after the first generation.
+ *
+ * members are taken in the order of the pareto sort (feasible and nondominated first, most
+ * isolated first within a front, so the ends of the front come first), skipping members that
+ * already have a stack, until there are num_members of them.
+ */
+vector<string> MOEA::get_pareto_chance_members(int num_members)
+{
+	num_members = max(num_members, 1);
+	vector<string> stacked = constraints.get_stacked_member_names();
+	set<string> sstacked(stacked.begin(), stacked.end());
+	DomPair dompair = objectives.get_nsga2_pareto_dominance(-999, op, dp, &constraints, prob_pareto, false);
+	vector<string> ordered = dompair.first;
+	ordered.insert(ordered.end(), dompair.second.begin(), dompair.second.end());
+	vector<string> picked;
+	for (auto& name : ordered)
+	{
+		if (picked.size() >= num_members)
+			break;
+		if (sstacked.find(name) == sstacked.end())
+			picked.push_back(name);
+	}
+	return picked;
+}
+
+/**
  * @brief Run population.
  *
  * @param _dp Description.
@@ -2678,23 +2864,25 @@ void MOEA::queue_chance_runs(ParameterEnsemble& _dp)
  *
  * @return Description.
  */
-vector<int> MOEA::run_population(ParameterEnsemble& _dp, ObservationEnsemble& _op, bool allow_chance)
+/**
+ * @brief Queue a population (plus any chance runs) with the run manager.
+ *
+ * First half of run_population(). Paired with process_population(); a caller that wants to
+ * watch or cancel runs mid-generation drives the run manager itself in between.
+ */
+map<string, int> MOEA::queue_population(ParameterEnsemble& _dp, bool allow_chance)
 {
 	run_mgr_ptr->reinitialize();
 	//queue up any chance related runs
 	if (allow_chance)
 		queue_chance_runs(_dp);
 
-	//queue up outer iter runs
-	/*if (iter % pest_scenario.get_pestpp_options().get_mou_resample_every() == 0)
-		queue_resample_runs(_dp);*/
-
 	message(1, "running population of size ", _dp.shape().first);
 	stringstream ss;
 	ss << "queuing " << _dp.shape().first << " runs";
 	performance_log->log_event(ss.str());
 	//run_mgr_ptr->reinitialize();
-	map<int, int> real_run_ids;
+	map<string, int> real_run_ids;
 	try
 	{
 		real_run_ids = _dp.add_runs(run_mgr_ptr);
@@ -2709,28 +2897,88 @@ vector<int> MOEA::run_population(ParameterEnsemble& _dp, ObservationEnsemble& _o
 	{
 		throw_moea_error(string("run_ensemble() error queueing runs"));
 	}
-	performance_log->log_event("making runs");
-	try
+	return real_run_ids;
+}
+
+/**
+ * @brief Collect a queued population's runs into _op, returning the failed indices.
+ */
+
+vector<string> MOEA::get_violating_members(ObservationEnsemble& _op)
+{
+	vector<string> out;
+	if (violation_obs.size() == 0)
+		return out;
+	vector<string> vnames = _op.get_var_names();
+	vector<string> rnames = _op.get_real_names();
+	Eigen::MatrixXd m = *_op.get_eigen_ptr();
+	for (int i = 0; i < (int)rnames.size(); i++)
 	{
-		run_mgr_ptr->run();
+		Observations sim;
+		for (int j = 0; j < (int)vnames.size(); j++)
+			sim.insert(vnames[j], m(i, j));
+		// empty valid-name set: every value in a processed run is real. The same call judges a
+		// PARTIAL read during preemption by passing the names actually read.
+		if (viol_detector.is_violating(sim, set<string>(), violation_obs))
+			out.push_back(rnames[i]);
 	}
-	catch (const exception& e)
+	return out;
+}
+
+void MOEA::drop_violating_members(ParameterEnsemble& _dp, ObservationEnsemble& _op)
+{
+	if (violation_obs.size() == 0)
+		return;
+	vector<string> viol = get_violating_members(_op);
+	if (viol.size() == 0)
+		return;
+	stringstream ss;
+	// 'base' is spared, exactly as EnsembleMethod::drop_bad_reals() spares it: it is the
+	// control-file member and dropping it would remove the run the user asked for
+	vector<string> drop;
+	for (auto& v : viol)
 	{
-		stringstream ss;
-		ss << "error running ensemble: " << e.what();
+		if (v == BASE_REAL_NAME)
+			message(2, "not dropping 'base' even though it meets 'drop_violations' conditions");
+		else
+			drop.push_back(v);
+	}
+	if (drop.size() == 0)
+		return;
+	// A HARD drop, like ies/da: the members go, and if that leaves too small a population the
+	// run stops. Declining to drop would be worse in two ways - it silently carries on with
+	// members the user declared worthless, and it makes mid-run preemption unsound, because a
+	// cancelled run can never be un-cancelled to restore a population the floor would have
+	// saved. Same rule everywhere means screening can only change wall-clock, never results.
+	ss.str("");
+	ss << drop.size() << " members meet 'drop_violations' conditions and are being dropped";
+	message(1, ss.str());
+	_dp.drop_rows(drop);
+	_op.drop_rows(drop);
+
+	if (_op.shape().first < error_min_members)
+	{
+		ss.str("");
+		ss << "population size " << _op.shape().first << " after dropping "
+		   << drop.size() << " 'drop_violations' members is below the minimum of "
+		   << error_min_members << " - check the nominated observations and their inequality "
+		   << "groups";
+		message(0, ss.str());
 		throw_moea_error(ss.str());
 	}
-	catch (...)
-	{
-		throw_moea_error(string("error running ensemble"));
-	}
+}
 
+vector<int> MOEA::process_population(ParameterEnsemble& _dp, ObservationEnsemble& _op, bool allow_chance, map<string, int>& real_run_ids)
+{
+	stringstream ss;
 	performance_log->log_event("processing runs");
 	
 	vector<int> failed_real_indices;
+	vector<int> abandoned_real_indices;
 	try
 	{
-		failed_real_indices = _op.update_from_runs(real_run_ids, run_mgr_ptr);
+		failed_real_indices = _op.update_from_runs(real_run_ids, run_mgr_ptr,
+			_dp.get_real_names(), &abandoned_real_indices);
 	}
 	catch (const exception& e)
 	{
@@ -2748,22 +2996,51 @@ vector<int> MOEA::run_population(ParameterEnsemble& _dp, ObservationEnsemble& _o
 
 	if (failed_real_indices.size() > 0)
 	{
-		stringstream ss;
+		// Abandoned and failed are both dropped and are reported SEPARATELY. A member the
+		// screener gave up on did what it was asked to; calling it a failure sends whoever
+		// reads this hunting a model problem that does not exist.
+		set<int> abandoned(abandoned_real_indices.begin(), abandoned_real_indices.end());
 		vector<string> par_real_names = _dp.get_real_names();
 		vector<string> obs_real_names = _op.get_real_names();
-		ss << "the following par:obs realization runs failed: ";
+		stringstream fss, ass;
+		int n_failed = 0;
 		for (auto& i : failed_real_indices)
 		{
-			ss << par_real_names[i] << ":" << obs_real_names[i] << ',';
+			if (abandoned.find(i) != abandoned.end())
+				ass << par_real_names[i] << ":" << obs_real_names[i] << ',';
+			else
+			{
+				fss << par_real_names[i] << ":" << obs_real_names[i] << ',';
+				n_failed++;
+			}
 		}
-		performance_log->log_event(ss.str());
-		message(1, "failed realizations: ", failed_real_indices.size());
-		string s = ss.str();
-		message(1, s);
-		performance_log->log_event("dropping failed realizations");
+		if (n_failed > 0)
+		{
+			stringstream ss;
+			ss << "the following par:obs realization runs failed: " << fss.str();
+			performance_log->log_event(ss.str());
+			message(1, "failed realizations: ", n_failed);
+			string s = ss.str();
+			message(1, s);
+		}
+		if (abandoned.size() > 0)
+		{
+			stringstream ss;
+			ss << "the following " << abandoned.size() << " par:obs realization runs were "
+			   << "abandoned mid-run for violating a nominated observation - these are NOT "
+			   << "model failures: " << ass.str();
+			performance_log->log_event(ss.str());
+			string s = ss.str();
+			message(1, s);
+		}
+		performance_log->log_event("dropping failed and abandoned realizations");
 		_dp.drop_rows(failed_real_indices);
 		_op.drop_rows(failed_real_indices);
 	}
+
+	// beside the failed-run drop, so every population evaluation is covered - the initial one
+	// and each generation - rather than only the generation path
+	drop_violating_members(_dp, _op);
 
 	//do this here in case something is wrong, we know sooner than later
 	if (allow_chance)
@@ -2772,6 +3049,30 @@ vector<int> MOEA::run_population(ParameterEnsemble& _dp, ObservationEnsemble& _o
 		constraints.update_chance_offsets();
 	}
 	return failed_real_indices;
+}
+
+/**
+ * @brief Queue, run and process a population - the in-tree composition.
+ */
+vector<int> MOEA::run_population(ParameterEnsemble& _dp, ObservationEnsemble& _op, bool allow_chance)
+{
+	map<string, int> real_run_ids = queue_population(_dp, allow_chance);
+	performance_log->log_event("making runs");
+	try
+	{
+		drive_run_batch(run_mgr_ptr);
+	}
+	catch (const exception& e)
+	{
+		stringstream ss;
+		ss << "error running population: " << e.what();
+		throw_moea_error(ss.str());
+	}
+	catch (...)
+	{
+		throw_moea_error(string("error running ensemble"));
+	}
+	return process_population(_dp, _op, allow_chance, real_run_ids);
 }
 
 /**
@@ -2785,10 +3086,10 @@ vector<int> MOEA::run_population(ParameterEnsemble& _dp, ObservationEnsemble& _o
  */
 ObservationEnsemble MOEA::get_chance_shifted_op(ParameterEnsemble& _dp, ObservationEnsemble& _op, string& opt_member)
 {
-	if (risk_obj)
-		return constraints.get_chance_shifted_constraints(_dp, _op, iter, RISK_NAME, opt_member);
+	if (get_risk_obj())
+		return constraints.get_chance_shifted_constraints(_dp, _op, iter, RISK_NAME, opt_member, obs_obj_names);
 	else
-		return constraints.get_chance_shifted_constraints(_dp, _op, iter, string(), opt_member);
+		return constraints.get_chance_shifted_constraints(_dp, _op, iter, string(), opt_member, obs_obj_names);
 }
 
 /**
@@ -2796,14 +3097,194 @@ ObservationEnsemble MOEA::get_chance_shifted_op(ParameterEnsemble& _dp, Observat
  */
 void MOEA::finalize()
 {
+	archive_stack_eval();
+}
 
+/**
+ * @brief mou_archive_stack_eval: after the last generation, run the stack at every archive member
+ * that doesn't have one already, shift every archive member with its own stack and re-sort the
+ * archive.  members that are no longer feasible or nondominated drop out.
+ */
+void MOEA::archive_stack_eval()
+{
+	if (!pest_scenario.get_pestpp_options().get_mou_archive_stack_eval())
+		return;
+	stringstream ss;
+	if ((!constraints.get_use_chance()) || (constraints.get_use_fosm()))
+	{
+		message(1, "'mou_archive_stack_eval' needs stack-based chance constraints, skipping");
+		return;
+	}
+	if (dp_archive.shape().first == 0)
+	{
+		message(1, "'mou_archive_stack_eval': the archive is empty, skipping");
+		return;
+	}
+	vector<string> anames = dp_archive.get_real_names();
+	//only the stacks of archive members are of use now, and a stack that has been run isn't run again
+	constraints.keep_only_member_stacks(set<string>(anames.begin(), anames.end()));
+	vector<string> stacked = constraints.get_stacked_member_names();
+	set<string> sstacked(stacked.begin(), stacked.end());
+	vector<string> need;
+	for (auto& name : anames)
+		if (sstacked.find(name) == sstacked.end())
+			need.push_back(name);
+	ss.str("");
+	ss << "'mou_archive_stack_eval': archive has " << anames.size() << " members, " << stacked.size()
+		<< " already have a stack, running the stack at the other " << need.size();
+	message(0, ss.str());
+
+	run_mgr_ptr->reinitialize();
+	Observations obs = pest_scenario.get_ctl_observations();
+	if (need.size() > 0)
+	{
+		ParameterEnsemble stack_dp = dp_archive;
+		stack_dp.keep_rows(need);
+		stack_dp.transform_ip(ParameterEnsemble::transStatus::NUM);
+		constraints.add_runs(iter, stack_dp, obs, run_mgr_ptr, true);
+	}
+	//the archive members' own runs are made again: the archive only holds shifted values
+	ParameterEnsemble adp = dp_archive;
+	ObservationEnsemble aop(&pest_scenario, &rand_gen);
+	aop.reserve(adp.get_real_names(), op_archive.get_var_names());
+	map<string, int> real_run_ids;
+	try
+	{
+		real_run_ids = adp.add_runs(run_mgr_ptr);
+		drive_run_batch(run_mgr_ptr);
+	}
+	catch (const exception& e)
+	{
+		ss.str("");
+		ss << "'mou_archive_stack_eval' error running the archive: " << e.what();
+		throw_moea_error(ss.str());
+	}
+	vector<int> failed = aop.update_from_runs(real_run_ids, run_mgr_ptr, adp.get_real_names());
+	if (failed.size() > 0)
+	{
+		message(1, "'mou_archive_stack_eval': dropping failed archive members: ", (int)failed.size());
+		adp.drop_rows(failed);
+		aop.drop_rows(failed);
+	}
+	if (need.size() > 0)
+	{
+		constraints.process_runs(run_mgr_ptr, iter);
+		constraints.update_chance_offsets();
+	}
+	//a member whose stack didnt survive (too few stack runs came back) cant be checked
+	stacked = constraints.get_stacked_member_names();
+	sstacked = set<string>(stacked.begin(), stacked.end());
+	vector<string> keep;
+	for (auto& name : adp.get_real_names())
+		if (sstacked.find(name) != sstacked.end())
+			keep.push_back(name);
+	if (keep.size() < adp.shape().first)
+	{
+		message(1, "'mou_archive_stack_eval': dropping archive members without a usable stack: ", (int)(adp.shape().first - keep.size()));
+		adp.keep_rows(keep);
+		aop.keep_rows(keep);
+	}
+	if (adp.shape().first == 0)
+	{
+		message(0, "'mou_archive_stack_eval': no archive members could be checked, the archive is left as it was");
+		return;
+	}
+	string opt_member;
+	ObservationEnsemble aop_shifted = get_chance_shifted_op(adp, aop, opt_member);
+	int nbefore = anames.size();
+	DomPair dompair = objectives.get_nsga2_pareto_dominance(iter, aop_shifted, adp, &constraints, prob_pareto, true, ARC_SUM_TAG);
+	adp.keep_rows(dompair.first);
+	aop_shifted.keep_rows(dompair.first);
+	dp_archive = adp;
+	op_archive = aop_shifted;
+	ss.str("");
+	ss << "'mou_archive_stack_eval': " << dp_archive.shape().first << " of " << nbefore
+		<< " archive members remain after each was shifted with its own stack";
+	message(0, ss.str());
+	objectives.get_nsga2_pareto_dominance(iter, op_archive, dp_archive, &constraints, prob_pareto, true, ARC_TRIM_SUM_TAG);
+	dp_archive.reset_org_real_names();
+	op_archive.reset_org_real_names();
+	save_populations(dp_archive, op_archive, "archive", true);
 }
 
 /**
  * @brief Initialize.
  */
-void MOEA::initialize()
+/**
+ * @brief First half of initialize(): everything up to the initial population evaluation.
+ *
+ * Returns how many runs the caller must service, or 0 when the population needs no evaluating
+ * (a restart file supplied the results). Paired with initialize_finish(); the caller drives the
+ * run manager in between, which is the only point at which the drawn initial population can be
+ * REPLACED with one of the caller's own.
+ *
+ * Splitting here rather than anywhere else because this is the single batch that decides what
+ * the search starts from. The other two evaluations in this function - the control-file values
+ * and the mean values - are one-off diagnostics on noptmax<=0 paths and stay atomic.
+ */
+int MOEA::initialize_prepare()
 {
+	//robust optimization and chance constraints are neighbouring approaches to optimization
+	//under uncertainty, and they consume the same stack - but they are not composable. A
+	//robust run pairs each member with ONE realization and shifts nothing; a chance run
+	//evaluates against the whole stack and shifts by a risk quantile. Asking for both leaves
+	//opt_risk silently ignored, which is the trap retiring sqp_risk removed.
+	use_robust = pest_scenario.get_pestpp_options().get_opt_use_robust();
+	if (use_robust && (pest_scenario.get_pestpp_options().get_opt_risk() != 0.5))
+		throw_moea_error("++opt_use_robust and ++opt_risk are mutually exclusive: robust "
+			"optimization evaluates each member against its own paired parameter realization "
+			"and does no risk shifting, so opt_risk would have no effect. Use one or the "
+			"other - opt_risk for chance constraints, opt_use_robust for robust optimization.");
+
+	// same nomination the ies/da tools use - a 'drop_violations' column in the external
+	// observation file - read straight from the scenario so it cannot depend on the
+	// construction order of anything else
+	violation_obs = ViolationDetector::read_nominated(pest_scenario);
+	viol_detector = ViolationDetector(&pest_scenario);
+	string partial_warn = ViolationDetector::check_partial_obs_config(pest_scenario);
+	if (partial_warn.size() > 0)
+		message(0, partial_warn);
+
+    // Two independent things. The interval says how often to ASK agents what they have so far,
+    // and stands on its own: partial results are what the rmr reports as progress and what the
+    // api hands back, with or without anything to judge them against. The screener is the
+    // judging half, and only exists when 'drop_violations' observations were nominated - it is
+    // the same violation test the process-time drop uses, so a run abandoned mid-flight is one
+    // that would have been dropped on arrival anyway.
+    double _poll_min = pest_scenario.get_pestpp_options().get_request_partial_obs_interval();
+    if (_poll_min > 0.0)
+    {
+        run_mgr_ptr->set_partial_request_interval(_poll_min * 60.0);
+        stringstream _pss;
+        _pss << "asking agents for partial results every " << _poll_min << " minute(s)";
+        if (violation_obs.size() == 0)
+            _pss << " (reporting only - no 'drop_violations' observations are nominated, so "
+                 << "no run will be abandoned)";
+        message(1, _pss.str());
+    }
+    if (violation_obs.size() > 0)
+    {
+        run_mgr_ptr->set_run_screener(
+            [this](int run_id, Observations& sim, const set<string>& valid) -> RunVerdict
+            {
+                return viol_detector.is_violating(sim, valid, violation_obs)
+                    ? RunVerdict::ABANDON : RunVerdict::KEEP;
+            });
+        message(1, "runs that already violate a nominated observation will be abandoned");
+    }
+
+	if (violation_obs.size() > 0)
+	{
+		stringstream vss;
+		vss << violation_obs.size() << " 'drop_violations' observations detected, see rec file "
+		    << "for listing";
+		message(1, vss.str());
+		ofstream& vf_rec = file_manager.rec_ofstream();
+		vf_rec << endl << "The following observations are being used as 'drop_violations' "
+		       << "constraints:" << endl;
+		for (auto& o : violation_obs)
+			vf_rec << o << endl;
+	}
 	stringstream ss;
 	ofstream& frec = file_manager.rec_ofstream();
 	message(0, "initializing MOEA process");
@@ -2819,6 +3300,17 @@ void MOEA::initialize()
 	member_count = 0;
 
 	warn_min_members = 20;
+	// 4 is fine. It was briefly raised to 5 on the theory that the generators could not make
+	// progress at exactly 4 - a population of 4 hung pestpp-mou on CI for 82 minutes. The hang
+	// was real but the diagnosis was not: it was selection() failing to terminate, because its
+	// retry `continue`s jumped over the tries++ that was supposed to bound them, and because
+	// tournament mating can only ever supply n-1 distinct members. Both are fixed in
+	// selection(), and a population of 4 now runs to completion.
+	//
+	// The measurement that suggested otherwise was taken against a stale binary - `make
+	// pestpp-mou` builds and links but does not run local_install, so bin/ still held the
+	// previous day's executable. Raising this threshold cost henry_test, which legitimately
+	// collapses to 4 members and was then refused outright.
 	error_min_members = 4;
 
 	initialize_population_schedule();
@@ -2826,45 +3318,37 @@ void MOEA::initialize()
 	//set some defaults
 	PestppOptions* ppo = pest_scenario.get_pestpp_options_ptr();
 
+	// get_envtype() validates the option; only the prob_pareto side-effects on `objectives`
+	// and the init messages live here
 	string env = ppo->get_mou_env_selector();
+	get_envtype();
 	if (env == "NSGA")
 	{
-		envtype = MouEnvType::NSGA;
 		prob_pareto = false;
 		objectives.set_prob_pareto(prob_pareto);
 		message(1, "using 'nsga2' env selector");
 	}
 	else if (env == "NSGA_PPD")
 	{
-		envtype = MouEnvType::NSGA;
 		prob_pareto = true;
 		objectives.set_ppd_beta();
 		objectives.set_prob_pareto(prob_pareto);
 		message(1, "using 'nsga2_ppd' env selector");
 	}
-	else if (env == "SPEA")
+	else
 	{
-		envtype = MouEnvType::SPEA;
+		// objectives has to be told too, the same as for nsga - otherwise its flag is never set
+		prob_pareto = false;
+		objectives.set_prob_pareto(prob_pareto);
 		message(1, "using 'spea2' env selector");
 	}
-	else
-		throw_moea_error("'mou_env_selector' type not recognized: " + env + ", should be 'NSGA' or 'SPEA'");
 
-	string mate = ppo->get_mou_mating_selector();
-	if (mate == "RANDOM")
-	{
-		mattype = MouMateType::RANDOM;
+	if (get_mattype() == MouMateType::RANDOM)
 		message(1, "using random mating pool selector");
-	}	
-	else if (mate == "TOURNAMENT")
-	{
-		mattype = MouMateType::TOURNAMENT;
-		message(1, "using binary tournament mating pool selector");
-	}
 	else
-		throw_moea_error("'mou_mating_selector' type not recognized: " + mate + ", should be 'RANDOM' or 'TOURNAMENT'");
+		message(1, "using binary tournament mating pool selector");
 
-	save_every = ppo->get_mou_save_population_every();
+	int save_every = ppo->get_mou_save_population_every();   // local, just for the init message
 	if (save_every <= 0)
 	{
 		message(1, "'mou_save_population_every' less than/equal to zero, not saving generation-specific populations (and archives)");
@@ -2961,7 +3445,11 @@ void MOEA::initialize()
 	{
 		//evaluate the chance constraints at every individual, very costly, but most robust
 		chancepoints = chancePoints::ALL;
-		message(1, "'opt_chance_points' = ALL, evaluating chance at all population members");
+		initialize_num_chance_points();
+		if (num_chance_points_schedule.size() > 0)
+			message(1, "'opt_chance_points' = ALL, evaluating chance at the number of population members in 'opt_num_chance_points'");
+		else
+			message(1, "'opt_chance_points' = ALL, evaluating chance at all population members");
 	}
 	
 	else if (chance_points == "SINGLE")
@@ -2970,11 +3458,23 @@ void MOEA::initialize()
 		//much cheaper, but assumes linear coupling
 		chancepoints = chancePoints::SINGLE;
 		message(1, "'opt_chance_points' = SINGLE, evaluating chance at representative point");
+		if (ppo->get_mou_cumulative_stack())
+			message(1, "'mou_cumulative_stack' is not used with 'opt_chance_points' = SINGLE, ignoring");
+	}
+	else if (chance_points == "PARETO")
+	{
+		//evaluate the chance constraints at a few members along the pareto front, everyone else shares
+		chancepoints = chancePoints::PARETO;
+		initialize_num_chance_points();
+		if (num_chance_points_schedule.size() > 0)
+			message(1, "'opt_chance_points' = PARETO, evaluating chance at up to the number of population members in 'opt_num_chance_points'");
+		else
+			message(1, "'opt_chance_points' = PARETO, evaluating chance at up to 5 population members");
 	}
 	else
 	{
 		ss.str("");
-		ss << "unrecognized 'opt_chance_points' value :" << chance_points << ", should be 'all' or 'single'";
+		ss << "unrecognized 'opt_chance_points' value :" << chance_points << ", should be 'all', 'single' or 'pareto'";
 		throw_moea_error(ss.str());
 	}
 
@@ -2985,6 +3485,56 @@ void MOEA::initialize()
 	map<string, string> obj_sense_map;
 	vector<string> onames = pest_scenario.get_ctl_ordered_nz_obs_names();
 	vector<string> passed_obj_names = ppo->get_mou_objectives();
+
+	//for PPD, find the standard deviation observation of an obs objective: <obj>_SD, or the
+	//obs named in the objective's link_to column.  it has to be zero weighted - it is an
+	//output that describes the objective, not something to fit or a constraint/objective
+	vector<string> all_onames = pest_scenario.get_ctl_ordered_obs_names();
+	set<string> all_oset(all_onames.begin(), all_onames.end());
+	map<string, string> obslink = pest_scenario.get_ext_file_string_map("observation data external", "link_to");
+	auto add_ppd_sd_obs = [&](const string& obj_name, vector<string>& sd_names)
+	{
+		string sdobs = obj_name + "_SD";
+		if (all_oset.find(sdobs) == all_oset.end())
+		{
+			bool found = false;
+			if (auto link_it = obslink.find(obj_name); link_it != obslink.end())
+			{
+				sdobs = link_it->second;
+				found = all_oset.find(sdobs) != all_oset.end();
+			}
+			if (!found)
+			{
+				ss.str("");
+				ss << "PPD is active but objective '" << obj_name
+					<< "' needs the corresponding standard deviation observation: '" << sdobs << "'";
+				throw_moea_error(ss.str());
+			}
+		}
+		if (pest_scenario.get_observation_info_ptr()->get_weight(sdobs) != 0.0)
+		{
+			ss.str("");
+			ss << "PPD standard deviation observation '" << sdobs << "' for objective '" << obj_name
+				<< "' has a nonzero weight - standard deviation observations must have zero weight";
+			throw_moea_error(ss.str());
+		}
+		if (ppd_obj_to_sd.find(obj_name) != ppd_obj_to_sd.end())
+		{
+			ss.str("");
+			ss << "objective '" << obj_name << "' already in ppd_obj_to_sd map";
+			throw_moea_error(ss.str());
+		}
+		message(1, "found PPD standard deviation observation: '" + sdobs + "' for objective: '" + obj_name + "'");
+		sd_names.push_back(sdobs);
+		ppd_obj_to_sd[obj_name] = sdobs;
+	};
+	//prior info objectives have no uncertainty, so no sd observation is needed: the dominance
+	//sort takes their sd as zero (see get_obj_sd())
+	auto report_ppd_pi_obj = [&](const string& obj_name)
+	{
+		message(1, "PPD: prior information objective '" + obj_name + "' has no uncertainty, its standard deviation is taken as zero");
+	};
+
 	if (passed_obj_names.size() == 0)
 	{
 		for (auto oname : onames)
@@ -3026,6 +3576,14 @@ void MOEA::initialize()
 		}
 
 		message(1, "'mou_objectives' not passed, using all nonzero weighted obs and prior info eqs that use the proper obs group naming convention");
+		//the sd observations are zero weighted, so they are never picked up as objectives above
+		if (prob_pareto)
+		{
+			for (auto& oname : obs_obj_names)
+				add_ppd_sd_obs(oname, obs_obj_sd_names);
+			for (auto& oname : pi_obj_names)
+				report_ppd_pi_obj(oname);
+		}
 	}
 	else
 	{
@@ -3034,10 +3592,22 @@ void MOEA::initialize()
 		onames = pest_scenario.get_ctl_ordered_pi_names();
 		set<string> pinames(onames.begin(), onames.end());
 		onames.clear();
-		vector<string> missing,keep_obs, keep_pi,err_sense,keep_obs_sd, keep_pi_sd;
-        map<string,string> obslink = pest_scenario.get_ext_file_string_map("observation data external","link_to");
+		vector<string> missing,keep_obs, keep_pi,err_sense,keep_obs_sd, keep_pi_sd, zero_obs, zero_pi;
 		for (auto obj_name : passed_obj_names)
 		{
+			//a zero weighted obs or prior info eq can't be an objective (when mou_objectives is
+			//not passed, zero weighted ones are skipped).  oset only holds the nonzero weighted obs
+			if ((oset.find(obj_name) == oset.end()) && (all_oset.find(obj_name) != all_oset.end()))
+			{
+				zero_obs.push_back(obj_name);
+				continue;
+			}
+			if ((oset.find(obj_name) == oset.end()) && (pinames.find(obj_name) != pinames.end()) &&
+				(pest_scenario.get_prior_info().get_pi_rec(obj_name).get_weight() == 0.0))
+			{
+				zero_pi.push_back(obj_name);
+				continue;
+			}
 			if ((oset.find(obj_name) == oset.end()) && (pinames.find(obj_name) == pinames.end()))
 				missing.push_back(obj_name);
 			else if (oset.find(obj_name) != oset.end())
@@ -3062,38 +3632,7 @@ void MOEA::initialize()
 					obs_obj_names.push_back(obj_name);
 				}
 				if (prob_pareto)
-                {
-                    string sdobs = obj_name + "_SD";
-                    bool found = true;
-                    if (oset.find(sdobs) == oset.end())
-                    {
-                        found = false;
-                        if (obslink.find(obj_name) != obslink.end())
-                        {
-                            sdobs = obslink.at(obj_name);
-                            if (oset.find(sdobs) != oset.end())
-                            {
-                                found = true;
-                            }
-                        }
-                        if (!found) {
-                            ss.str("");
-                            ss << "PPD is active but objective '" << obj_name
-                               << "' needs the corresponding standard deviation observation: '" << sdobs << "'";
-                            throw_moea_error(ss.str());
-                        }
-                    }
-                    message(1,"found PPD standard deviation observation: '"+sdobs+"' for objective: '"+obj_name+"'");
-
-                    keep_obs_sd.push_back(sdobs);
-                    if (ppd_obj_to_sd.find(obj_name) != ppd_obj_to_sd.end())
-                    {
-                        ss.str("");
-                        ss << "objective '" << obj_name << "' already in ppd_obj_to_sd map";
-                        throw_moea_error(ss.str());
-                    }
-                    ppd_obj_to_sd[obj_name] = sdobs;
-                }
+					add_ppd_sd_obs(obj_name, keep_obs_sd);
 			}
 			//else if (oset.find(obj_name+"_sd") != oset.end()) //find the corresponding sd observations
 			//{
@@ -3121,10 +3660,24 @@ void MOEA::initialize()
 					pi_obj_names.push_back(obj_name);
 				}
 				if (prob_pareto)
-                {
-                    keep_pi_sd.push_back(obj_name + "_SD");
-                }
+					report_ppd_pi_obj(obj_name);
 			}
+		}
+		if (zero_obs.size() > 0)
+		{
+			ss.str("");
+			ss << "the following 'mou_objectives' are zero weighted observations, which can't be objectives: ";
+			for (auto& z : zero_obs)
+				ss << z << ",";
+			throw_moea_error(ss.str());
+		}
+		if (zero_pi.size() > 0)
+		{
+			ss.str("");
+			ss << "the following 'mou_objectives' are zero weighted prior information equations, which can't be objectives: ";
+			for (auto& z : zero_pi)
+				ss << z << ",";
+			throw_moea_error(ss.str());
 		}
 		if (err_sense.size() > 0)
 		{
@@ -3155,6 +3708,12 @@ void MOEA::initialize()
 		pi_obj_names = keep_pi;
 		pi_obj_sd_names = keep_pi_sd;
 	}
+	
+	if (obj_names.size() == 0)
+	{
+		obj_names = obs_obj_names;
+		obj_names.insert(obj_names.end(), pi_obj_names.begin(), pi_obj_names.end());
+	}
 
 	ss.str("");
 	ss << "...using the following observations as objectives: " << endl;
@@ -3165,8 +3724,6 @@ void MOEA::initialize()
 	file_manager.rec_ofstream() << ss.str();
 	cout << ss.str();
 
-	risk_obj = pest_scenario.get_pestpp_options().get_mou_risk_obj();
-	
 	if (pi_obj_names.size() > 0)
 	{
 		ss.str("");
@@ -3180,7 +3737,7 @@ void MOEA::initialize()
 
 	}
 	
-	if (risk_obj)
+	if (get_risk_obj())
 	{
 		set<string> snames(act_par_names.begin(), act_par_names.end());
 		if (snames.find(RISK_NAME) == snames.end())
@@ -3201,6 +3758,9 @@ void MOEA::initialize()
 			pi_ptr->AddRecord(pest_utils::upper_cp(ss.str()));
 			message(1, "added prior information objective for '" + RISK_NAME + "': ", ss.str());
 			pi_obj_names.push_back(RISK_NAME);
+			obj_names.push_back(RISK_NAME);
+			if (prob_pareto)
+				report_ppd_pi_obj(RISK_NAME);
 			obj_dir_mult[RISK_NAME] = -1;
 		}
 		ss.str("");
@@ -3257,7 +3817,7 @@ void MOEA::initialize()
 		message(0, "'noptmax'=0, running control file parameter values and quitting");
 
 		Parameters pars = pest_scenario.get_ctl_parameters();
-		ParamTransformSeq pts = pest_scenario.get_base_par_tran_seq();
+		const ParamTransformSeq& pts = pest_scenario.get_base_par_tran_seq();
 		pts.ctl2numeric_ip(pars);
 		ParameterEnsemble _pe(&pest_scenario, &rand_gen);
 		_pe.reserve(vector<string>(), pest_scenario.get_ctl_ordered_adj_par_names());
@@ -3312,47 +3872,27 @@ void MOEA::initialize()
 		pars.update(names, eigenvec_2_stlvec(_pe.get_real_vector(BASE_REAL_NAME)));
 		
 		constraints.mou_report(0, pars, obs, obs_obj_names, pi_obj_names, false);
-		return;
+		return 0;
 	}
 	
-	string mou_generator = pest_utils::upper_cp(pest_scenario.get_pestpp_options().get_mou_generator());
-	vector<string> tokens;
 	int pop_size = pest_scenario.get_pestpp_options().get_mou_population_size();
-	pest_utils::tokenize(mou_generator, tokens, ",");
-	for (auto token : tokens)
+	// the list itself is parsed live by get_gen_types() (which also validates); this is the
+	// init report plus the one piece of genuine pso start-up state (curr_omega)
+	for (auto gen_type : get_gen_types())
 	{
-		if (token == "DE")
-		{
-			gen_types.push_back(MouGenType::DE);
+		if (gen_type == MouGenType::DE)
 			message(1, "using differential evolution generator");
-		}
-		else if (token == "SBX")
-		{
-			gen_types.push_back(MouGenType::SBX);
+		else if (gen_type == MouGenType::SBX)
 			message(1, "using simulated binary cross over generator");
-		}
-		else if (token == "PM")
-		{
-			gen_types.push_back(MouGenType::PM);
+		else if (gen_type == MouGenType::PM)
 			message(1, "using polynomial mutation generator");
-		}
-		else if (token == "PSO")
+		else if (gen_type == MouGenType::PSO)
 		{
-			gen_types.push_back(MouGenType::PSO);
 			message(1, "using particle swarm generator");
-			inertia_info = pest_scenario.get_pestpp_options().get_mou_pso_inertia();
-			curr_omega = inertia_info[0];
-			pso_dv_bound_handling = pest_scenario.get_pestpp_options().get_mou_pso_dv_bound_handling();
+			curr_omega = pest_scenario.get_pestpp_options().get_mou_pso_inertia()[0];
 		}
-        else if (token == "SIMPLEX")
-        {
-            gen_types.push_back(MouGenType::SMP);
-            message(1, "using simplex generator");
-        }
-        else
-		{
-			throw_moea_error("unrecognized generator type '" + token + "', should be in {'DE','SBX','PM','PSO'}");
-		}
+		else if (gen_type == MouGenType::SMP)
+			message(1, "using simplex generator");
 	}
 	//TODO: report constraints being applied
 
@@ -3360,7 +3900,21 @@ void MOEA::initialize()
 
 	file_manager.open_ofile_ext(lineage_tag);
 	ofstream& lin = file_manager.get_ofstream(lineage_tag);
-	lin << "child,parent_1,parent_2,parent_3" << endl;
+	lin << "child";
+	for (int i = 0; i < MAX_LINEAGE_PARENTS; i++)
+		lin << ",parent_" << (i + 1);
+	lin << endl;
+
+	if (use_robust)
+	{
+		initialize_unc_stack();
+		//the record: which stack realization each member was evaluated against. Member names
+		//are globally unique and the archive appends rather than renames, so this joins back
+		//to any archived solution for the whole run.
+		file_manager.open_ofile_ext(parreal_tag);
+		ofstream& prl = file_manager.get_ofstream(parreal_tag);
+		prl << "member,generation,par_real" << endl;
+	}
 
 	//initialize the constraints using ctl file pars and obs
 	//throughout the process, we can update these pars and obs
@@ -3375,7 +3929,14 @@ void MOEA::initialize()
 	population_obs_restart_file = ppo->get_mou_obs_population_restart_file();
 	
 	initialize_dv_population();
-	
+
+	//generation 0 needs pairing too, or the initial population - the one every later
+	//generation descends from - would run with the uncertain parameters at their control
+	//values, i.e. carrying no uncertainty at all. Done here rather than inside
+	//initialize_dv_population() because a supplied mou_dv_population_file is READ there, and
+	//reading calls set_fixed_names(), which clears the side channel this writes to.
+	assign_par_reals(dp);
+
 	initialize_obs_restart_population();
 	
 	try
@@ -3406,7 +3967,7 @@ void MOEA::initialize()
 		Parameters pars;
 		vector<double> mv = dp.get_mean_stl_var_vector();
 		pars.update(dp.get_var_names(), dp.get_mean_stl_var_vector());
-		ParamTransformSeq pts = dp.get_par_transform();
+		const ParamTransformSeq& pts = dp.get_par_transform();
 
 		ParameterEnsemble _pe(&pest_scenario, &rand_gen);
 		_pe.reserve(vector<string>(), dp.get_var_names());
@@ -3441,7 +4002,7 @@ void MOEA::initialize()
 		if (failed_idxs.size() != 0)
 		{
 			message(0, "mean value run failed...bummer");
-			return;
+			return 0;
 		}
 		string obs_csv = file_manager.get_base_filename() + ".mean.obs.csv";
 		message(1, "saving results from mean value run to ", obs_csv);
@@ -3461,7 +4022,7 @@ void MOEA::initialize()
 		pars.update(names, eigenvec_2_stlvec(_pe.get_real_vector("mean")));
 
 		constraints.mou_report(0, pars, obs, obs_obj_names, pi_obj_names, false);
-		return;
+		return 0;
 	}
 
 
@@ -3560,10 +4121,72 @@ void MOEA::initialize()
 		performance_log->log_event("running initial population");
 		message(1, "running initial population of size", dp.shape().first);
 	
-		vector<int> failed = run_population(dp, op, true);
+		init_ran_population = true;
+		// NOTHING is queued here, deliberately. The window between prepare and queue is the
+		// whole point of the split: it is the only moment at which a caller can REPLACE the
+		// drawn initial population with its own. Queueing here would draw the population and
+		// commit it in one step, which is the atomicity this exists to undo.
+		init_needs_finish = true;
+		return (int)dp.shape().first;
+	}
+	// the restart branch above supplied results without running anything: nothing to service,
+	// but finish() still has all the reporting and archive setup to do
+	init_ran_population = false;
+	init_real_run_ids.clear();
+	init_needs_finish = true;
+	return 0;
+}
+
+/**
+ * @brief Queue the initial population, after any caller changes to it.
+ *
+ * Separate from initialize_prepare() so the population can be replaced in between. Records the
+ * run ids for initialize_finish(), which is what pairs the process with this batch.
+ */
+map<string, int> MOEA::queue_initial_population()
+{
+	// allow_chance: queue_population() batches the chance runs together with the population,
+	// so this one batch is everything the caller has to service
+	init_real_run_ids = queue_population(dp, true);
+	return init_real_run_ids;
+}
+
+/**
+ * @brief Process the initial population's runs.
+ *
+ * Separate from initialize_finish() so an API caller can process through the same path the
+ * in-tree code uses - chance-aware, which the generic ensemble process is not. Clears the run
+ * ids, which is how initialize_finish() knows the process is already done.
+ */
+vector<int> MOEA::process_initial_population()
+{
+	vector<int> failed = process_population(dp, op, true, init_real_run_ids);
+	init_real_run_ids.clear();
+	return failed;
+}
+
+/**
+ * @brief Second half of initialize(): process the initial population and set the search up.
+ *
+ * Safe to call when nothing was queued - a restart supplies the results instead - which is why
+ * the process is guarded on init_real_run_ids rather than assumed.
+ */
+void MOEA::initialize_finish()
+{
+	if (!init_needs_finish)
+		return;
+	init_needs_finish = false;
+	stringstream ss;
+	ofstream& frec = file_manager.rec_ofstream();
+	if (init_ran_population)
+	{
+		// empty when an API caller already processed through process_initial_population();
+		// non-empty on the in-tree path, where this call IS the process
+		if (init_real_run_ids.size() > 0)
+			process_initial_population();
 		if (dp.shape().first == 0)
 			throw_moea_error(string("all members failed during initial population evaluation"));
-		
+
 		dp.transform_ip(ParameterEnsemble::transStatus::NUM);
 	}
 	ss.str("");
@@ -3599,6 +4222,7 @@ void MOEA::initialize()
         frec << sum << endl;
         cout << sum << endl;
 	    string opt_member;
+		op_unshifted = op;
 		ObservationEnsemble shifted_op = get_chance_shifted_op(dp, op, opt_member);
 		ss.str("");
 		ss << file_manager.get_base_filename() << ".0.chance." << obs_pop_file_tag;
@@ -3670,12 +4294,11 @@ void MOEA::initialize()
 	//do an initial pareto dominance sort
 	message(1, "performing initial pareto dominance sort");
 	objectives.set_pointers(obj_names, obs_obj_names, obs_obj_sd_names, pi_obj_names, pi_obj_sd_names, obj_dir_mult,ppd_obj_to_sd);
-	archive_size = ppo->get_mou_max_archive_size();
 	vector<string> keep;
-	if (envtype == MouEnvType::NSGA)
+	if (get_envtype() == MouEnvType::NSGA)
 	{
 
-		DomPair dompair = objectives.get_nsga2_pareto_dominance(iter, op, dp, &constraints, false, true, POP_SUM_TAG);
+		DomPair dompair = objectives.get_nsga2_pareto_dominance(iter, op, dp, &constraints, prob_pareto, true, POP_SUM_TAG);
 
 		//drop any duplicates
 		keep.clear();
@@ -3700,74 +4323,20 @@ void MOEA::initialize()
 		dp_archive = ParameterEnsemble(&pest_scenario, &rand_gen,
 			dp.get_eigen(dompair.first, vector<string>()), dompair.first, dp.get_var_names());
 		dp_archive.set_trans_status(dp.get_trans_status());
+		//the matrix constructor above carries rows and names only, so the members that SEED the
+		//archive would otherwise report control values for anything held in the side channel -
+		//which for a robust run is the paired uncertain parameters
+		dp_archive.carry_fixed_from(dp, dompair.first);
 		ss.str("");
 		ss << "initialized archives with " << dompair.first.size() << " nondominated members";
 		message(2, ss.str());
 
 
 		//this causes the initial archive pareto summary file to be written
-		objectives.get_nsga2_pareto_dominance(iter, op_archive, dp_archive, &constraints, false, true, ARC_SUM_TAG);
-		objectives.get_nsga2_pareto_dominance(iter, op_archive, dp_archive, &constraints, false, true, ARC_TRIM_SUM_TAG);
-
-		//set hypervolume partitions of nondom solutions from previous outer iteration
-		if (prob_pareto)
-		{
-			map<string, map<string, double>> hv_pts;
-			vector<string> tokens;
-
-			string outer_repo_obs_filename = pest_scenario.get_pestpp_options().get_mou_outer_repo_obs_file();
-			if (outer_repo_obs_filename != "")
-			{
-				message(1, "loading outer repository obs from csv file", outer_repo_obs_filename);
-				try
-				{
-					ifstream csv(outer_repo_obs_filename);
-					string line;
-					getline(csv, line);
-
-					while (getline(csv, line))
-					{
-						pest_utils::strip_ip(line);
-						tokens.clear();
-						pest_utils::tokenize(line, tokens, ",", false);
-						map<string, double> vals;
-						int i = 1;
-						for (auto obj : obs_obj_names)
-						{
-							vals[obj] = stod(tokens[i]);
-							i++;
-						}
-						hv_pts[tokens[0]] = vals;
-					}
-
-				}
-				catch (const exception& e)
-				{
-					ss << "error processing outer repository obs file: " << e.what();
-					throw_moea_error(ss.str());
-				}
-				catch (...)
-				{
-					throw_moea_error(string("error processing outer repository obs file"));
-				}
-			}
-			else
-			{
-				message(1, "using the initial population for hypervolume partitioning");
-				stringstream ss;
-				ofstream& frec = file_manager.rec_ofstream();
-				ss << "ParetoObjectives::get_hypervolume() for " << op.shape().first << " archive members";
-				performance_log->log_event(ss.str());
-
-				hv_pts = objectives.get_members(op_archive, dp_archive);
-			}
-			objectives.set_hypervolume_partitions(hv_pts);
-			//objectives.get_ehvi(op, dp);
-		}
-			
-				
+		objectives.get_nsga2_pareto_dominance(iter, op_archive, dp_archive, &constraints, prob_pareto, true, ARC_SUM_TAG);
+		objectives.get_nsga2_pareto_dominance(iter, op_archive, dp_archive, &constraints, prob_pareto, true, ARC_TRIM_SUM_TAG);
 	}
-	else if (envtype == MouEnvType::SPEA)
+	else if (get_envtype() == MouEnvType::SPEA)
 	{
 		map<string, double> fit = objectives.get_spea2_fitness(iter, op, dp, &constraints, true, POP_SUM_TAG);
 		keep.clear();
@@ -3797,7 +4366,7 @@ void MOEA::initialize()
 			ss << "initialized archives with " << keep.size() << " nondominated members";
 			message(2, ss.str());
 			//dont set this here b/c it is set dynamically each gen using population schedule
-			//archive_size = num_members * 2;
+			//pest_scenario.get_pestpp_options().get_mou_max_archive_size() = num_members * 2;
 
 			//this causes the initial archive pareto summary file to be written
 			objectives.get_spea2_fitness(iter, op_archive, dp_archive, &constraints, true, ARC_SUM_TAG);
@@ -3813,7 +4382,7 @@ void MOEA::initialize()
 		ofstream& f_rec = file_manager.rec_ofstream();
 
 		pair<Parameters, Observations> po_pair = get_optimal_solution(dp, op, opt_member);
-		constraints.presolve_chance_report(iter, po_pair.second, true," --- initial chance constraint summary (calculated at optimal/mean decision variable point) --- ");
+		constraints.presolve_chance_report(iter, po_pair.second, true," --- initial chance constraint summary (calculated at optimal/mean decision variable point) --- ", opt_member);
 	}
 
 	constraints.mou_report(0,dp, op, obs_obj_names,pi_obj_names);
@@ -3822,12 +4391,46 @@ void MOEA::initialize()
 
     par_sim_map.clear();
     obs_sim_map.clear();
+    fixed_sim_map.clear();
     update_sim_maps(dp,op);
     ss.str("");
     ss << "number of initial feasible solutions: " << objectives.get_num_feasible();
     message(1,ss.str());
 	message(0, "initialization complete");
 }
+
+/**
+ * @brief Queue, run and process the initial population - the in-tree composition.
+ *
+ * Kept so every existing caller is unaffected: this must produce byte-identical output to the
+ * single function it replaced, which is what the equivalence test asserts. The two halves exist
+ * for callers that want to own the batch; the exe path still just calls this.
+ */
+void MOEA::initialize()
+{
+	int n_runs = initialize_prepare();
+	if (n_runs > 0)
+	{
+		queue_initial_population();
+		performance_log->log_event("making runs");
+		try
+		{
+			drive_run_batch(run_mgr_ptr);
+		}
+		catch (const exception& e)
+		{
+			stringstream ss;
+			ss << "error running initial population: " << e.what();
+			throw_moea_error(ss.str());
+		}
+		catch (...)
+		{
+			throw_moea_error(string("error running initial population"));
+		}
+	}
+	initialize_finish();
+}
+
 
 /**
  * @brief Update sim maps.
@@ -3847,6 +4450,12 @@ void MOEA::update_sim_maps(ParameterEnsemble& _dp, ObservationEnsemble& _op)
     {
         obs_sim_map[ridx.first] = _op.get_eigen_ptr()->row(ridx.second);
     }
+    //and the fixed par values, so members from earlier generations still have them when
+    //fill_populations_from_maps() rebuilds the population
+    map<string, map<string, double>> fi = _dp.get_fixed_info().get_fixed_info_map();
+    for (auto& pf : fi)
+        for (auto& rv : pf.second)
+            fixed_sim_map[pf.first][rv.first] = rv.second;
 
 }
 
@@ -3971,8 +4580,8 @@ pair<Parameters, Observations> MOEA::get_optimal_solution(ParameterEnsemble& _dp
 		for (auto obj_name : obs_obj_names)
 		{
 			//if this is a max obj
-			if ((obj_dir_mult.find(obj_name) != obj_dir_mult.end()) &&
-				(obj_dir_mult[obj_name] == -1.0))
+			if (auto dir_it = obj_dir_mult.find(obj_name); (dir_it != obj_dir_mult.end()) &&
+				(dir_it->second == -1.0))
 				obj_extrema.push_back(_op.get_var_vector(obj_name).maxCoeff());
 			else
 				obj_extrema.push_back(_op.get_var_vector(obj_name).minCoeff());
@@ -4015,17 +4624,224 @@ pair<Parameters, Observations> MOEA::get_optimal_solution(ParameterEnsemble& _dp
  *
  * @return Description.
  */
+/**
+ * @brief Write one lineage row, padded to a fixed width.
+ *
+ * Every row is CHILD plus exactly MAX_LINEAGE_PARENTS fields, blank where a generator has
+ * fewer parents than that. Ragged rows are worse than missing ones here: a reader that trusts
+ * the header silently mislabels every column of the longer rows rather than failing.
+ *
+ * Extra parents beyond the header width are dropped rather than widening the row, because a
+ * row wider than its header is the exact failure this exists to prevent.
+ */
+void MOEA::write_lineage(ofstream& lin, const string& child, const vector<string>& parents)
+{
+	lin << child;
+	for (int i = 0; i < MAX_LINEAGE_PARENTS; i++)
+	{
+		lin << ",";
+		if (i < (int)parents.size())
+			lin << parents[i];
+	}
+	lin << endl;
+}
+
+
+/**
+ * @brief Build the uncertain-parameter stack that members are paired with.
+ *
+ * Same sources as the chance machinery - opt_par_stack for a file, opt_stack_size to draw -
+ * because they already mean "an ensemble of the uncertain parameters". They are read here
+ * rather than inherited from Constraints, which does not build a stack when chance is off,
+ * and chance is always off under robust.
+ *
+ * The stack is converted to MODEL space once, here, because that is the space the side channel
+ * is written in: ParameterEnsemble::add_runs() calls replace_fixed() AFTER transforming the
+ * run's parameters to model space and with to_model=true, so whatever is stored goes into the
+ * model's input verbatim. Values left in control space would be handed to the model unscaled.
+ */
+void MOEA::initialize_unc_stack()
+{
+	stringstream ss;
+	//the uncertain parameters are the adjustable ones that are not decision variables - the
+	//same split sqp makes
+	set<string> dvset(dv_names.begin(), dv_names.end());
+	unc_names.clear();
+	for (auto& name : act_par_names)
+		if (dvset.find(name) == dvset.end())
+			unc_names.push_back(name);
+	if (unc_names.size() == 0)
+		throw_moea_error("++opt_use_robust needs uncertain parameters to pair members with, "
+			"but every adjustable parameter is a decision variable. Put the uncertain "
+			"parameters in a group that is not listed in ++opt_dec_var_groups.");
+	message(1, "robust optimization: number of uncertain parameters: ", unc_names.size());
+
+	PestppOptions* ppo = pest_scenario.get_pestpp_options_ptr();
+	string par_stack_file = ppo->get_opt_par_stack();
+	int stack_size = ppo->get_opt_stack_size();
+	unc_stack = ParameterEnsemble(&pest_scenario, &rand_gen);
+	if (par_stack_file.size() > 0)
+	{
+		string ext = pest_utils::lower_cp(par_stack_file).substr(par_stack_file.size() - 3,
+			par_stack_file.size());
+		message(1, "robust optimization: loading uncertain parameter stack from ", par_stack_file);
+		try
+		{
+			if (ext.compare("csv") == 0)
+				unc_stack.from_csv(par_stack_file, true);
+			else
+				unc_stack.from_binary(par_stack_file, true);
+		}
+		catch (const exception& e)
+		{
+			throw_moea_error("error processing ++opt_par_stack '" + par_stack_file + "': "
+				+ string(e.what()));
+		}
+	}
+	else if (stack_size > 0)
+	{
+		message(1, "robust optimization: drawing uncertain parameter stack of size ", stack_size);
+		Covariance parcov;
+		parcov.try_from(pest_scenario, file_manager);
+		unc_stack.draw(stack_size, pest_scenario.get_ctl_parameters(), parcov, performance_log,
+			pest_scenario.get_pestpp_options().get_ies_verbose_level(),
+			file_manager.rec_ofstream());
+	}
+	else
+		throw_moea_error("++opt_use_robust needs a stack of uncertain parameter realizations "
+			"to pair members with: set ++opt_stack_size to draw one, or ++opt_par_stack to "
+			"supply one.");
+
+	if (unc_stack.shape().first == 0)
+		throw_moea_error("the uncertain parameter stack is empty");
+	//seeded from the user's seed like everything else, but as its own sequence
+	int base_seed = pest_scenario.get_pestpp_options().get_random_seed();
+	robust_rand_gen = std::mt19937(derived_random_seed(base_seed, "mou_robust_pairing"));
+	ss.str("");
+	ss << "robust optimization: pairing stream seeded " << derived_random_seed(base_seed,
+		"mou_robust_pairing") << " (derived from ++random_seed " << base_seed << ")";
+	message(2, ss.str());
+	//every uncertain parameter must be in the stack - a member paired against a stack that
+	//does not carry one of them would silently run it at its control value in every member,
+	//which is no uncertainty at all
+	unc_stack.update_var_map();
+	map<string, int> vmap = unc_stack.get_var_map();
+	vector<string> missing;
+	for (auto& name : unc_names)
+		if (vmap.find(name) == vmap.end())
+			missing.push_back(name);
+	if (missing.size() > 0)
+	{
+		ss.str("");
+		ss << "the following uncertain parameters are missing from the ++opt_use_robust stack: ";
+		for (auto& m : missing)
+			ss << m << ",";
+		throw_moea_error(ss.str());
+	}
+
+	unc_stack.transform_ip(ParameterEnsemble::transStatus::CTL);
+	unc_stack_real_names = unc_stack.get_real_names();
+	ss.str("");
+	ss << "robust optimization: stack holds " << unc_stack.shape().first
+	   << " realizations of " << unc_names.size() << " uncertain parameters";
+	message(1, ss.str());
+}
+
+
+/**
+ * @brief Pair every member of @p _pop with one randomly drawn stack realization.
+ *
+ * WITH REPLACEMENT and independently per member, so two members may share a realization and
+ * the stack size need not relate to the population size.
+ *
+ * Called after the generators have finished, never during them - see the note on the
+ * FixedParInfo members in MOEA.h for why the values must not be ensemble columns.
+ *
+ * Note what this means for selection: each member is evaluated under a DIFFERENT realization,
+ * so a comparison between two members compares two (decision, uncertainty) pairs rather than
+ * two decisions. That is the noisy-fitness formulation, it is the cheap one - population-size
+ * runs per generation, as now - and the record written here is what makes it interpretable
+ * afterwards.
+ */
+void MOEA::assign_par_reals(ParameterEnsemble& _pop)
+{
+	if (!use_robust)
+		return;
+	vector<string> real_names = _pop.get_real_names();
+	if (real_names.size() == 0)
+		return;
+
+	//preserve anything already in the channel (a control file's genuine fixed parameters)
+	//rather than substituting for it: set_fixed_names() clears the map, and add_realization()
+	//throws unless EVERY name it holds is supplied for every realization
+	map<string, map<string, double>> existing = _pop.get_fixed_info().get_fixed_info_map();
+	vector<string> all_fixed = _pop.get_fixed_info().get_fixed_names();
+	set<string> already(all_fixed.begin(), all_fixed.end());
+	for (auto& name : unc_names)
+		if (already.find(name) == already.end())
+			all_fixed.push_back(name);
+
+	//control-space -> model space, once per stack realization: scale and offset, exactly as
+	//the fixed-parameter draw path does before storing
+	ParameterInfo* pinfo = pest_scenario.get_ctl_parameter_info_ptr_4_mod();
+	unc_stack.update_var_map();
+	map<string, int> vmap = unc_stack.get_var_map();
+	Eigen::MatrixXd stack_mat = *unc_stack.get_eigen_ptr();
+
+	//uniform_int_draws() rather than std::uniform_int_distribution, which is
+	//implementation-defined: the record of which realization each member drew is the whole
+	//point here, so it has to be the same record on every platform.  Drawn from the dedicated
+	//robust stream - see the member declaration.
+	int n_stack_reals = (int)unc_stack.shape().first;
+	ofstream& prl = file_manager.get_ofstream(parreal_tag);
+
+	_pop.get_fixed_info().set_fixed_names(all_fixed);
+	for (auto& rname : real_names)
+	{
+		int idx = uniform_int_draws(1, 0, n_stack_reals - 1, robust_rand_gen)[0];
+		map<string, double> rvals;
+		//carry forward whatever was already held for this realization
+		for (auto& fname : all_fixed)
+		{
+			if (auto ex_it = existing.find(fname); ex_it != existing.end())
+			{
+				map<string, double>& per_real = ex_it->second;
+				if (auto pr_it = per_real.find(rname); pr_it != per_real.end())
+					rvals[fname] = pr_it->second;
+			}
+		}
+		for (auto& uname : unc_names)
+		{
+			double val = stack_mat(idx, vmap.at(uname));
+			val *= pinfo->get_parameter_rec_ptr(uname)->scale;
+			val += pinfo->get_parameter_rec_ptr(uname)->offset;
+			rvals[uname] = val;
+		}
+		//anything still unaccounted for would trip add_realization()'s completeness check;
+		//fall back to the control value rather than let it throw
+		for (auto& fname : all_fixed)
+			rvals.try_emplace(fname, pest_scenario.get_ctl_parameters().get_rec(fname));
+
+		_pop.get_fixed_info().add_realization(rname, rvals);
+		prl << rname << "," << iter << "," << unc_stack_real_names[idx] << endl;
+	}
+	prl.flush();
+}
+
+
 ParameterEnsemble MOEA::generate_population()
 {
 	//int total_new_members = pest_scenario.get_pestpp_options().get_mou_population_size();
-    int total_new_members = population_schedule.at(iter);
+    int total_new_members = get_scheduled_population_size(iter);
 	//add new members for any missing
 	//total_new_members += (total_new_members - dp.shape().first);
-	int new_members_per_gen = int(total_new_members / gen_types.size());
+	// one live read per generation - the generator mix can change between generations
+	vector<MouGenType> cur_gen_types = get_gen_types();
+	int new_members_per_gen = int(total_new_members / cur_gen_types.size());
 	ParameterEnsemble new_pop(&pest_scenario, &rand_gen);
 	new_pop.set_trans_status(ParameterEnsemble::transStatus::NUM);
 	objectives.get_nsga2_pareto_dominance(iter, op, dp, &constraints, prob_pareto, false);
-	for (auto gen_type : gen_types)
+	for (auto gen_type : cur_gen_types)
 	{
 		ParameterEnsemble p(&pest_scenario);
 		if (gen_type == MouGenType::DE)
@@ -4054,7 +4870,8 @@ ParameterEnsemble MOEA::generate_population()
 		if (new_pop.shape().first == 0)
 			new_pop = p;
 		else
-			new_pop.append_other_rows(p);
+			//the base class append drops the per-member fixed values of the appended rows
+			new_pop.append_rows_with_fixed(p, p.get_real_names());
 	}
 
 	if ((pest_scenario.get_pestpp_options().get_mou_shuffle_fixed_pars()) && (new_pop.get_fixed_info().get_map_size() > 0))
@@ -4066,7 +4883,7 @@ ParameterEnsemble MOEA::generate_population()
         vector<int> ireals;
 	    for (int i=0;i<real_names.size();i++)
 	        ireals.push_back((i));
-        shuffle(ireals.begin(),ireals.end(),rand_gen);
+        portable_shuffle(ireals, rand_gen);   // std::shuffle is not portable - see the helper
         string name1,name2;
         Eigen::MatrixXd new_fixed(real_names.size(),fixed_names.size());
         new_fixed.setZero();
@@ -4081,7 +4898,12 @@ ParameterEnsemble MOEA::generate_population()
         }
         new_pop.get_fixed_info().update_realizations(fixed_names,real_names,new_fixed);
     }
-	
+
+	//robust optimization: pair each new member with one stack realization. AFTER the
+	//generators, so the values are never genetic material, and after the fixed-par
+	//shuffle above, which permutes a DISJOINT set of names (the control file's fixed
+	//parameters) and must not be allowed to permute these.
+	assign_par_reals(new_pop);
 
 	return new_pop;
 }
@@ -4112,22 +4934,37 @@ void MOEA::fill_populations_from_maps(ParameterEnsemble& new_dp, ObservationEnse
     {
         new_op.get_eigen_ptr_4_mod()->row(ridx.second) = obs_sim_map.at(ridx.first);
     }
+    //reserve() leaves the fixed par record holding only the current generation's members,
+    //so hand back the fixed values for everyone in the rebuilt population
+    if (fixed_sim_map.size() > 0)
+    {
+        map<string, map<string, double>> fi;
+        for (auto& pf : fixed_sim_map)
+            for (auto& rname : rnames)
+            {
+                auto it = pf.second.find(rname);
+                if (it == pf.second.end())
+                    throw_moea_error("fill_populations_from_maps(): no fixed value for par '" +
+                        pf.first + "' for member '" + rname + "'");
+                fi[pf.first][rname] = it->second;
+            }
+        new_dp.get_fixed_info().add_realizations(fi);
+    }
 
 }
 
 /**
  * @brief Iterate to solution.
  */
-void MOEA::iterate_to_solution()
+/**
+ * @brief Generate the next generation's candidate population.
+ *
+ * The 'generate' phase of a generation: guard the current population size, build the
+ * offspring, and size the observation population that will receive their results. No model
+ * runs. Split out so an API caller can inspect or modify the candidates before running them.
+ */
+void MOEA::generate_generation(GenerationContext& ctx)
 {
-	iter = 1;
-	int num_members = pest_scenario.get_pestpp_options().get_mou_population_size();
-	vector<string> keep;
-	stringstream ss;
-	map<string, map<string, double>> summary;
-	int noptmax = pest_scenario.get_control_info().noptmax;
-	while(iter <= noptmax)
-	{
 		message(0, "starting generation ", iter);
 
 		if (dp.shape().first < error_min_members)
@@ -4140,68 +4977,115 @@ void MOEA::iterate_to_solution()
         }
 
 		//generate offspring
-		ParameterEnsemble new_dp = generate_population();
-		
-		//run offspring thru the model while also running risk runs, possibly at many points in dec var space	
-		ObservationEnsemble new_op(&pest_scenario, &rand_gen);
-		new_op.reserve(new_dp.get_real_names(), op.get_var_names());
-		run_population(new_dp, new_op, true);
+		ctx.new_dp = generate_population();
+}
 
-		save_populations(new_dp, new_op);
-        //update_sim_maps(new_dp,new_op);
+/**
+ * @brief Run the candidate population (including any chance runs).
+ *
+ * The in-tree composition of queue_population()/process_population(); a caller driving its
+ * own run_slice() loop calls those two directly instead.
+ */
+void MOEA::run_generation(GenerationContext& ctx)
+{
+	// size the obs population here rather than in generate_generation(), so that members
+	// added to or removed from new_dp between the two phases are honored
+	ctx.new_op.reserve(ctx.new_dp.get_real_names(), op.get_var_names());
+	run_population(ctx.new_dp, ctx.new_op, true);
+}
+
+/**
+ * @brief Evaluate the run results and pick the surviving population.
+ *
+ * The 'evaluate' phase: chance shifting, merging parents and offspring, then environmental
+ * selection (nsga2 or spea2), archive update, and finally replacing dp/op with the
+ * survivors. This is where the env selectors are reached.
+ */
+void MOEA::evaluate_generation(GenerationContext& ctx)
+{
+	stringstream ss;
+	int num_members = pest_scenario.get_pestpp_options().get_mou_population_size();
+	vector<string>& keep = ctx.keep;
+		save_populations(ctx.new_dp, ctx.new_op);
+        //update_sim_maps(ctx.new_dp,ctx.new_op);
 
 
         if (pest_scenario.get_pestpp_options().get_mou_use_multigen())
         {
-            update_sim_maps(new_dp,new_op);
+            update_sim_maps(ctx.new_dp,ctx.new_op);
         }
 
         if (should_use_multigen())
         {
             message(1,"using multi-generational population in dominance sorting");
-            fill_populations_from_maps(new_dp,new_op);
+            fill_populations_from_maps(ctx.new_dp,ctx.new_op);
         }
 
+        //the population before risk shifting, kept so the survivors' unshifted values can go
+        //into op_unshifted after sorting
+        ObservationEnsemble raw_op;
 		if (constraints.get_use_chance())
 		{
+            //without the multi-gen population, the parents have to compete with the children,
+            //the same as in the non-chance branch below.  op holds the parents' shifted values,
+            //so add their unshifted values and shift parents and children together against the
+            //current stacks
+            if (!should_use_multigen())
+            {
+                vector<string> pnames = dp.get_real_names();
+                vector<string> onames = ctx.new_op.get_var_names();
+                ObservationEnsemble parent_raw(&pest_scenario, &rand_gen,
+                    op_unshifted.get_eigen(pnames, onames), pnames, onames);
+                ctx.new_dp.append_other_rows(dp);
+                if (dp.get_fixed_info().get_map_size() > 0)
+                {
+                    map<string,map<string,double>> fi = dp.get_fixed_info().get_fixed_info_map();
+                    ctx.new_dp.get_fixed_info().add_realizations(fi);
+                }
+                //true: the parents' names go into the original-name list too, which is what
+                //decides the rows a saved population file gets
+                ctx.new_op.append_other_rows(parent_raw, true);
+            }
+            raw_op = ctx.new_op;
 
             if (pest_scenario.get_pestpp_options().get_mou_verbose_level() > 2) {
                 ss.str("");
                 ss << "all.pre-shift";
-                save_populations(new_dp, new_op, ss.str());
+                save_populations(ctx.new_dp, ctx.new_op, ss.str());
             }
 
 
-            string csum = constraints.mou_population_observation_constraint_summary(iter,new_op,"pre-shift",obs_obj_names);
+            string csum = constraints.mou_population_observation_constraint_summary(iter,ctx.new_op,"pre-shift",obs_obj_names);
 		    cout << csum;
 		    file_manager.rec_ofstream() << csum;
 		    string opt_member;
 			pair<Parameters,Observations> po = get_optimal_solution(dp, op, opt_member);
-			constraints.presolve_chance_report(iter, po.second,true, "chance constraint summary (calculated at optimal/mean decision variable point)");
-			ObservationEnsemble new_op_shifted = get_chance_shifted_op(new_dp, new_op,opt_member);
-			save_populations(new_dp, new_op_shifted,"chance");
-			new_op = new_op_shifted;
+			constraints.presolve_chance_report(iter, po.second,true, "chance constraint summary (calculated at optimal/mean decision variable point)", opt_member);
+			ObservationEnsemble new_op_shifted = get_chance_shifted_op(ctx.new_dp, ctx.new_op,opt_member);
+			save_populations(ctx.new_dp, new_op_shifted,"chance");
+			ctx.new_op = new_op_shifted;
 		}
         else if (!should_use_multigen()) {
             //append offspring dp and (risk-shifted) op to make new dp and op containers
 
-            new_dp.append_other_rows(dp);
+            ctx.new_dp.append_other_rows(dp);
             if (dp.get_fixed_info().get_map_size() > 0)
             {
                 map<string,map<string,double>> fi = dp.get_fixed_info().get_fixed_info_map();
-                new_dp.get_fixed_info().add_realizations(fi);
+                ctx.new_dp.get_fixed_info().add_realizations(fi);
             }
-            new_op.append_other_rows(op);
+            ctx.new_op.append_other_rows(op);
         }
 
-        if (find(gen_types.begin(),gen_types.end(),MouGenType::PSO) != gen_types.end()) {
-            update_pso_pbest(new_dp, new_op);
+        vector<MouGenType> pso_check = get_gen_types();
+        if (find(pso_check.begin(),pso_check.end(),MouGenType::PSO) != pso_check.end()) {
+            update_pso_pbest(ctx.new_dp, ctx.new_op);
         }
 
-		if (envtype == MouEnvType::NSGA)
+		if (get_envtype() == MouEnvType::NSGA)
 		{
-			message(1, "pareto dominance sorting combined parent-child populations of size ", new_dp.shape().first);
-			DomPair dompair = objectives.get_nsga2_pareto_dominance(iter, new_op, new_dp, &constraints, prob_pareto, true, POP_SUM_TAG);
+			message(1, "pareto dominance sorting combined parent-child populations of size ", ctx.new_dp.shape().first);
+			DomPair dompair = objectives.get_nsga2_pareto_dominance(iter, ctx.new_op, ctx.new_dp, &constraints, prob_pareto, true, POP_SUM_TAG);
 			//the ordering must not be by fitness
 
             if (should_use_multigen()) {
@@ -4220,9 +5104,9 @@ void MOEA::iterate_to_solution()
 			if (keep.size() > 0)
 			{
 				//update the archive of nondom members
-				ParameterEnsemble new_dp_nondom = new_dp;
+				ParameterEnsemble new_dp_nondom = ctx.new_dp;
 				new_dp_nondom.keep_rows(keep);
-				ObservationEnsemble new_op_nondom = new_op;
+				ObservationEnsemble new_op_nondom = ctx.new_op;
 				new_op_nondom.keep_rows(keep);
 				update_archive_nsga(new_op_nondom, new_dp_nondom);
 			}
@@ -4236,28 +5120,34 @@ void MOEA::iterate_to_solution()
 			}
 
 			message(1, "resizing current populations to ", keep.size());
-			new_dp.keep_rows(keep);
-			new_op.keep_rows(keep);
-			dp = new_dp;
-			op = new_op;
+			ctx.new_dp.keep_rows(keep);
+			ctx.new_op.keep_rows(keep);
+			dp = ctx.new_dp;
+			op = ctx.new_op;
+			if (constraints.get_use_chance())
+			{
+				raw_op.keep_rows(keep);
+				op_unshifted = raw_op;
+			}
 
 
 
 		}
 
-		else if (envtype == MouEnvType::SPEA)
+		else if (get_envtype() == MouEnvType::SPEA)
 		{
-			map<string, double> fit = objectives.get_spea2_fitness(iter, new_op, new_dp, &constraints, true, POP_SUM_TAG);
+			map<string, double> fit = objectives.get_spea2_fitness(iter, ctx.new_op, ctx.new_dp, &constraints, true, POP_SUM_TAG);
 			//first find all members with fitness less than 1 (nondom)
             if (should_use_multigen())
             {
                 message(2,"keeping all feasible nondom members from multigenerational population");
-                keep = new_dp.get_real_names();
+                keep = ctx.new_dp.get_real_names();
             }
             else {
                 keep.clear();
-                for (auto member : new_dp.get_real_names()) {
-                    if (fit[member] < 1.0)
+                for (auto member : ctx.new_dp.get_real_names()) {
+                    auto fit_it = fit.find(member);
+                    if ((fit_it != fit.end()) && (fit_it->second < 1.0))
                         keep.push_back(member);
                 }
                 ss.str("");
@@ -4278,13 +5168,18 @@ void MOEA::iterate_to_solution()
             }
 			if (keep.size() > num_members)
 			{
-				objectives.get_spea2_archive_names_to_keep(num_members, keep, new_op, new_dp);
+				objectives.get_spea2_archive_names_to_keep(num_members, keep, ctx.new_op, ctx.new_dp);
 			}
 			message(1, "resizing current populations to ", keep.size());
-			new_dp.keep_rows(keep);
-			new_op.keep_rows(keep);
-			dp = new_dp;
-			op = new_op;
+			ctx.new_dp.keep_rows(keep);
+			ctx.new_op.keep_rows(keep);
+			dp = ctx.new_dp;
+			op = ctx.new_op;
+			if (constraints.get_use_chance())
+			{
+				raw_op.keep_rows(keep);
+				op_unshifted = raw_op;
+			}
 			update_archive_spea(op, dp);
 		}
 
@@ -4292,6 +5187,15 @@ void MOEA::iterate_to_solution()
 		{
 			throw_moea_error("unrecognized 'mou_env'");
 		}
+}
+
+/**
+ * @brief Per-generation decision-variable and objective reporting.
+ */
+void MOEA::report_generation(GenerationContext& ctx)
+{
+	stringstream ss;
+	map<string, map<string, double>> summary;
         ss.str("");
         ss << "generation " << iter << " decision variable summary:";
         message(0, ss.str());
@@ -4312,11 +5216,39 @@ void MOEA::iterate_to_solution()
 		message(0, ss.str());
 		obj_func_change_report(summary);
 		previous_obj_summary = summary;
-		constraints.mou_report(iter, new_dp, new_op, obs_obj_names, pi_obj_names, true);
+		constraints.mou_report(iter, ctx.new_dp, ctx.new_op, obs_obj_names, pi_obj_names, true);
         ss.str("");
         ss << "number of feasible solutions at the end of generation " << iter << ": " << objectives.get_num_feasible();
         message(1,ss.str());
-		iter++;
+}
+
+/**
+ * @brief The generation loop, composed from the phases above.
+ *
+ * generate -> run -> evaluate -> report is exactly the sequence an API caller writes; this
+ * is the in-tree client of that surface.
+ */
+void MOEA::solve_generation()
+{
+	// iter is advanced HERE, before the generation runs, so that a caller driving its own
+	// loop gets the same numbering the built-in one does - the generation number is not
+	// cosmetic, it names the .N. population files and is read by the reporting and chance
+	// machinery. initialize() leaves iter at 0, so the first pass through here is generation 1.
+	advance_generation();
+	GenerationContext ctx(&pest_scenario, &rand_gen);
+	generate_generation(ctx);
+	run_generation(ctx);
+	evaluate_generation(ctx);
+	report_generation(ctx);
+}
+
+void MOEA::iterate_to_solution()
+{
+	// read noptmax live in the loop condition (was hoisted to a local), matching the other
+	// tools, so a runtime change to noptmax extends/ends the run
+	while(iter < pest_scenario.get_control_info().noptmax)
+	{
+		solve_generation();
         int q = pest_utils::quit_file_found();
         if ((q == 1) || (q == 2))
         {
@@ -4357,6 +5289,35 @@ bool MOEA::should_use_multigen() {
 /**
  * @brief Initialize population schedule.
  */
+int MOEA::get_scheduled_population_size(int generation)
+{
+    // The schedule is built once at initialize() for generations 0..noptmax. Any generation
+    // past that is off the end of it - which an API caller driving its own loop reaches
+    // routinely, and the built-in loop reaches whenever noptmax is raised mid-run. Both ways
+    // of reading it straight were wrong: generate_population() used at() and threw a bare
+    // "map::at: key not found" with nothing to connect it to the population schedule, and
+    // update_archive_spea() used operator[], which silently INSERTED a size of zero and
+    // carried on with an empty archive - the quieter and worse of the two.
+    //
+    // Holding the last scheduled size is the same treatment the mda lambda schedule already
+    // gets when noptmax outgrows it.
+    if (population_schedule.size() == 0)
+        return pest_scenario.get_pestpp_options().get_mou_population_size();
+    map<int, int>::const_iterator it = population_schedule.find(generation);
+    if (it != population_schedule.end())
+        return it->second;
+    map<int, int>::const_iterator ub = population_schedule.upper_bound(generation);
+    if (ub == population_schedule.begin())
+        return ub->second;                  // before the first entry; take the first
+    --ub;                                   // the largest scheduled generation at or below
+    stringstream ss;
+    ss << "generation " << generation << " is past the end of the population schedule (built"
+       << " for 0.." << population_schedule.rbegin()->first << "); holding population size "
+       << ub->second;
+    message(2, ss.str());
+    return ub->second;
+}
+
 void MOEA::initialize_population_schedule()
 {
     stringstream ss;
@@ -4642,45 +5603,64 @@ void MOEA::initialize_obs_restart_population()
  */
 void MOEA::update_pso_pbest(ParameterEnsemble& _dp, ObservationEnsemble& _op)
 {
+	//a personal best is the best position a particle has ever held.  the position a member
+	//has now takes its place only if the stored one does not dominate it: feasible beats
+	//infeasible, the smaller violation beats the bigger, and otherwise by the objectives
+
+	//how the stored personal bests stand
+	ParameterEnsemble pb_dp = pso_pbest_dp;
+	ObservationEnsemble pb_op = pso_pbest_op;
+	map<string, map<string, double>> pb_struct;
+	map<string, double> pb_infeas;
+	if (pb_dp.shape().first > 0)
+	{
+		objectives.update(pb_op, pb_dp, &constraints);
+		pb_infeas = objectives.get_infeas();
+		pb_struct = objectives.get_members(pb_op, pb_dp);
+	}
+
+	//how the members stand now (this also leaves the sort as it was left before)
 	ParameterEnsemble tdp = _dp;
 	ObservationEnsemble top = _op;
 	objectives.update(top, tdp, &constraints);
 	objectives.get_nsga2_pareto_dominance(-999, _op, _dp, &constraints, prob_pareto, false);
+	map<string, double> cur_infeas = objectives.get_infeas();
+	map<string, map<string, double>> cur_struct = objectives.get_members(_op, _dp);
+
+	//child -> parent
+	map<string, string> parent_of;
+	for (const auto& lm : current_pso_lineage_map)
+		parent_of[lm.second] = lm.first;
+
 	Eigen::VectorXd real;
-	string f, s;
-	vector<string> names = _dp.get_real_names();
-	set<string> snames(names.begin(), names.end());
-	names.clear();
-	bool new_dom_old;
-	//vector<string> new_pbest_names;
-	//pso_pbest_dp = _dp;
-	//pso_pbest_op = _op;
-	set<string> duplicates = objectives.get_duplicates();
-
-	for (auto lm : current_pso_lineage_map)
+	for (auto& name : _dp.get_real_names())
 	{
-		
-		f = lm.second; s = lm.first;
-		if ((snames.find(f) == snames.end()) || (snames.find(s) == snames.end()))
-		{
-			names.push_back(f);
-		}
-		else if ((duplicates.find(f) != duplicates.end()) || (duplicates.find(s) != duplicates.end()))
-		{
-			names.push_back(f);
-		}
+		//whose stored personal best this member carries: its parent's if it is a new child,
+		//its own if it did not move
+		string stored = name;
+		if (auto p_it = parent_of.find(name); p_it != parent_of.end())
+			stored = p_it->second;
+		auto pb_it = pb_struct.find(stored);
+		auto cur_it = cur_struct.find(name);
+		if ((pb_it == pb_struct.end()) || (cur_it == cur_struct.end()))
+			continue;
+		auto pb_inf = pb_infeas.find(stored);
+		auto cur_inf = cur_infeas.find(name);
+		bool keep_stored;
+		if ((pb_inf != pb_infeas.end()) && (cur_inf != cur_infeas.end()))
+			keep_stored = pb_inf->second < cur_inf->second;
+		else if (cur_inf != cur_infeas.end())
+			keep_stored = true;
+		else if (pb_inf != pb_infeas.end())
+			keep_stored = false;
 		else
+			keep_stored = objectives.dominates(pb_it->second, cur_it->second);
+		if (keep_stored)
 		{
-			new_dom_old = objectives.compare_two(f, s, envtype);
-			if (!new_dom_old)
-			{
-				real = pso_pbest_dp.get_real_vector(s);
-				tdp.update_real_ip(f, real);
-				real = pso_pbest_op.get_real_vector(s);
-				top.update_real_ip(f, real);
-			}
-			//new_pbest_names.push_back(lm.first);
-
+			real = pso_pbest_dp.get_real_vector(stored);
+			tdp.update_real_ip(name, real);
+			real = pso_pbest_op.get_real_vector(stored);
+			top.update_real_ip(name, real);
 		}
 	}
 	pso_pbest_dp = tdp;
@@ -4704,7 +5684,7 @@ pair<ParameterEnsemble, ParameterEnsemble> MOEA::get_updated_pso_velocity(Parame
 		cog_const = cog_const_range[0];
 	else if (cog_const_range.size() == 2)
 	{
-		cog_const = cog_const_range[0] + (cog_const_range[1] - cog_const_range[0]) * (iter / pest_scenario.get_control_info().noptmax);
+		cog_const = cog_const_range[0] + (cog_const_range[1] - cog_const_range[0]) * ((double)iter / (double)pest_scenario.get_control_info().noptmax);
 		message(1, "computing pso velocity using cognitive const: ", cog_const);
 	}
 	else
@@ -4715,7 +5695,7 @@ pair<ParameterEnsemble, ParameterEnsemble> MOEA::get_updated_pso_velocity(Parame
 		social_const = social_const_range[0];
 	else if (social_const_range.size() == 2)
 	{
-		social_const = social_const_range[0] + (social_const_range[1] - social_const_range[0]) * (iter / pest_scenario.get_control_info().noptmax);
+		social_const = social_const_range[0] + (social_const_range[1] - social_const_range[0]) * ((double)iter / (double)pest_scenario.get_control_info().noptmax);
 		message(1, "computing pso velocity using social const: ", social_const);
 	}
 	else
@@ -4732,6 +5712,8 @@ pair<ParameterEnsemble, ParameterEnsemble> MOEA::get_updated_pso_velocity(Parame
 	set<string> snames(real_names.begin(), real_names.end());
 
 	double omega;
+	vector<double> inertia_info = pest_scenario.get_pestpp_options().get_mou_pso_inertia();
+	string pso_dv_bound_handling = pest_scenario.get_pestpp_options().get_mou_pso_dv_bound_handling();
 	if (((iter - 1) <= inertia_info[2]) && (inertia_info[2] != 0))
 	{
 		omega = inertia_info[0] + (inertia_info[1] - inertia_info[0]) * ((iter - 1) / inertia_info[2]);
@@ -4743,6 +5725,36 @@ pair<ParameterEnsemble, ParameterEnsemble> MOEA::get_updated_pso_velocity(Parame
 
 	Parameters lb = pest_scenario.get_ctl_parameter_info().get_low_bnd(dv_names);
 	Parameters ub = pest_scenario.get_ctl_parameter_info().get_up_bnd(dv_names);
+	// the bounds are compared with the population's values, so they have to be in the same space.
+	// the population is held in numeric (transformed) space; comparing log10 values against
+	// control file bounds called nearly every move of a log-transformed dec var out of bounds and
+	// pushed the whole population onto its upper bound within a few generations. the initial
+	// velocities and the other generators already transform their bounds the same way
+	if (_dp.get_trans_status() == ParameterEnsemble::transStatus::NUM)
+	{
+		_dp.get_par_transform().ctl2numeric_ip(lb);
+		_dp.get_par_transform().ctl2numeric_ip(ub);
+	}
+
+	// the population can hold more than the dec vars (e.g. a supplied dv population file that
+	// carries every par) and in any order, so find each dec var's column by name. dv_idx[j] is
+	// the column of dv_names[j]; is_dv marks the columns that pso is allowed to move
+	vector<string> dp_var_names = _dp.get_var_names();
+	map<string, int> dp_var_idx;
+	for (int k = 0; k < dp_var_names.size(); k++)
+		dp_var_idx[dp_var_names[k]] = k;
+	vector<int> dv_idx;
+	vector<bool> is_dv(dp_var_names.size(), false);
+	for (auto& dv_name : dv_names)
+	{
+		if (dp_var_idx.find(dv_name) == dp_var_idx.end())
+			throw_moea_error("get_updated_pso_velocity(): decision variable '" + dv_name + "' not found in dv population");
+		dv_idx.push_back(dp_var_idx.at(dv_name));
+		is_dv[dv_idx.back()] = true;
+	}
+	// pbest and the archive should share the population's columns, but get them by name if not
+	bool pbest_aligned = pso_pbest_dp.get_var_names() == dp_var_names;
+	bool archive_aligned = dp_archive.get_var_names() == dp_var_names;
 
 	real_names = _dp.get_real_names();
 	for (int i = 0; i < _dp.shape().first; i++)
@@ -4761,8 +5773,14 @@ pair<ParameterEnsemble, ParameterEnsemble> MOEA::get_updated_pso_velocity(Parame
 		r = uniform_draws(num_dv, 0.0, 1.0, rand_gen);
 		rand2 = stlvec_2_eigenvec(r);
 		cur_real = _dp.get_real_vector(real_name);
-		p_best = pso_pbest_dp.get_real_vector(real_name);
-		g_best = dp_archive.get_real_vector(gbest_solutions[i]);
+		if (pbest_aligned)
+			p_best = pso_pbest_dp.get_real_vector(real_name);
+		else
+			p_best = pso_pbest_dp.get_eigen(vector<string>{real_name}, dp_var_names).row(0);
+		if (archive_aligned)
+			g_best = dp_archive.get_real_vector(gbest_solutions[i]);
+		else
+			g_best = dp_archive.get_eigen(vector<string>{gbest_solutions[i]}, dp_var_names).row(0);
 
 		inertia_comp = omega * cur_vel.array();
 		cog_comp = cog_const * rand1.array() * (p_best.array() - cur_real.array());
@@ -4770,42 +5788,53 @@ pair<ParameterEnsemble, ParameterEnsemble> MOEA::get_updated_pso_velocity(Parame
 
 		new_par_vel = inertia_comp + cog_comp + social_comp;
 		new_par_dval = cur_real.array() + new_par_vel.array();
+		// non-dec-var columns stay at the member's own values with zero velocity
+		for (int k = 0; k < is_dv.size(); k++)
+		{
+			if (!is_dv[k])
+			{
+				new_par_vel[k] = 0.0;
+				new_par_dval[k] = cur_real[k];
+			}
+		}
 
 		if (pso_dv_bound_handling == "CLAMP") //this replaces the original "reset/basic"
 		{
 			for (int j = 0; j < dv_names.size(); j++)
 			{
+				int k = dv_idx[j];
 				double lb_val = lb[dv_names[j]];
 				double ub_val = ub[dv_names[j]];
-				double new_dv, cur_dv;
-				new_dv = new_par_dval[j];
+				double new_dv;
+				new_dv = new_par_dval[k];
 				new_dv = new_dv < lb_val - FLOAT_EPSILON ? lb_val : new_dv;
 				new_dv = new_dv > ub_val + FLOAT_EPSILON ? ub_val : new_dv;
-				new_par_dval[j] = new_dv;
+				new_par_dval[k] = new_dv;
 			}
 		}
 		else
 		{
 			
-			double new_dv, cur_dv;
+			double new_dv;
 			vector<string> dv_out_of_bounds;
 			for (int j = 0; j < dv_names.size(); j++)
 			{
-				double old_par_vel = new_par_vel[j];
+				int k = dv_idx[j];
+				double old_par_vel = new_par_vel[k];
 				double lb_val = lb[dv_names[j]];
 				double ub_val = ub[dv_names[j]];
 
 				double vmax = pso_vmax[dv_names[j]];
-				if (new_par_vel[j] > vmax + FLOAT_EPSILON) {
-					new_par_vel[j] = vmax;
+				if (new_par_vel[k] > vmax + FLOAT_EPSILON) {
+					new_par_vel[k] = vmax;
 				}
-				else if (new_par_vel[j] < -vmax - FLOAT_EPSILON) {
-					new_par_vel[j] = -vmax;
+				else if (new_par_vel[k] < -vmax - FLOAT_EPSILON) {
+					new_par_vel[k] = -vmax;
 				}
 
-				new_dv = cur_real[j] + new_par_vel[j];
-				new_par_dval[j] = new_dv;
-				double curr_vel = new_par_vel[j];
+				new_dv = cur_real[k] + new_par_vel[k];
+				new_par_dval[k] = new_dv;
+				double curr_vel = new_par_vel[k];
 				int draws = 0, actual_draws, max_draws;
 				if (pest_scenario.get_pestpp_options().get_mou_debug_dv_handling())
 					max_draws = 0;
@@ -4819,9 +5848,9 @@ pair<ParameterEnsemble, ParameterEnsemble> MOEA::get_updated_pso_velocity(Parame
 					{
 						double wiggle_room = 0;
 						if ((new_dv > ub_val + FLOAT_EPSILON))
-							wiggle_room = ub_val - cur_real[j];
+							wiggle_room = ub_val - cur_real[k];
 						else if ((new_dv < lb_val - FLOAT_EPSILON))
-							wiggle_room = lb_val - cur_real[j];
+							wiggle_room = lb_val - cur_real[k];
 						else
 							throw_moea_error("invalid dv value in pso velocity calculation");
 
@@ -4833,28 +5862,28 @@ pair<ParameterEnsemble, ParameterEnsemble> MOEA::get_updated_pso_velocity(Parame
 							ss << "at dv: " << dv_names[j] << endl;
 							ss << setprecision(17) << fixed
 								<< "wiggle room: " << wiggle_room << endl
-								<< "inertia component: " << inertia_comp[j] << endl
-								<< "cognitive component: " << cog_comp[j] << endl
-								<< "social component: " << social_comp[j] << endl
-								<< "current dv: " << cur_real[j] << endl
+								<< "inertia component: " << inertia_comp[k] << endl
+								<< "cognitive component: " << cog_comp[k] << endl
+								<< "social component: " << social_comp[k] << endl
+								<< "current dv: " << cur_real[k] << endl
 								<< "new dv: " << new_dv << endl
-								<< "pbest: " << p_best[j] << endl
-								<< "gbest: " << g_best[j] << endl
+								<< "pbest: " << p_best[k] << endl
+								<< "gbest: " << g_best[k] << endl
 							    << "seems we're stuck in infinite loop in pso velocity calculation" << endl
 								<< "CLAMPING this dv" << endl;
 							ofstream& frec = file_manager.rec_ofstream();
 							frec << ss.str();
 
-							new_dv = new_par_dval[j];
+							new_dv = new_par_dval[k];
 							new_dv = new_dv < lb_val - FLOAT_EPSILON ? lb_val : new_dv;
 							new_dv = new_dv > ub_val + FLOAT_EPSILON ? ub_val : new_dv;
-							new_par_dval[j] = new_dv;
-							new_par_vel[j] = old_par_vel;
+							new_par_dval[k] = new_dv;
+							new_par_vel[k] = old_par_vel;
 							break;
 						}
 
 						//Adam's recursive perturbation algo to seek new feasible dv
-						if (pso_dv_bound_handling == "REPERTURB" || "HYBRID")
+						if ((pso_dv_bound_handling == "REPERTURB") || (pso_dv_bound_handling == "HYBRID"))
 						{
 							double curr_dv = new_dv;
 
@@ -4866,19 +5895,19 @@ pair<ParameterEnsemble, ParameterEnsemble> MOEA::get_updated_pso_velocity(Parame
 							if ((2 * abs(wiggle_room) / (ub_val - lb_val)) < r3[0] - FLOAT_EPSILON &&
 								(pso_dv_bound_handling == "HYBRID"))
 							{
-								new_dv = new_par_dval[j];
+								new_dv = new_par_dval[k];
 								new_dv = new_dv < lb_val - FLOAT_EPSILON ? lb_val : new_dv;
 								new_dv = new_dv > ub_val + FLOAT_EPSILON ? ub_val : new_dv;
-								new_par_dval[j] = new_dv;
-								new_par_dval[j] = new_dv;
+								new_par_dval[k] = new_dv;
+								new_par_dval[k] = new_dv;
 								break;
 							}
 
-							inertia_comp[j] = omega * curr_vel;
-							cog_comp[j] = cog_const * r1[0] * (p_best[j] - curr_dv);
-							social_comp[j] = social_const * r2[0] * (g_best[j] - curr_dv);
+							inertia_comp[k] = omega * curr_vel;
+							cog_comp[k] = cog_const * r1[0] * (p_best[k] - curr_dv);
+							social_comp[k] = social_const * r2[0] * (g_best[k] - curr_dv);
 
-							curr_vel = inertia_comp[j] + cog_comp[j] + social_comp[j];
+							curr_vel = inertia_comp[k] + cog_comp[k] + social_comp[k];
 
 							double vmax = pso_vmax[dv_names[j]];
 							if (curr_vel > vmax + FLOAT_EPSILON) {
@@ -4888,9 +5917,9 @@ pair<ParameterEnsemble, ParameterEnsemble> MOEA::get_updated_pso_velocity(Parame
 								curr_vel = -vmax;
 							}
 							new_dv = curr_dv + curr_vel;
-							new_par_dval[j] = new_dv;
-							//new_par_vel[j] = curr_vel;
-							new_par_vel[j] = new_dv - cur_real[j];
+							new_par_dval[k] = new_dv;
+							//new_par_vel[k] = curr_vel;
+							new_par_vel[k] = new_dv - cur_real[k];
 						}
 						else
 							throw_moea_error("invalid pso_dv_bound_handling option. Choose between REPERTURB, CLAMP, or HYBRID");
@@ -4980,7 +6009,7 @@ vector<string> MOEA::get_pso_gbest_solutions(int num_reals, ParameterEnsemble& _
 		while (true)
 		{
 			working = nondom_solutions;
-			shuffle(working.begin(), working.end(), rand_gen);
+			portable_shuffle(working, rand_gen);
 			r = uniform_draws(nondom_solutions.size(), 0.0, 1.0, rand_gen);
 			for (int i = 0; i < r.size(); i++)
 				if (fitness[working[i]] >= r[i] - FLOAT_EPSILON)
@@ -5050,7 +6079,7 @@ ParameterEnsemble MOEA::generate_pso_population(int num_members, ParameterEnsemb
 		current_pso_lineage_map[real_name] = new_name;
 		new_names.push_back(new_name);
 		primary_parent_map[new_name] = real_name;
-		lin << new_name << "," << real_name << ",," << endl;
+		write_lineage(lin, new_name, vector<string>{real_name});
 
 	}
 	cur_velocity.set_real_names(new_names);
@@ -5266,7 +6295,7 @@ ParameterEnsemble MOEA::generate_simplex_population(int num_members, ParameterEn
     int i_last;
     Parameters lbnd = pest_scenario.get_ctl_parameter_info().get_low_bnd(dv_names);
     Parameters ubnd = pest_scenario.get_ctl_parameter_info().get_up_bnd(dv_names);
-    ParamTransformSeq bts = pest_scenario.get_base_par_tran_seq();
+    const ParamTransformSeq& bts = pest_scenario.get_base_par_tran_seq();
     bts.ctl2numeric_ip(lbnd);
     bts.ctl2numeric_ip(ubnd);
 
@@ -5297,7 +6326,8 @@ ParameterEnsemble MOEA::generate_simplex_population(int num_members, ParameterEn
         //now generate the step factor reflections
         for (auto& f : step_factors)
         {
-            new_reals.row(i_newreal) = reflected * f;
+            //the reflected point: the centroid plus the scaled step away from the worst
+            new_reals.row(i_newreal) = best_centroid + (reflected * f);
             //get a new name for this individual
             ss.str("");
             ss << "simplex_k" << k << "_f" << setprecision(2) << f;
@@ -5305,7 +6335,7 @@ ParameterEnsemble MOEA::generate_simplex_population(int num_members, ParameterEn
             new_member_names.push_back(new_name);
             i_newreal++;
             //write the lineage info
-            lin << new_name << "," << current_name << endl;
+            write_lineage(lin, new_name, vector<string>{current_name});
             primary_parent_map[new_name] = current_name;
         }
     }
@@ -5380,7 +6410,7 @@ ParameterEnsemble MOEA::generate_diffevol_population(int num_members, ParameterE
 		adaptive_cr = true;
 	Parameters lbnd = pest_scenario.get_ctl_parameter_info().get_low_bnd(dv_names);
 	Parameters ubnd = pest_scenario.get_ctl_parameter_info().get_up_bnd(dv_names);
-	ParamTransformSeq bts = pest_scenario.get_base_par_tran_seq();
+	const ParamTransformSeq& bts = pest_scenario.get_base_par_tran_seq();
 	bts.ctl2numeric_ip(lbnd);
 	bts.ctl2numeric_ip(ubnd);
 	int tries = 0;
@@ -5388,7 +6418,7 @@ ParameterEnsemble MOEA::generate_diffevol_population(int num_members, ParameterE
 	map<string,string> primary_parent_map;
 	while (i < num_members)
     {
-		selected = selection(4, _dp, mattype);
+		selected = selection(4, _dp, get_mattype());
 		if (adaptive_f)
 		{
 			if (uniform_draws(1, 0.0, 1.0, rand_gen)[0] > 0.1)
@@ -5419,7 +6449,7 @@ ParameterEnsemble MOEA::generate_diffevol_population(int num_members, ParameterE
 		cr_vals = uniform_draws(_dp.shape().second, 0.0, 1.0, rand_gen);
 		
 		//get the R values for this member;
-		shuffle(r_int_vec.begin(), r_int_vec.end(), rand_gen);
+		portable_shuffle(r_int_vec, rand_gen);
 		r = r_int_vec[0];
 
 		//only change dec vars
@@ -5447,10 +6477,12 @@ ParameterEnsemble MOEA::generate_diffevol_population(int num_members, ParameterE
 		new_name = get_new_member_name("de");
 		new_member_names.push_back(new_name);
         primary_parent_map[new_name] = real_names[selected[0]];
-		lin << new_name;
-		for (auto idx : selected)
-			lin << "," << real_names[idx];
-		lin << endl;
+		{
+			vector<string> _par;
+			for (auto idx : selected)
+				_par.push_back(real_names[idx]);
+			write_lineage(lin, new_name, _par);
+		}
 		new_reals.row(i) = y;
 		i++;
 	}
@@ -5486,8 +6518,10 @@ ParameterEnsemble MOEA::generate_pm_population(int num_members, ParameterEnsembl
 {
 	message(1, "generating PM population of size", num_members);
 	_dp.transform_ip(ParameterEnsemble::transStatus::NUM);
-	Parameters lbnd = pest_scenario.get_ctl_parameter_info().get_low_bnd(dv_names);
-	Parameters ubnd = pest_scenario.get_ctl_parameter_info().get_up_bnd(dv_names);
+	//bounds for every column in dp, not just the dec vars: dp can also hold adjustable pars
+	//that are not dec vars, and a missing name read as bounds of 0 and 0
+	Parameters lbnd = pest_scenario.get_ctl_parameter_info().get_low_bnd(_dp.get_var_names());
+	Parameters ubnd = pest_scenario.get_ctl_parameter_info().get_up_bnd(_dp.get_var_names());
 	pest_scenario.get_base_par_tran_seq().ctl2numeric_ip(lbnd);
 	pest_scenario.get_base_par_tran_seq().ctl2numeric_ip(ubnd);
 	vector<int> selected;
@@ -5516,7 +6550,7 @@ ParameterEnsemble MOEA::generate_pm_population(int num_members, ParameterEnsembl
 	map<string,string> primary_parent_map;
 	while (imember < num_members)
 	{
-		selected = selection(1, _dp, mattype);
+		selected = selection(1, _dp, get_mattype());
 		parent = _dp.get_real_vector(selected[0]);
 		if (adaptive_mr)
 			mut_prob = parent[var_map[MR_NAME]];
@@ -5532,10 +6566,12 @@ ParameterEnsemble MOEA::generate_pm_population(int num_members, ParameterEnsembl
 		imember++;
 		new_name = get_new_member_name("pm");
 		new_member_names.push_back(new_name);
-		lin << new_name;
-		for (auto idx : selected)
-			lin << "," << real_names[idx];
-		lin << endl;
+		{
+			vector<string> _par;
+			for (auto idx : selected)
+				_par.push_back(real_names[idx]);
+			write_lineage(lin, new_name, _par);
+		}
 		primary_parent_map[new_name] = real_names[selected[0]];
 	}
 
@@ -5564,7 +6600,7 @@ ParameterEnsemble MOEA::generate_pm_population(int num_members, ParameterEnsembl
  *
  * @return Description.
  */
-vector<int> MOEA::selection(int num_to_select, ParameterEnsemble& _dp, MouMateType& _mattype)
+vector<int> MOEA::selection(int num_to_select, ParameterEnsemble& _dp, MouMateType _mattype)
 {
 	int i_member = 0, p1_idx,p2_idx;
 	vector<int> member_count, working_count, selected, r_int_vec;
@@ -5575,13 +6611,43 @@ vector<int> MOEA::selection(int num_to_select, ParameterEnsemble& _dp, MouMateTy
 	for (int i = 0; i < _dp.shape().first; i++)
 		r_int_vec.push_back(i);
 	set<int> selected_members;
+	//the members in the order they were drawn - a set hands them back in row order, which
+	//made the lowest row of every draw the first parent
+	vector<int> selected_order;
 	string s1, s2;
 	int tries = 0;
-	while (selected_members.size() < num_to_select)
+
+	// How many DISTINCT members this population can actually supply.
+	//
+	// A pass needs TWO unselected members to do anything - p1 and p2 must both be fresh, and
+	// the shuffle makes them distinct - but the tournament path only ever adds ONE of them.
+	// So once a single unselected member is left, no pass can proceed: asking for N distinct
+	// from a population of N never returns. That is not hypothetical, it hung pestpp-mou for
+	// 82 minutes on CI - a population of exactly 4, which error_min_members permits, with
+	// num_to_select == 4 - and it would have run forever.
+	//
+	// A population of 1 is worse still: working_count[1] below is then an out-of-bounds read.
+	int n_members = (int)member_count.size();
+	int n_distinct = (_mattype == MouMateType::TOURNAMENT)
+		? min(num_to_select, n_members - 1)   // tournament tops out one short of the population
+		: min(num_to_select, n_members);
+	if (n_members < 2)
+		n_distinct = 0;                       // nothing to hold a tournament between
+	n_distinct = max(n_distinct, 0);
+
+	while ((int)selected_members.size() < n_distinct)
 	{
+		// FIRST, not last. This used to sit at the bottom of the loop, below two `continue`s,
+		// so on the one path that actually spins - both draws already selected - it was never
+		// reached and the guard could not fire. A bound that the stuck case skips is not a
+		// bound.
+		tries++;
+		if (tries > 1000000000)
+			throw_moea_error("selection process appears to be stuck in an infinite loop...");
+
 		working_count = member_count;//copy member count index to working count
 		// sampled with replacement
-		shuffle(working_count.begin(), working_count.end(), rand_gen); //randomly shuffle working count
+		portable_shuffle(working_count, rand_gen); //randomly shuffle working count
 		//just take the first two since this should change each time thru
 		p1_idx = working_count[0];
 		if (selected_members.find(p1_idx) != selected_members.end())
@@ -5593,27 +6659,39 @@ vector<int> MOEA::selection(int num_to_select, ParameterEnsemble& _dp, MouMateTy
 		s2 = real_names[p2_idx];
 		if (_mattype==MouMateType::TOURNAMENT)
 		{
-			if (objectives.compare_two(s1, s2, envtype))
-				selected_members.emplace(p1_idx);
-			else
-				selected_members.emplace(p2_idx);
+			int winner = objectives.compare_two(s1, s2, get_envtype()) ? p1_idx : p2_idx;
+			selected_members.emplace(winner);
+			selected_order.push_back(winner);
 		}
 		else if (_mattype == MouMateType::RANDOM)
 		{
 			selected_members.emplace(p1_idx);
-			if (selected_members.size() == num_to_select)
+			selected_order.push_back(p1_idx);
+			if ((int)selected_members.size() == n_distinct)
 				break;
 			selected_members.emplace(p2_idx);
+			selected_order.push_back(p2_idx);
 		}
 		else
 		{
 			throw_moea_error("selector error: unrecognized MouMatingType, should be 'random' or 'tournament'");
 		}
-		tries++;
-		if (tries > 1000000000)
-			throw_moea_error("selection process appears to be stuck in an infinite loop...");
 	}
-	vector<int> members(selected_members.begin(), selected_members.end());
+	vector<int> members = selected_order;
+
+	// Callers index selected[0..num_to_select-1] unconditionally, so the contract is a
+	// fixed-LENGTH result - clamping the count alone would just move the hang to an
+	// out-of-bounds read. Where the population cannot supply that many distinct members, pad
+	// by sampling from the ones it did supply, with replacement, which is what the comment
+	// above has always claimed this does. A repeated parent gives the DE generator a zero
+	// difference term, and its own (x - y) check already treats that as a candidate to skip.
+	while ((int)members.size() < num_to_select)
+	{
+		if (members.empty())
+			members.push_back(0);             // degenerate: a single-member population
+		else
+			members.push_back(members[uniform_int_draws(1, 0, (int)members.size() - 1, rand_gen)[0]]);
+	}
 	return members;
 }
 
@@ -5652,8 +6730,10 @@ ParameterEnsemble MOEA::generate_sbx_population(int num_members, ParameterEnsemb
 	vector<string> _dv_names = _dp.get_var_names();
 	string new_name;
 
-	Parameters lbnd = pest_scenario.get_ctl_parameter_info().get_low_bnd(dv_names);
-	Parameters ubnd = pest_scenario.get_ctl_parameter_info().get_up_bnd(dv_names);
+	//bounds for every column in dp, not just the dec vars: dp can also hold adjustable pars
+	//that are not dec vars, and a missing name read as bounds of 0 and 0
+	Parameters lbnd = pest_scenario.get_ctl_parameter_info().get_low_bnd(_dp.get_var_names());
+	Parameters ubnd = pest_scenario.get_ctl_parameter_info().get_up_bnd(_dp.get_var_names());
 	pest_scenario.get_base_par_tran_seq().ctl2numeric_ip(lbnd);
 	pest_scenario.get_base_par_tran_seq().ctl2numeric_ip(ubnd);
 	Eigen::VectorXd parent1, parent2;
@@ -5666,7 +6746,7 @@ ParameterEnsemble MOEA::generate_sbx_population(int num_members, ParameterEnsemb
 	map<string,string> primary_parent_map;
 	while (i_member < num_members)
 	{
-		selected = selection(2, _dp, mattype);
+		selected = selection(2, _dp, get_mattype());
 		p1_idx = selected[0];
 		p2_idx = selected[1];
 
@@ -5692,15 +6772,17 @@ ParameterEnsemble MOEA::generate_sbx_population(int num_members, ParameterEnsemb
 		//put the two children into the child population
 		new_reals.row(i_member) = children.first;
 		new_name = get_new_member_name("sbx");
-		lin << new_name << "," << real_names[p1_idx] << "," << real_names[p2_idx] << endl;
+		write_lineage(lin, new_name, vector<string>{real_names[p1_idx], real_names[p2_idx]});
 		new_member_names.push_back(new_name);
+		//both children need a parent for their per-member fixed values, not just the second
+		primary_parent_map[new_name] = real_names[p1_idx];
 		//cout << i_member << "," << p1_idx << "," << p2_idx << new_names[new_names.size() - 1] << endl;
 		i_member++;
 		if (i_member >= num_members)
 			break;
 		new_reals.row(i_member) = children.second;
 		new_name = get_new_member_name("sbx");
-		lin << new_name << "," << real_names[p1_idx] << "," << real_names[p2_idx] << endl;
+		write_lineage(lin, new_name, vector<string>{real_names[p1_idx], real_names[p2_idx]});
 		new_member_names.push_back(new_name);
 		primary_parent_map[new_name] = real_names[p1_idx];
 		//cout << i_member << "," << p1_idx << "," << p2_idx << new_names[new_names.size() -1] << endl;
@@ -5713,7 +6795,7 @@ ParameterEnsemble MOEA::generate_sbx_population(int num_members, ParameterEnsemb
 	ParameterEnsemble tmp_dp(&pest_scenario, &rand_gen, new_reals, new_member_names, _dp.get_var_names());
 	tmp_dp.set_trans_status(ParameterEnsemble::transStatus::NUM);
 
-	//if (find(gen_types.begin(),gen_types.end(),MouGenType::PM) == gen_types.end())
+	//if (find(get_gen_types().begin(),get_gen_types().end(),MouGenType::PM) == get_gen_types().end())
 	gauss_mutation_ip(tmp_dp);
 	//generate_pm_population(tmp_dp.shape().first, tmp_dp);
 	
@@ -5837,7 +6919,7 @@ void MOEA::save_populations(ParameterEnsemble& _dp, ObservationEnsemble& _op, st
 	ss << "saved decision variable population of size " << _dp.shape().first << " X " << _dp.shape().second << " to '" << name << "'";
 	message(1, ss.str());
 	ss.str("");
-	if (((save_every > 0) && (iter % save_every == 0)) || (iter == pest_scenario.get_control_info().noptmax) || (force_save))
+	if (((pest_scenario.get_pestpp_options().get_mou_save_population_every() > 0) && (iter % pest_scenario.get_pestpp_options().get_mou_save_population_every() == 0)) || (iter == pest_scenario.get_control_info().noptmax) || (force_save))
 	{
 		ss << file_manager.get_base_filename() << "." << iter;
 		if (tag.size() > 0)
@@ -5905,7 +6987,7 @@ void MOEA::save_populations(ParameterEnsemble& _dp, ObservationEnsemble& _op, st
 		ss << "saved prior information population of size " << _dpi.shape().first << " X " << _dpi.shape().second << " to '" << name << "'";
 		message(1, ss.str());
 		ss.str("");
-		if (((save_every > 0) && (iter % save_every == 0)) || (iter == pest_scenario.get_control_info().noptmax) || (force_save))
+		if (((pest_scenario.get_pestpp_options().get_mou_save_population_every() > 0) && (iter % pest_scenario.get_pestpp_options().get_mou_save_population_every() == 0)) || (iter == pest_scenario.get_control_info().noptmax) || (force_save))
 		{
 			ss << file_manager.get_base_filename() << "." << iter;
 			if (tag.size() > 0)
@@ -5964,7 +7046,7 @@ void MOEA::save_populations(ParameterEnsemble& _dp, ObservationEnsemble& _op, st
 	ss << "saved observation population of size " << _op.shape().first << " X " << _op.shape().second << " to '" << name << "'";
 	message(1, ss.str());
 
-	if ((save_every > 0) && (iter % save_every == 0))
+	if ((pest_scenario.get_pestpp_options().get_mou_save_population_every() > 0) && (iter % pest_scenario.get_pestpp_options().get_mou_save_population_every() == 0))
 	{
 		ss.str("");
 		ss << file_manager.get_base_filename() << "." << iter;
@@ -6395,7 +7477,8 @@ void MOEA::get_sbx_child_values(const double& p1, const double& p2, const double
 	{
 		betaq = pow((1.0 / (2.0 - (rnd * alpha))), (1.0 / (eta + 1.0)));
 	}
-	c2 = 0.5 * ((y1 + y2) - betaq * (y2 - y1));
+	//the second child sits above the midpoint (plus betaq), the first below it
+	c2 = 0.5 * ((y1 + y2) + betaq * (y2 - y1));
 	c2 = max(lbnd, c2);
 	c2 = min(ubnd, c2);
 

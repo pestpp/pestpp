@@ -6,6 +6,7 @@
 #include <string>
 #include <cctype>
 #include <fstream>
+#include <filesystem>
 #include <iostream>
 #include <sstream>
 #include <vector>
@@ -27,6 +28,7 @@
 
 
 
+#include <limits>
 #include "utilities.h"
 #include "system_variables.h"
 
@@ -767,6 +769,20 @@ void read_par(ifstream &fin, Parameters &pars)
 
 bool check_exist_in(std::string filename)
 {
+	// is_regular_file FIRST, and then still open it.  the two answer different questions and
+	// both matter: on posix an ifstream opens a DIRECTORY quite happily and reports good(),
+	// so the open on its own says "yes, readable" for a path that windows rejects - the same
+	// control file then behaves differently on two platforms.  and is_regular_file on its own
+	// only says a directory entry of the right kind is there, not that this process can get at
+	// the bytes, which is what permissions, ACLs and a windows sharing lock decide.
+	//
+	// the error_code overload rather than the throwing one: a path that cannot be examined is
+	// a "no", not a reason to bring the run down.
+	std::error_code ec;
+	if (!std::filesystem::is_regular_file(filename, ec))
+	{
+		return false;
+	}
 	std::ifstream f(filename.c_str());
 	if (f.good())
 	{
@@ -942,11 +958,11 @@ bool parse_string_arg_to_bool(string arg)
 	}
 	else
 	{
-		bool barg;
-		transform(arg.begin(), arg.end(), arg.begin(), ::tolower);
-		istringstream is(arg);
-		is >> boolalpha >> barg;
-		return barg;
+		if ((arg == "T") || (arg == "TRUE"))
+			return true;
+		if ((arg == "F") || (arg == "FALSE"))
+			return false;
+		throw runtime_error("parse_string_arg_to_bool() error: '" + arg + "' is not one of true, false, t, f or an integer");
 	}
 }
 
@@ -1404,10 +1420,15 @@ bool read_binary(const string &filename, vector<string> &row_names, vector<strin
 			in.read((char*)&(j), sizeof(j));
 			in.read((char*)&(data), sizeof(data));
 
+			// i_rec, not n. this format reads i and j straight from the file and never touches
+			// n, so these two messages were printing whatever was on the stack as the record
+			// number. they only fire on an already corrupt file, which is exactly when the
+			// number has to be right. the old-format loop below is different - there n IS read
+			// from the file and is the real index, so it prints n on purpose.
 			if ((i >= n_obs_and_pi) || (i < 0))
-				cout << "invalid 'i':" << i << " at " << n << " data:" << data << " j: " << j << endl;
+				cout << "invalid 'i':" << i << " at " << i_rec << " data:" << data << " j: " << j << endl;
 			if ((j >= n_par) || (j < 0))
-				cout << "invalid 'j':" << j << " at " << n << " data:" << data << " i: " << i << endl;
+				cout << "invalid 'j':" << j << " at " << i_rec << " data:" << data << " i: " << i << endl;
 			triplet_list.push_back(Eigen::Triplet<double>(i, j, data));
 		}
 		matrix.resize(n_obs_and_pi, n_par);
@@ -1511,7 +1532,9 @@ void save_binary(const string &filename, const vector<string> &row_names, const 
 		
 	//mx_rlen = max_element(row_names.begin(), row_names.end()) - row_names.begin();
 	//mx_clen = max_element(col_names.begin(), col_names.end()) - col_names.begin();
-	if ((mx_rlen > 20) || (mx_clen > 12))
+	// the old format also can't hold a matrix with nrow * ncol > 2^31 - 1
+	bool too_big = (double)row_names.size() * (double)col_names.size() > (double)std::numeric_limits<int>::max();
+	if ((mx_rlen > 20) || (mx_clen > 12) || (too_big))
 		save_binary_extfmt(filename, row_names, col_names, matrix);
 	else
 		save_binary_orgfmt(filename, row_names, col_names, matrix);
@@ -1690,6 +1713,9 @@ void prep_save_dense_binary(ofstream& out,const vector<string>& col_names)
 
 void save_binary_orgfmt(const string &filename, const vector<string> &row_names, const vector<string> &col_names, const Eigen::SparseMatrix<double> &matrix)
 {
+	// each entry's position is stored as one 4 byte integer, row + 1 + col * nrow
+	if ((double)row_names.size() * (double)col_names.size() > (double)std::numeric_limits<int>::max())
+		throw runtime_error("save_binary_orgfmt() error: matrix is too big for this format (nrow * ncol > 2^31 - 1), use the extended format");
 	ofstream jout(filename, ios::out | ios::binary);
 	int n_par = col_names.size();
 	int n_obs_and_pi = row_names.size();
@@ -1758,7 +1784,8 @@ ExternalCtlFile::ExternalCtlFile(const string& _line, bool _cast) :
 vector<string> pest_utils::ExternalCtlFile::get_row_vector(int idx, vector<string> include_cols)
 {
 	stringstream ss;
-	if (data.find(idx) == data.end())
+	int pos = row_pos(idx);
+	if (pos < 0)
 	{
 		ss.str("");
 		ss << "get_row_map() error: idx: " << idx << " not found";
@@ -1770,23 +1797,21 @@ vector<string> pest_utils::ExternalCtlFile::get_row_vector(int idx, vector<strin
 	//if no include_cols, then dont sweat missing vals...
 	if (include_cols.size() == 0)
 	{
-		for (auto col : col_names)
+		for (int icol = 0; icol < col_names.size(); icol++)
 		{
-			sval = data[idx][col];
-			rvector.push_back(sval);
+			rvector.push_back(cell(pos, icol));
 		}
 	}
 	else
 	{
-		set<string> cnames = get_col_set();
-		
 		for (auto col : include_cols)
 		{
 			//check exists
-			if (cnames.find(col) == cnames.end())
+			int icol = col_pos(col);
+			if (icol < 0)
 				throw_externalctrlfile_error("get_row_vector() error: include_col '" + col + "' not found in col names");
 			//check missing val
-			sval = data[idx][col];
+			sval = cell(pos, icol);
 			if (sval == missing_val)
 			{
 				ss.str("");
@@ -1803,18 +1828,13 @@ vector<string> pest_utils::ExternalCtlFile::get_row_vector(int idx, vector<strin
 
 vector<string> ExternalCtlFile::get_col_string_vector(string col_name)
 {
-	stringstream ss;
-	set<string> cnames = get_col_set();
-	if (cnames.find(col_name) == cnames.end())
+	int icol = col_pos(col_name);
+	if (icol < 0)
 		throw_externalctrlfile_error("get_col_string_vector() error: col_name '" + col_name + "' not in col_names");
-	string sval;
-	vector<string> col_vector;
-	for (auto ro : row_order)
-	{
-		sval = data[ro][col_name];
-		col_vector.push_back(sval);
-	}
-	return col_vector;
+	//a column that wasn't kept reads back as all empty
+	if (col_data[icol].size() != row_order.size())
+		return vector<string>(row_order.size(), "");
+	return col_data[icol];
 }
 
 map<string, string> pest_utils::ExternalCtlFile::get_row_map(string key, string col_name, vector<string> include_cols)
@@ -1839,8 +1859,8 @@ void ExternalCtlFile::set_data_value(const string& row_name, const string &col_n
 	int row_idx = idx_map[row_name];
 
 
-	set<string> col_names = get_col_set();
-	if (col_names.find(col_name) == col_names.end()) {
+	int icol = col_pos(col_name);
+	if (icol < 0) {
 		if (forgive) {
 			return;
 		}
@@ -1848,13 +1868,16 @@ void ExternalCtlFile::set_data_value(const string& row_name, const string &col_n
 			throw_externalctrlfile_error("set_data_value(): col_name '"+col_name + "' not found");
 		}
 	}
-	data.at(row_idx).at(col_name) = value;
+	if (col_data[icol].size() != row_order.size())
+		throw_externalctrlfile_error("set_data_value(): col_name '" + col_name + "' was not kept when the file was read");
+	col_data[icol].at(row_idx) = value;
 }
 
 map<string, string> pest_utils::ExternalCtlFile::get_row_map(int idx, vector<string> include_cols)
 {
 	stringstream ss;
-	if (data.find(idx) == data.end())
+	int pos = row_pos(idx);
+	if (pos < 0)
 	{
 		ss.str("");
 		ss << "get_row_map() error: idx: " << idx << " not found";
@@ -1864,20 +1887,27 @@ map<string, string> pest_utils::ExternalCtlFile::get_row_map(int idx, vector<str
 	//if no include_cols, dont sweat missing vals
 	if (include_cols.size() == 0)
 	{
-		return data[idx];
+		//just the columns that were kept, same as before
+		map<string, string> rmap;
+		for (int icol = 0; icol < col_names.size(); icol++)
+		{
+			if (col_data[icol].size() == row_order.size())
+				rmap[col_names[icol]] = col_data[icol][pos];
+		}
+		return rmap;
 	}
 	else
 	{
 		map<string, string> rmap;
-		set<string> cnames = get_col_set();
 		string sval;
 		for (auto col : include_cols)
 		{
 			//check exists
-			if (cnames.find(col) == cnames.end())
+			int icol = col_pos(col);
+			if (icol < 0)
 				throw_externalctrlfile_error("get_row_map() error: include_col '" + col + "' not found in col names");
 			//check missing val
-			sval = data[idx][col];
+			sval = cell(pos, icol);
 			if (sval == missing_val)
 			{
 				ss.str("");
@@ -1963,7 +1993,15 @@ void ExternalCtlFile::read_file(ofstream& f_rec)
 		}
 			
 	}
-	map<string, string> row_map;
+	//one list per column. only the columns asked for with set_read_cols() (all of them if
+	//none were asked for) get filled - the others stay empty and read back as ""
+	col_data.clear();
+	col_data.resize(hsize);
+	row_order.clear();
+	vector<bool> store(hsize, true);
+	if (read_cols.size() > 0)
+		for (int i = 0; i < hsize; i++)
+			store[i] = read_cols.find(col_names[i]) != read_cols.end();
 	vector<string> tokens, temp_tokens,quote_tokens;
 	string ddelim;
 	int lcount = 1,last_size;
@@ -2054,10 +2092,9 @@ void ExternalCtlFile::read_file(ofstream& f_rec)
             ss << "line:" << next_line;
 			throw_externalctrlfile_error(ss.str());
 		}
-		row_map.clear();
 		for (int i = 0; i < hsize; i++)
-			row_map[col_names[i]] = strip_cp(tokens[i], "both");
-		data[lcount - 1] = row_map;
+			if (store[i])
+				col_data[i].push_back(strip_cp(tokens[i], "both"));
 		row_order.push_back(lcount - 1);
 		lcount++;
 	}
@@ -2076,19 +2113,48 @@ void ExternalCtlFile::keep_cols(set<string>& keep_cols)
 		if (keep_upper.find(c) != keep_upper.end())
 			keep.push_back(c);
 	}
-	if (keep.size() == 0)
+	set<string> skeep(keep.begin(), keep.end());
+	for (int i = 0; i < col_names.size(); i++)
 	{
-		data.clear();
-		return;
+		if (skeep.find(col_names[i]) == skeep.end())
+			//swap with an empty list so the memory actually goes
+			vector<string>().swap(col_data[i]);
 	}
-	map<string, string> t;
-	for (auto& d : data)
-	{
-		t.clear();
-		for (auto k : keep)
-			t[k] = d.second[k];
-		d.second = t;
-	}
+}
+
+void ExternalCtlFile::set_read_cols(const set<string>& cols)
+{
+	read_cols.clear();
+	for (auto& c : cols)
+		read_cols.emplace(upper_cp(c));
+}
+
+int ExternalCtlFile::row_pos(int idx) const
+{
+	//row_order is always increasing (line numbers), and is just 0,1,2... unless the file had
+	//comment lines, so check the easy case first
+	if ((idx >= 0) && (idx < row_order.size()) && (row_order[idx] == idx))
+		return idx;
+	auto it = lower_bound(row_order.begin(), row_order.end(), idx);
+	if ((it == row_order.end()) || (*it != idx))
+		return -1;
+	return distance(row_order.begin(), it);
+}
+
+int ExternalCtlFile::col_pos(const string& col) const
+{
+	for (int i = 0; i < col_names.size(); i++)
+		if (col_names[i] == col)
+			return i;
+	return -1;
+}
+
+const string& ExternalCtlFile::cell(int pos, int icol) const
+{
+	static const string empty;
+	if (col_data[icol].size() != row_order.size())
+		return empty;
+	return col_data[icol][pos];
 }
 
 void ExternalCtlFile::parse_control_record()
@@ -2165,11 +2231,10 @@ bool ExternalCtlFile::isduplicated(string col_name)
 	if (cnames.find(col_name) == cnames.end())
 		throw_externalctrlfile_error("isduplicated() error: col_name '" + col_name + "' not in col_names");
 	cnames.clear();
-	for (auto kv : data)
-	{
-		cnames.insert(kv.second[col_name]);
-	}
-	if (cnames.size() != data.size())
+	int icol = col_pos(col_name);
+	for (int pos = 0; pos < row_order.size(); pos++)
+		cnames.insert(cell(pos, icol));
+	if (cnames.size() != row_order.size())
 		return true;
 	return false;
 }
@@ -2228,8 +2293,9 @@ string get_time_string_short()
 	return t_str;
 }
 
-int quit_file_found()
+int quit_file_found(std::vector<std::string>& args)
 {
+    args.clear();
     ifstream i(QUIT_FILENAME);
     int itoken = 0;
     if (i.good()) {
@@ -2251,6 +2317,11 @@ int quit_file_found()
                 cout << "pest.stp file with '3' found, pausing not supported...continuing" << endl;
                 return 0;
             }
+            // tokens 1..n - right now only 6 uses one (the run id to give up on). they were
+            // always getting parsed and thrown away, so handing them back is free and means we
+            // dont have to change the file format again next time something needs an argument.
+            for (size_t j = 1; j < tokens.size(); ++j)
+                args.push_back(tokens[j]);
 
             i.close();
             return itoken;
@@ -2258,6 +2329,12 @@ int quit_file_found()
     }
     i.close();
     return itoken;
+}
+
+int quit_file_found()
+{
+    vector<string> args;
+    return quit_file_found(args);
 }
 
 bool try_remove_quit_file()
@@ -2270,6 +2347,20 @@ bool try_remove_quit_file()
         return false;
     }
     return true;
+}
+
+
+bool CmdLine::version_only(int argc, char* argv[])
+{
+	if (argc != 2)
+		return false;
+	string arg = argv[1];
+	transform(arg.begin(), arg.end(), arg.begin(), ::tolower);
+	if ((arg != "-v") && (arg != "--version"))
+		return false;
+	//just the number - no banner, no "processing command line" - so it can be captured
+	cout << string(PESTPP_VERSION) << endl;
+	return true;
 }
 
 
@@ -2288,6 +2379,14 @@ CmdLine::CmdLine(int argc, char* argv[]) :
 #ifdef OS_MAC
     opersys = "apple";
 #endif
+	//a version request is answered before anything is echoed, so stdout carries the version
+	//number alone.  the mains check version_only() themselves ahead of their banners and
+	//never get here with one - this is for anything else that builds a CmdLine directly
+	if (version_only(argc, argv))
+	{
+		version_requested = true;
+		return;
+	}
 for (int i = 0; i < argc; ++i)
 	{
 		org_cmdline_str.append(" ");
@@ -2300,14 +2399,6 @@ for (int i = 0; i < argc; ++i)
 	for (vector<string>::iterator it = lower_cmdline_vec.begin(); it != lower_cmdline_vec.end(); ++it)
 	{
 		transform(it->begin(), it->end(), it->begin(), ::tolower);
-	}
-
-	// check for version flag before anything else
-	if (org_cmdline_vec.size() == 2 && (lower_cmdline_vec[1] == "-v" || lower_cmdline_vec[1] == "--version"))
-	{
-		string version = PESTPP_VERSION;
-		cout << version << endl;
-		exit(0);
 	}
 
 	if (org_cmdline_vec.size() >= 2)
@@ -2443,7 +2534,9 @@ void CmdLine::throw_cmdline_error(string message)
 
 	cerr << " additional options can be found in the PEST++ users manual" << endl;
 	cerr << "--------------------------------------------------------" << endl;
-	exit(1);
+	// the usage block above is the useful output; throw so callers can unwind instead of
+	// having the process (or a host interpreter) killed from inside library code
+	throw PestError("COMMAND LINE ERROR: " + message);
 }
 
 void CmdLine::startup_report(std::ostream &s, string start_string) {
@@ -2455,11 +2548,52 @@ void CmdLine::startup_report(std::ostream &s, string start_string) {
 	s << "in directory: \"" << cwd << "\"" << endl;
 	s << "on host: \"" << w_get_hostname() << "\"" << endl;
 	s << "on a(n) " << opersys << " operating system" << endl;
-#ifdef _DEBUG
-	s << "with debugging configuration" << endl;
+	// what this binary actually is, so a record file identifies its own build.
+	//
+	// this used to key off _DEBUG, which is set by msvc and only when linking the debug
+	// runtime - so every gcc and clang build, and the diagnostic build on every platform,
+	// called itself "release". PESTPP_BUILD_CONFIG comes from cmake, and the assert state is
+	// the part that changes behaviour: with NDEBUG gone, eigen checks its own dimensions and
+	// index bounds on every operation and aborts on a bad one instead of walking off the end.
+#ifdef PESTPP_BUILD_CONFIG
+	s << "build configuration: " << PESTPP_BUILD_CONFIG;
 #else
-	s << "with release configuration" << endl;
+	s << "build configuration: unknown";
 #endif
+#ifdef NDEBUG
+	s << " (asserts off)" << endl;
+#else
+	s << " (asserts ON - diagnostic build, slower than a release build)" << endl;
+#endif
+
+	// what the machine has to work with. worth recording because the two ways a long run dies
+	// without explaining itself are running out of memory and filling the disk, and afterwards
+	// there is nothing left to say which - the record file is what is left.
+	//
+	// available, not free, for both: see the comments on these in system_variables.h. and the
+	// disk figure is for the working directory, not the machine, because that is the one that
+	// fills up and it is often not on the same mount as /.
+	const double to_gb = 1073741824.0;
+	// s is the rec file or cout for the rest of the run, so whatever precision these
+	// lines set sticks to every number written after them.  save it and put it back
+	streamsize org_prec = s.precision();
+	SysMemory mem = get_system_memory();
+	if (mem.valid)
+		s << "machine memory: " << fixed << setprecision(1) << (mem.total_bytes / to_gb)
+		  << " GB total, " << (mem.available_bytes / to_gb) << " GB available" << endl;
+	else
+		s << "machine memory: could not be read on this system" << endl;
+
+	SysStorage disk = get_system_storage(cwd);
+	if (disk.valid)
+		s << "storage in working directory: " << fixed << setprecision(1)
+		  << (disk.total_bytes / to_gb) << " GB total, "
+		  << (disk.available_bytes / to_gb) << " GB available" << endl;
+	else
+		s << "storage in working directory: could not be read" << endl;
+	s.unsetf(ios_base::floatfield);
+	s.precision(org_prec);
+
 	if (start_string.size() > 0)
 		s << "started at " << start_string << endl << endl;
 }
@@ -2467,7 +2601,251 @@ void CmdLine::startup_report(std::ostream &s, string start_string) {
 // end of namespace pest_utils
 }
 
+void pest_utils::report_fatal_error(const std::string& rec_filename, const std::string& what)
+{
+	cout << "Error condition prevents further execution: " << endl << what << endl;
+	if (rec_filename.size() == 0)
+		return;
+	ofstream frec(rec_filename, ios::app);
+	if (frec.good())
+		frec << endl << "Error condition prevents further execution: " << endl << what << endl;
+}
 
+bool pest_utils::run_command(const std::string& cmd_string,
+	pest_utils::thread_flag* terminate, bool should_echo, int sleep_ms)
+{
+#ifdef OS_WIN
+	//create a job object to track child and grandchild process
+	HANDLE job = CreateJobObject(NULL, NULL);
+	if (job == NULL) throw PestError("could not create job object handle");
+	JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli = { 0 };
+	jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+	if (0 == SetInformationJobObject(job, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli)))
+	{
+		throw PestError("could not assign job limit flag to job object");
+	}
+            if (should_echo)
+        cout << pest_utils::get_time_string() << " calling forward run command: '" << cmd_string << "' " << endl;
+	//start the command
+	PROCESS_INFORMATION pi;
+	try
+	{
+		std::string cmd_copy = cmd_string;
+			pi = start(cmd_copy);
+	}
+	catch (...)
+	{
+		throw std::runtime_error("start_command() failed for command: " + cmd_string);
+	}
+	if (0 == AssignProcessToJobObject(job, pi.hProcess))
+	{
+		throw PestError("could not add process to job object: " + cmd_string);
+	}
+	DWORD pid = pi.dwProcessId;
+            if (should_echo)
+	    cout << "...pid: " << pid << endl;
+	DWORD exitcode;
+	while (true)
+	{
+                //sleep
+		std::this_thread::sleep_for(std::chrono::milliseconds(sleep_ms));
+		//check if process is still active
+		GetExitCodeProcess(pi.hProcess, &exitcode);
+		//if the process ended, break
+		if (exitcode != STILL_ACTIVE)
+		{
+			if (exitcode != 0)
+			{
+					cout << "exit_code: " << exitcode << endl;
+				throw std::runtime_error("GetExitCodeProcess() returned error status for command: " + cmd_string);
+			}
+                    if (should_echo)
+                    {
+                        cout << "...exit_code: " << exitcode << endl;
+                    }
+			break;
+		}
+		//else cout << exitcode << "...still waiting for command " << cmd_string << endl;
+		//check for termination flag
+		if (((terminate != nullptr) && terminate->get()))
+		{
+                    if (should_echo)
+			    std::cout << "received terminate signal" << std::endl;
+			//try to kill the process
+			bool success = (CloseHandle(job) != 0);
 
+			//bool success = TerminateProcess(pi.hProcess, 0);
+			if (!success)
+			{
+					throw std::runtime_error("unable to terminate process for command: " + cmd_string);
+			}
+			return false;   // cancelled
 
+			break;
+		}
 
+	}
+#endif
+
+#ifdef OS_LINUX
+            if (should_echo)
+                cout << pest_utils::get_time_string() << " calling forward run command: '" << cmd_string << "' " << endl;
+	//start the command
+	std::string cmd_copy = cmd_string;
+		int command_pid = start(cmd_copy);
+            if (should_echo)
+	    cout << "...pid: " << command_pid << endl;
+	while (true)
+	{
+                std::this_thread::sleep_for(std::chrono::milliseconds(sleep_ms));
+                //check if process is still active
+		int status = 0;
+		pid_t exit_code = waitpid(command_pid, &status, WNOHANG);
+
+                //if the process ended, break
+		if ((exit_code == -1) || (status != 0))
+		{
+                    cout << "exit_code: " << exit_code << endl;
+                    cout << "status: " << status << endl;
+			throw std::runtime_error("waitpid() returned error status for command: " + cmd_string);
+		}
+		else if (exit_code != 0)
+		{
+                    if (should_echo)
+                    {
+                        cout << "...exit_code: " << exit_code << endl;
+                        cout << "...status: " << status << endl;
+                    }
+		    break;
+		}
+		//check for termination flag
+		if (((terminate != nullptr) && terminate->get()))
+		{
+                    if (should_echo)
+			    std::cout << "received terminate signal" << std::endl;
+			//try to kill the process
+			errno = 0;
+			int success = kill(-command_pid, SIGKILL);
+			if (success == -1)
+			{
+					throw std::runtime_error("unable to terminate process for command: " + cmd_string);
+			}
+			return false;   // cancelled
+			break;
+		}
+                //sleep
+
+	}
+#endif
+	return true;
+}
+
+bool pest_utils::run_commands(const std::vector<std::string>& comline_vec,
+	pest_utils::thread_flag* terminate, bool should_echo, int sleep_ms)
+{
+	// Stop at the first cancellation rather than starting the rest - which is what the
+	// original `if (term_break) break;` did, and matters: the commands are a pipeline, so
+	// running step 3 after step 2 was killed would feed it half-written inputs.
+	for (const std::string& cmd_string : comline_vec)
+	{
+		if (!run_command(cmd_string, terminate, should_echo, sleep_ms))
+			return false;
+	}
+	return true;
+}
+
+string pest_utils::read_file_tail(const string& filename, int max_chars)
+{
+	if ((filename.empty()) || (max_chars <= 0))
+		return string();
+
+	// read more raw bytes than we plan to return - the first line is usually a partial one and
+	// gets thrown out, and turning newlines into a separator can make the text longer, not
+	// shorter.
+	const std::streamoff raw_want = (std::streamoff)max_chars * 2 + 256;
+
+	ifstream in(filename, std::ios::binary | std::ios::ate);
+	if (!in.good())
+		return string();
+	std::streamoff size = in.tellg();
+	if (size <= 0)
+		return string();
+	std::streamoff start = (size > raw_want) ? (size - raw_want) : 0;
+	in.seekg(start, std::ios::beg);
+	string raw((size_t)(size - start), '\0');
+	in.read(&raw[0], (std::streamsize)(size - start));
+	raw.resize((size_t)in.gcount());
+	in.close();
+	if (raw.empty())
+		return string();
+
+	// seeking into the middle of the file almost always lands mid-line, and half a line looks
+	// like corruption instead of just being cut off. so skip past the first newline.
+	if (start > 0)
+	{
+		size_t nl = raw.find('\n');
+		if (nl == string::npos)
+			return string();     // one giant line, nowhere safe to cut
+		raw = raw.substr(nl + 1);
+	}
+
+	// mash it into one printable line. NetPackage::reset() quietly drops every byte outside
+	// 32-126 instead of replacing it, so a newline in there would weld two lines into one word
+	// and a utf-8 progress bar would show up as a bunch of fragments. doing it here means what
+	// the master reports is what the file actually said.
+	string out;
+	out.reserve(raw.size());
+	bool pending_break = false;
+	for (size_t i = 0; i < raw.size(); ++i)
+	{
+		char c = raw[i];
+		if ((c == '\n') || (c == '\r'))
+		{
+			if (!out.empty())
+				pending_break = true;
+			continue;
+		}
+		bool printable = ((unsigned char)c >= 32) && ((unsigned char)c <= 126);
+		if (!printable)
+			c = ' ';
+		if ((c == ' ') && (!pending_break) && ((out.empty()) || (out[out.size() - 1] == ' ')))
+			continue;   // squash runs of whitespace
+		if (pending_break)
+		{
+			if (c == ' ')
+				continue;
+			out += " | ";
+			pending_break = false;
+		}
+		out += c;
+	}
+	while ((!out.empty()) && (out[out.size() - 1] == ' '))
+		out.erase(out.size() - 1);
+
+	// cut from the front - the newest text is the whole point, so if it doesnt all fit the old
+	// stuff is what goes.
+	if (out.size() > (size_t)max_chars)
+	{
+		// find the longest chunk off the end that both fits and starts at a line boundary. walk
+		// the boundaries instead of cutting first and fixing it up after - that approach wrecks
+		// a cut that happened to land in the right spot anyway
+		size_t best = string::npos;
+		size_t pos = out.find(" | ");
+		while (pos != string::npos)
+		{
+			if ((out.size() - (pos + 3)) <= (size_t)max_chars)
+			{
+				best = pos + 3;
+				break;
+			}
+			pos = out.find(" | ", pos + 1);
+		}
+		if (best != string::npos)
+			out = out.substr(best);
+		else
+			// the last line by itself is too long - probably a one-line progress bar. keep the
+			// newest characters instead of reporting nothing.
+			out = out.substr(out.size() - (size_t)max_chars);
+	}
+	return out;
+}

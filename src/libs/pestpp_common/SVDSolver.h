@@ -79,6 +79,13 @@ public:
 		ModelRun &optimum_run, RestartController &restart_controller, bool calc_first_jacobian = true);
 	virtual ModelRun iteration_reuse_jac(RunManagerAbstract &run_manager, TerminationController &termination_ctl, ModelRun &base_run, bool rerun_base = true, const std::string &jco_filename = "",const std::string &res_filename="");
 	virtual bool iteration_jac(RunManagerAbstract &run_manager, TerminationController &termination_ctl, ModelRun &base_run, bool calc_init_obs = false, bool restart_runs = false);
+	// The three stages iteration_jac() is built from, in call order. Public so a caller can own
+	// the Jacobian batch - queue it, run it however it likes, harvest it - the same way the API
+	// already owns the ensemble batches. iteration_jac() is now just their composition, so
+	// there is one code path rather than an in-tree one and an API one that drift apart.
+	int  jacobian_prepare(RunManagerAbstract &run_manager, ModelRun &base_run, bool calc_init_obs = false, bool restart_runs = false);
+	void jacobian_run(RunManagerAbstract &run_manager);
+	bool jacobian_process(RunManagerAbstract &run_manager, TerminationController &termination_ctl, ModelRun &base_run);
 	virtual ModelRun iteration_upgrd(RunManagerAbstract &run_manager, TerminationController &termination_ctl, ModelRun &base_run, bool restart_runs = false);
 	virtual void set_svd_package(PestppOptions::SVD_PACK _svd_pack);
 	bool get_phiredswh_flag() const { return phiredswh_flag;}
@@ -91,11 +98,49 @@ public:
 	virtual ~SVDSolver(void);
 	virtual string get_solver_type() const { return svd_solver_type_name; }
 
+	/** The upgraded parameters a given lambda would produce, WITHOUT running anything.
+	 *
+	 * "Give me a lambda, get an upgrade" - the query the lambda loop makes internally, exposed
+	 * so a caller can make it directly. Uses the CURRENT Jacobian and the residuals of
+	 * `base_run`, so it requires a Jacobian to have been filled.
+	 *
+	 * Returns parameters in CTL space, bound- and change-limited exactly as the solver's own
+	 * candidates are - `limit_type` reports which limit bit, if any. This is deliberately the
+	 * limited upgrade rather than the raw one from calc_lambda_upgrade_vec_JtQJ(): the raw
+	 * vector can sit outside the bounds and is not something a caller could run.
+	 *
+	 * DOES NOT adjust the regularization weight. iteration_upgrd() calls dynamic_weight_adj()
+	 * before its candidates when ++reg_use_dynamic is on; doing that here would mean a query
+	 * silently re-weighted the problem for everything afterwards. So with dynamic
+	 * regularization the answer is "the upgrade at the CURRENT weight", which is what the
+	 * solver would produce only if it were not about to re-weight. Identical either way when
+	 * dynamic regularization is off, which is the common case.
+	 */
+	Parameters compute_upgrade(double lambda, ModelRun& base_run, Pest::LimitType& limit_type);
+
+	/// The measurement phi the previous call to dynamic_weight_adj() started from, and the
+	/// reduction ratio it actually achieved. -1 until the second call.
+	///
+	/// FRACPHIM's demand is otherwise OPEN-LOOP: it asks for the same fractional cut every
+	/// iteration no matter what the last one managed. Once phi plateaus above phimlim the
+	/// target becomes permanently unreachable and the weight is the only lever left, so it
+	/// collapses toward wfmin and the regularization objective is destroyed. Remembering what
+	/// was actually achievable is what closes that loop.
+	double prev_meas_phi = -1.0;
+	double last_phi_ratio = -1.0;
+
 	void calc_lambda_upgrade_vec_JtQJ(const Jacobian& jacobian, const QSqrtMatrix& Q_sqrt, const DynamicRegularization& regul,
 		const Eigen::VectorXd& Residuals, const vector<string>& obs_name_vec,
 		const Parameters& active_base_ctl_pars, const Parameters& freeze_active_ctl_pars,
 		double lambda, Parameters& active_ctl_upgrade_pars, Parameters& upgrade_active_ctl_del_pars,
 		Parameters& grad_active_ctl_del_pars);
+
+	//the column scaling for GLM_NORMAL_FORM=JACOBI: 1/sqrt(diag(JtQJ)) per parameter, with the
+	//scale set to zero - the parameter held fixed for this upgrade - when its diagonal is zero
+	//or its relative sensitivity is below rel_sen_thresh times the ref_quantile quantile of the
+	//nonzero relative sensitivities.  split out so the selftest can reach it without a model
+	static Eigen::VectorXd jacobi_scaling(const Eigen::VectorXd& jtqj_diag, const Eigen::VectorXd& rel_sen,
+		double rel_sen_thresh, double ref_quantile, int& num_frozen);
 
 protected:
 	class Upgrade {
@@ -108,13 +153,11 @@ protected:
 	std::mt19937* rand_gen_ptr;
 	Covariance& parcov;
 	Pest &pest_scenario;
-	PestppOptions::GLMNormalForm glm_normal_form;
 	const static string svd_solver_type_name;
 	SVDPackage *svd_package;
 	//MarquardtMatrix mar_mat;
 	const string description;
 	const ControlInfo *ctl_info;
-	SVDInfo svd_info;
 	ObjectiveFunc *obj_func;
 	const ParameterInfo *ctl_par_info_ptr;
 	const ParameterGroupInfo *par_group_info_ptr;
@@ -131,10 +174,11 @@ protected:
 	double best_lambda;
 	OutputFileWriter &output_file_writer;
 	PerformanceLog *performance_log;
-	std::vector<double> base_lambda_vec;
-	std::vector<double> lambda_scale_vec;
 	bool terminate_local_iteration;
-	bool der_forgive;
+	//control file prior info weights, filled on the first irls pass so every later pass
+	//reweights from the same starting point
+	map<string, double> irls_w0;
+	void irls_reweight(ostream &os, const ModelRun &run, int global_iter_num);
 		
 	virtual Parameters limit_parameters_freeze_all_ip(const Parameters &init_active_ctl_pars,
 		Parameters &upgrade_active_ctl_pars, const Parameters &frozen_active_ctl_pars = Parameters());
@@ -162,6 +206,7 @@ protected:
 		const Eigen::VectorXd &residuals_vec, const vector<string> &obs_names_vec,
 		const Parameters &base_run_active_ctl_par, const Parameters &freeze_active_ctl_pars,
 		DynamicRegularization &tmp_regul_scheme, bool scale_upgrade = false);
+	int clamp_model_pars_to_bounds(Parameters &model_pars);
 	int check_bnd_par(Parameters &new_freeze_active_ctl_pars, const Parameters &current_active_ctl_pars, 
 		const Parameters &new_upgrade_active_ctl_pars, 
 		const Parameters &new_grad_active_ctl_pars = Parameters(),

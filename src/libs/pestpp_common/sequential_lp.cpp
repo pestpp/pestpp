@@ -19,11 +19,31 @@
 #include <iomanip>
 #include "utilities.h"
 
+/**
+ * @brief Drive one batch of model runs through the run manager's sliced interface.
+ *
+ * Does the same work as run_mgr_ptr->run(), but in slices, so control comes back between
+ * them. That gap is the seam an API caller uses to watch run states, read timings or cancel
+ * runs while the batch is in flight; driving the in-tree path through it too keeps both on
+ * the same code. Run managers that cannot yield mid-batch finish it in the first slice.
+ */
+static void drive_run_batch(RunManagerAbstract* run_mgr_ptr, double slice_sec = 0.05)
+{
+	run_mgr_ptr->begin_batch();
+	while (run_mgr_ptr->run_slice(slice_sec) == RunManagerAbstract::RUN_SLICE_STATUS::RUNNING)
+	{
+		// control is here between slices - nothing the tools need to do yet, but this is
+		// where a caller-supplied progress/cancel hook would go
+	}
+	run_mgr_ptr->end_batch();
+}
+
+
 sequentialLP::sequentialLP(Pest &_pest_scenario, RunManagerAbstract* _run_mgr_ptr,
 	Covariance &_parcov, FileManager* _file_mgr_ptr, OutputFileWriter _of_wr, PerformanceLog& _pfm) 
 	: pest_scenario(_pest_scenario), run_mgr_ptr(_run_mgr_ptr),
-	parcov(_parcov), file_mgr_ptr(_file_mgr_ptr),jco(*_file_mgr_ptr,_of_wr), of_wr(_of_wr), pfm(_pfm),
-	constraints(_pest_scenario,_file_mgr_ptr,_of_wr,_pfm), optobjfunc(_pest_scenario, _file_mgr_ptr,_pfm)
+	parcov(_parcov), file_mgr_ptr(_file_mgr_ptr), of_wr(_of_wr), jco(*_file_mgr_ptr,of_wr), pfm(_pfm),
+	constraints(_pest_scenario,_file_mgr_ptr,of_wr,_pfm), optobjfunc(_pest_scenario, _file_mgr_ptr,_pfm)
 {
 	rand_gen = std::mt19937(pest_scenario.get_pestpp_options().get_random_seed());
 
@@ -34,7 +54,7 @@ sequentialLP::sequentialLP(Pest &_pest_scenario, RunManagerAbstract* _run_mgr_pt
 	catch (const runtime_error& error)
 	{
 		cout << "error initializing sequentialLP process: " << error.what() << endl;
-		exit(1);
+		throw;
 	}
 
 }
@@ -279,7 +299,18 @@ pair<double,double> sequentialLP::postsolve_decision_var_report(Parameters &upgr
 void sequentialLP::initialize_and_check()
 {
 	ofstream &f_rec = file_mgr_ptr->rec_ofstream();
+
+	//robust optimization is a pestpp-sqp construction - see the note in MOEA::initialize_prepare
+	if (pest_scenario.get_pestpp_options().get_opt_use_robust())
+		throw_sequentialLP_error("++opt_use_robust is not supported by pestpp-opt - it is a "
+			"pestpp-sqp option. Use ++opt_risk for chance-constrained optimization under "
+			"uncertainty.");
 	//TODO: handle restart condition
+
+	// opt writes its own per-iteration summaries so the generic ones get turned off. set here
+	// instead of making the caller do it - it used to be in main() in pestpp-opt.cpp, which
+	// meant the c api ran with it on and went down a code path the exe never does.
+	pest_scenario.get_pestpp_options_ptr()->set_iter_summary_flag(false);
 
 	if (pest_scenario.get_control_info().pestmode != ControlInfo::PestMode::ESTIMATION)
 	{
@@ -297,6 +328,10 @@ void sequentialLP::initialize_and_check()
 	model.passInMessageHandler(&coin_hr);
 
 	terminate = false;
+	solve_begun = false;
+	solve_finished = false;
+	// so get_slp_iter() reads 0 rather than garbage before the first iteration
+	slp_iter = 0;
 
 	iter_derinc_fac = pest_scenario.get_pestpp_options().get_opt_iter_derinc_fac();
 	if ((iter_derinc_fac > 1.0) || (iter_derinc_fac <= 0.0))
@@ -527,8 +562,8 @@ void sequentialLP::iter_infeasible_report()
 	ofstream &f_rec = file_mgr_ptr->rec_ofstream();
 	int num_inf = model.numberPrimalInfeasibilities();
 
-	double * inf_ray = new double[num_dec_vars()];
-	inf_ray = model.infeasibilityRay(true);
+	//clp allocates the ray (or returns null if there is none); it is ours to release
+	double * inf_ray = model.infeasibilityRay(true);
 	//inf_ray = model.unboundedRay();
 
 	double sum_inf_primal = model.sumPrimalInfeasibilities();
@@ -542,9 +577,10 @@ void sequentialLP::iter_infeasible_report()
 	f_rec << "-->sum of primal infeasibilites: " << sum_inf_primal << endl;
 	//ClpSimplex::Status stat = model.getRowStatus(0);
 	//f_rec << "-->infeasibility cost: " << inf_cost << endl;
-	if (model.rayExists())
+	if ((model.rayExists()) && (inf_ray != nullptr))
 		for (int i=0;i<num_dec_vars();++i)
 			f_rec << inf_ray[i] << endl;
+	delete[] inf_ray;
 	f_rec << endl << endl;
 	return;
 }
@@ -589,7 +625,7 @@ void sequentialLP::iter_solve()
     //    chance ("more constrained") optimum ends up with a BETTER objective than the
     //    deterministic one - which is backwards;
     //  - contaminates the reported offset with the decision-variable move at postsolve, so
-    //    zero-parameter-variance constraints (e.g. pumping-rate WEL constraints, which are
+    //    zero-parameter-variance constraints (e.g. slicing-rate WEL constraints, which are
     //    pure functions of the decision variables) get a spurious non-zero chance offset;
     //  - has no analog in the FOSM chance path (current_sim +/- probit*stdev, a margin on
     //    the base run) and is noise-sensitive to the finite stack's mean.
@@ -700,10 +736,17 @@ CoinPackedMatrix sequentialLP::jacobian_to_coinpackedmatrix()
     set<string> se_names(ext_dv_names.begin(),ext_dv_names.end());
     set<string>::iterator send = se_names.end();
     vector<string> use_names;
-    for (auto &name : dv_names)
-        if (se_names.find(name) == send)
-            use_names.push_back(name);
-	Eigen::SparseMatrix<double> eig_ord_jco = jco.get_matrix(constraints.get_obs_constraint_names(), use_names,false,dv_names.size());
+    //the lp column of each column in the response matrix.  the lp columns are dv_names order,
+    //external dec vars included, but the jacobian only has the others, so a column's place in
+    //use_names is not its place in the lp when an external var comes before it
+    vector<int> lp_col;
+    for (int i = 0; i < dv_names.size(); i++)
+        if (se_names.find(dv_names[i]) == send)
+        {
+            use_names.push_back(dv_names[i]);
+            lp_col.push_back(i);
+        }
+	Eigen::SparseMatrix<double> eig_ord_jco = jco.get_matrix(constraints.get_obs_constraint_names(), use_names,false);
 
 	file_mgr_ptr->rec_ofstream() << "number of nonzero elements in response matrix: " << eig_ord_jco.nonZeros() << " of " << eig_ord_jco.size() << endl;
 	cout << "number of nonzero elements in response matrix: " << eig_ord_jco.nonZeros() << " of " << eig_ord_jco.size() << endl;
@@ -729,7 +772,7 @@ CoinPackedMatrix sequentialLP::jacobian_to_coinpackedmatrix()
 		for (Eigen::SparseMatrix<double>::InnerIterator it(eig_ord_jco, i); it; ++it)
 		{
 			row_idx[elem_count] = it.row();
-			col_idx[elem_count] = it.col();
+			col_idx[elem_count] = lp_col[it.col()];
 			elems[elem_count] = it.value();
 			elems_par++;
 			elem_count++;
@@ -781,46 +824,80 @@ CoinPackedMatrix sequentialLP::jacobian_to_coinpackedmatrix()
 }
 
 /**
- * @brief Solve.
+ * @brief Open the per-iteration objective file and start the iteration counter.
  */
-void sequentialLP::solve()
+void sequentialLP::solve_begin()
+{
+	ofstream &f_obj = file_mgr_ptr->open_ofile_ext("slp.iobj.csv");
+	f_obj << "iteration,objective_function" << endl;
+	slp_iter = 1;
+	solve_begun = true;
+}
+
+/**
+ * @brief One SLP iteration.
+ */
+bool sequentialLP::solve_iteration()
+{
+	if (!solve_begun)
+		solve_begin();
+	// idempotent once the loop is over, so a caller that keeps calling cannot run an extra
+	// iteration past convergence or past noptmax
+	if (solve_finished)
+		return false;
+
+	ofstream &f_rec = file_mgr_ptr->rec_ofstream();
+	ofstream &f_obj = file_mgr_ptr->get_ofstream("slp.iobj.csv");
+
+	f_rec << endl << endl << "  ---------------------------------" << endl;
+	f_rec <<         "  --- starting LP iteration " << slp_iter << "  ---  " << endl;
+	f_rec << "  ---------------------------------" << endl << endl << endl;
+	cout << endl << endl << "  ----------------------------------" << endl;
+	cout << "  --- starting LP iteration " << slp_iter << "  ---  " << endl;
+	cout << "  ---------------------------------" << endl << endl << endl;
+
+	iter_presolve();
+	iter_solve();
+	iter_postsolve();
+	if (iter_obj_values.size() > 0)
+	{
+		f_obj << slp_iter << "," << iter_obj_values.at(iter_obj_values.size()-1) << endl;
+	}
+	// converged: leave slp_iter where it is, because the .par/.rei files this iteration wrote
+	// are keyed on it and finalize()'s 'best' rei is written under the same number
+	if (terminate)
+	{
+		solve_finished = true;
+		return false;
+	}
+	slp_iter++;
+	if (slp_iter > pest_scenario.get_control_info().noptmax)
+	{
+		solve_finished = true;
+		return false;
+	}
+	int q = pest_utils::quit_file_found();
+	if ((q == 1) || (q == 2))
+	{
+		cout << "'pest.stp' found, quitting" << endl;
+		f_rec << "'pest.stp' found, quitting" << endl;
+		solve_finished = true;
+		return false;
+	}
+	return true;
+}
+
+/**
+ * @brief End-of-run reporting and the final best-decision-variable run.
+ */
+void sequentialLP::finalize()
 {
 	ofstream &f_rec = file_mgr_ptr->rec_ofstream();
-	ofstream &f_obj = file_mgr_ptr->open_ofile_ext("slp.iobj.csv");
 
-	f_obj << "iteration,objective_function" << endl;
-
-	slp_iter = 1;
-	while (true)
-	{
-		f_rec << endl << endl << "  ---------------------------------" << endl;
-		f_rec <<         "  --- starting LP iteration " << slp_iter << "  ---  " << endl;
-		f_rec << "  ---------------------------------" << endl << endl << endl;
-		cout << endl << endl << "  ----------------------------------" << endl;
-		cout << "  --- starting LP iteration " << slp_iter << "  ---  " << endl;
-		cout << "  ---------------------------------" << endl << endl << endl;
-
-		iter_presolve();
-        iter_solve();
-        iter_postsolve();
-		if (iter_obj_values.size() > 0)
-		{
-			f_obj << slp_iter << "," << iter_obj_values.at(iter_obj_values.size()-1) << endl;
-		}
-		if (terminate) break;
-		slp_iter++;
-		if (slp_iter > pest_scenario.get_control_info().noptmax)
-			break;
-        int q = pest_utils::quit_file_found();
-        if ((q == 1) || (q == 2))
-        {
-		    cout << "'pest.stp' found, quitting" << endl;
-            f_rec << "'pest.stp' found, quitting" << endl;
-            break;
-
-        }
-	}
-	f_obj.close();
+	// only if solve_begin() ever ran - finalize() on a tool that never iterated has no
+	// objective stream to close and nothing to report
+	if (solve_begun)
+		file_mgr_ptr->close_file("slp.iobj.csv");
 
 	f_rec << endl << "  ---  objective function sequence  ---   " << endl << setw(10) << "iteration" << setw(15) << "obj func" << endl;
 	int i = 0;
@@ -837,7 +914,7 @@ void sequentialLP::solve()
 	{
 		f_rec << "  ---  running model one last time with best decision variables  ---  " << endl;
 		cout << "  ---  running model one last time with best decision variables  ---  " << endl;
-	
+
 		bool success = make_upgrade_run(best_pars, current_constraints_sim);
 		if (!success)
 		{
@@ -847,9 +924,19 @@ void sequentialLP::solve()
 		of_wr.write_opt_constraint_rei(file_mgr_ptr->open_ofile_ext("res"), slp_iter, current_pars,
 			pest_scenario.get_ctl_observations(), current_constraints_sim);
 		file_mgr_ptr->close_file("res");
-		
-		
+
+
 	}
+}
+
+/**
+ * @brief Solve. The in-tree composition of the steps above.
+ */
+void sequentialLP::solve()
+{
+	while (!should_terminate())
+		solve_iteration();
+	finalize();
 }
 
 
@@ -926,11 +1013,12 @@ void sequentialLP::iter_postsolve()
 	{
 		name = dv_names[i];
 		val = current_pars[name];
-		diff = abs(optimal_vals[i] - current_pars[name]);
+		// the lp solution is the change in each dec var
+		diff = abs(optimal_vals[i]);
 		upgrade_pars.update_rec(name,optimal_vals[i] + val);
 		dv_changes.update_rec(name,upgrade_pars[name] - val);
 		max_abs_dec_var_change = (diff > max_abs_dec_var_change) ? diff : max_abs_dec_var_change;
-		max_abs_dec_var_val = (abs(val) > max_abs_dec_var_val) ? val : max_abs_dec_var_val;
+		max_abs_dec_var_val = (abs(val) > max_abs_dec_var_val) ? abs(val) : max_abs_dec_var_val;
 	}
 	max_abs_dec_var_change /= max(max_abs_dec_var_val,1.0);
 
@@ -956,9 +1044,16 @@ void sequentialLP::iter_postsolve()
         if (se_names.find(name) == send)
             use_names.push_back(name);
 
+    // the response matrix has the regular dec var columns first and the external ones (zero
+    // columns) after, so the changes have to be in that order too
+    vector<string> est_names = use_names;
+    for (auto &name : dv_names)
+        if (se_names.find(name) != send)
+            est_names.push_back(name);
+
 	Eigen::VectorXd est_obs_vec = current_constraints_sim.get_data_eigen_vec(constraints.get_obs_constraint_names()) +  
 		jco.get_matrix(constraints.get_obs_constraint_names(), use_names,false,dv_names.size()) *
-		dv_changes.get_partial_data_eigen_vec(dv_names);
+		dv_changes.get_partial_data_eigen_vec(est_names);
 	upgrade_obs.update_without_clear(constraints.get_obs_constraint_names(), est_obs_vec);
 	constraints.postsolve_obs_constraints_report(current_constraints_sim, upgrade_obs, "estimated",slp_iter);
 	constraints.write_res_files(upgrade_obs, upgrade_pars, "est",slp_iter);
@@ -1013,6 +1108,7 @@ void sequentialLP::iter_postsolve()
 
 		diff = abs(constraints_sim[name] - upgrade_obs[name]);
 		max_abs_constraint_change = (diff > max_abs_constraint_change) ? diff : max_abs_constraint_change;
+		val = max(abs(constraints_sim[name]), abs(upgrade_obs[name]));
 		max_abs_constraint_val = (val > max_abs_constraint_val) ? val : max_abs_constraint_val;
 	}
 	max_abs_constraint_change /= max(max_abs_constraint_val,1.0);
@@ -1106,7 +1202,7 @@ bool sequentialLP::make_upgrade_run(Parameters &upgrade_pars, Observations &upgr
 
 	cout << "  ---  running the model once with optimal decision variables  ---  " << endl;
 	int run_id = run_mgr_ptr->add_run(par_trans.active_ctl2model_cp(upgrade_pars));
-	run_mgr_ptr->run();
+	drive_run_batch(run_mgr_ptr);
 	bool success = run_mgr_ptr->get_run(run_id, upgrade_pars, upgrade_obs);
 	if (success)
 		par_trans.model2active_ctl_ip(upgrade_pars);
@@ -1187,24 +1283,28 @@ void sequentialLP::iter_presolve()
 			pest_utils::read_res(res_filename, current_constraints_sim);
 			f_rec << "done" << endl;
 			cout << "done" << endl;
+			// run the stack runs now so process_runs() below can read them
 			if ((constraints.should_update_chance(slp_iter-1)) && (!constraints.get_use_fosm()))
+			{
 				constraints.add_runs(slp_iter, current_pars,current_constraints_sim, run_mgr_ptr);
-			
-
+				drive_run_batch(run_mgr_ptr);
+			}
 		}
 		else
 		{
 			//make the initial base run
 			cout << "  ---  running the model once with initial decision variables  ---  " << endl;
 			int run_id = run_mgr_ptr->add_run(par_trans.ctl2model_cp(current_pars));
-			//this would be only for stack runs since the fosm runs should have been in the jco
-			if ((constraints.should_update_chance(slp_iter)) && (!constraints.get_use_fosm()))
+			//this would be only for stack runs since the fosm runs should have been in the jco.
+			//the chance schedule is zero-based for opt (entry 0 is slp iteration 1), as in the
+			//hotstart branch above - this used slp_iter and so read the next iteration's entry
+			if ((constraints.should_update_chance(slp_iter-1)) && (!constraints.get_use_fosm()))
 				constraints.add_runs(slp_iter, current_pars, current_constraints_sim, run_mgr_ptr);
 			/*else
 			{
 				cout << "  ---  running the model once with initial decision variables  ---  " << endl;
 			}*/
-			run_mgr_ptr->run();
+			drive_run_batch(run_mgr_ptr);
 			Parameters pars;
 			bool success = run_mgr_ptr->get_run(run_id, pars, current_constraints_sim);
 			if (!success)
@@ -1273,14 +1373,21 @@ void sequentialLP::iter_presolve()
 			throw_sequentialLP_error("failed to calc derivatives for the following decision vars: ", failed);
 		}
 
+		// tracked so the failed-run check below knows whether the stack run ids are from THIS
+		// batch. Constraints keeps the map from the last time it added runs and does not clear
+		// it, and run ids start over with each batch - so an iteration that does not refresh
+		// the stack would otherwise subtract last iteration's ids, which this time round belong
+		// to response matrix runs, and swallow real failures.
+		bool added_stack_runs = false;
 		if ((constraints.should_update_chance(slp_iter-1)) && (!constraints.get_use_fosm()))
 		{
 			constraints.add_runs(slp_iter, current_pars, current_constraints_sim, run_mgr_ptr);
+			added_stack_runs = true;
 		}
 
 
 		//jco.make_runs(*run_mgr_ptr);
-		run_mgr_ptr->run();
+		drive_run_batch(run_mgr_ptr);
 		set<int> failed = run_mgr_ptr->get_failed_run_ids();
 
 		//process the remaining responses
@@ -1298,6 +1405,23 @@ void sequentialLP::iter_presolve()
 
 		//check for failed runs
 		//TODO: something better than just dying
+		//
+		// only the RESPONSE MATRIX runs count here. the chance-constraint stack runs were queued
+		// into this same batch above, so get_failed_run_ids() came back holding both kinds with
+		// nothing to tell them apart, and constraints.process_runs() has already dealt with its
+		// own: it drops a failed realization from the par and obs stacks and only gives up when
+		// every one of them fails.
+		//
+		// counting a stack failure here killed the whole optimisation over one dead realization,
+		// and said "failed runs when filling decision var response matrix" while doing it - which
+		// sent you looking at decision var derivatives that were fine. the response matrix in
+		// that case had already been built and saved a few lines above.
+		if (added_stack_runs)
+		{
+			for (auto stack_run_id : constraints.get_stack_run_ids())
+				failed.erase(stack_run_id);
+		}
+
 		if (failed.size() > 0)
 			throw_sequentialLP_error("failed runs when filling decision var response matrix...cannot continue ");
 

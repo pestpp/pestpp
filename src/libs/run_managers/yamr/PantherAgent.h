@@ -31,6 +31,7 @@
 #include "network_package.h"
 #include "Transformable.h"
 #include "model_interface.h"
+#include "Pest.h"   // PantherAgent processes the control file itself
 
 class PANTHERAgent{
 public:
@@ -45,6 +46,12 @@ public:
 	std::pair<NetPackage::PackType,std::string> run_model(Parameters &pars, Observations &obs, NetPackage &net_pack);
 	void process_ctl_file(const string &ctl_filename);
 private:
+	/// The observation names the MASTER sent, in its order. Kept as a member because the
+	/// serialization codec is POSITIONAL - values only, ordered by the name vector handed to
+	/// it - so a partial-results reply assembled anywhere else has to use exactly this order
+	/// or the master unpacks the right numbers against the wrong names.
+	std::vector<std::string> master_obs_name_vec;
+
 	ofstream& frec;
 	int sockfd;
 	int fdmax;
@@ -53,6 +60,12 @@ private:
 	int max_time_without_master_ping_seconds;
 	bool restart_on_error;
 	int current_da_cycle;
+	// hmac signing (panther_secret) - off unless the control file sets it. a new session is
+	// made by the handshake on every connection, reconnects included
+	bool hmac_on = false;
+	panther_auth::Key hmac_base_key{};
+	panther_auth::Session hmac_session;
+	panther_auth::Session* session_ptr() { return hmac_on ? &hmac_session : nullptr; }
 
 #ifdef _DEBUG
 	static const int max_recv_fails = 100;
@@ -86,6 +99,8 @@ private:
 	Pest pest_scenario;
 
 	void report(const string& _message, bool to_cout);
+	/// so the "no status file configured" note is written once per agent, not once per request
+	bool status_file_reported = false;
 
 	void transfer_files(const vector<string>& tfiles, int group, int run_id, string& desc, string tag);
 

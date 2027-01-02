@@ -1,0 +1,77 @@
+[build-system]
+requires = ["setuptools>=77", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pestpp"
+description = "Python interface to the PEST++ suite of parameter estimation and uncertainty analysis tools"
+readme = "README.md"
+requires-python = ">=3.9"
+license = "CC0-1.0"
+authors = [{ name = "PEST++ Development Team" }]
+keywords = ["pest", "pest++", "parameter estimation", "uncertainty", "data assimilation"]
+classifiers = [
+    "Intended Audience :: Science/Research",
+    "Topic :: Scientific/Engineering",
+    "Programming Language :: Python :: 3",
+]
+
+# numpy, pandas and pyemu are all imported at MODULE scope by the pestpp package itself, so
+# `import pestpp` fails without them - they are required, not optional. pyemu is easy to
+# misread as optional: it is imported inside a try/except that raises a friendly ImportError,
+# which looks like a lazy import and is not.
+#
+# IPython is genuinely lazy - pestpp_progress only reaches for it when rendering in a notebook -
+# so it stays an extra.
+#
+# The thin ctypes layer, pestpp.pestpp_lib, needs only numpy. Someone who wants just that still
+# pays for pandas and pyemu here, which is the price of shipping one distribution.
+# pandas is held below 3 to match etc/environment.yml. pandas 3.0 removed and changed enough
+# that the benchmark harness went red across every module the day it landed, and pyemu - which
+# this package imports at module scope - has not been checked against it either.
+#
+# This is a firmer statement than the CI pin: it constrains every environment that installs
+# pestpp, not just our test runner. It is here because a wheel that fails on `import pestpp`
+# is worse than one with a conservative bound, and the bound costs users nothing today - pandas
+# 3 is days old. Lift it once pyemu and the harness are known good on 3.x.
+dependencies = ["numpy", "pandas<3", "pyemu"]
+
+# the version is read from src/libs/common/config_os.h by setup.py, the same single definition
+# cmake, cpack and the docs build use. Nothing here restates it.
+dynamic = ["version"]
+
+# The command line tools. pip writes a stub for each of these into the environment's bin/ (or
+# Scripts/ on windows), so `pip install pestpp` puts pestpp-ies and friends on PATH - which is
+# what people expect and what the wheel did not do at first.
+#
+# They cannot point at the binaries directly: an entry point names a python callable, and these
+# are native executables. pestpp._exe hands over to the real thing - see the notes there about
+# the executable bit and why posix execs rather than spawns.
+[project.scripts]
+pestpp-glm = "pestpp._exe:glm"
+pestpp-ies = "pestpp._exe:ies"
+pestpp-opt = "pestpp._exe:opt"
+pestpp-sen = "pestpp._exe:sen"
+pestpp-swp = "pestpp._exe:swp"
+pestpp-mou = "pestpp._exe:mou"
+pestpp-sqp = "pestpp._exe:sqp"
+pestpp-da  = "pestpp._exe:da"
+pestpp-appl = "pestpp._exe:appl"
+
+[project.optional-dependencies]
+notebook = ["ipython"]
+
+[project.urls]
+Homepage = "https://github.com/pestpp/pestpp"
+Documentation = "https://pestpp.readthedocs.io"
+Source = "https://github.com/pestpp/pestpp"
+
+[tool.setuptools]
+# _binaries/ holds the compiled C ABI library. It is EMPTY in the source tree and in an sdist -
+# the wheel job drops the platform's pestpp-api.<so|dylib|dll> in before building. A wheel
+# without it installs and imports fine and then fails at find_library(), which is the same
+# error a source checkout gives when pest++ has not been built.
+packages = ["pestpp"]
+
+[tool.setuptools.package-data]
+pestpp = ["_binaries/*"]

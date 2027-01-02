@@ -45,14 +45,22 @@ jobs:
           /opt/python/cp312-cp312/bin/pip install --quiet cmake ninja
           export PATH="/opt/python/cp312-cp312/bin:$PATH"
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
-          cmake --build build --target pestpp_capi
+          cmake --build build
 
-      - name: Stage the library into the package
+      - name: Stage the library and tools into the package
         run: |
           mkdir -p python/pestpp/_binaries
           lib=$(find build -name 'pestpp-api.so' | head -1)
           test -n "$lib" || { echo "::error::pestpp-api.so was not built"; exit 1; }
           cp "$lib" python/pestpp/_binaries/
+          # the command line tools go in too, so `pip install pestpp` puts pestpp-ies and
+          # friends on PATH via the console scripts in pyproject.toml
+          for t in glm ies opt sen swp mou sqp da appl; do
+            exe=$(find build -type f -name "pestpp-$t" | head -1)
+            test -n "$exe" || { echo "::error::pestpp-$t was not built"; exit 1; }
+            cp "$exe" python/pestpp/_binaries/
+          done
+          ls -l python/pestpp/_binaries/
 
       # auditwheel is the check, not a formality: it inspects what the library actually links
       # against and REFUSES to apply a manylinux tag the binary does not deserve. If the glibc
@@ -86,12 +94,30 @@ jobs:
   native:
     name: ${{ matrix.os }} wheel
     runs-on: ${{ matrix.os }}
+    # the library has to be built for an older macos than the runner's, or a user on anything
+    # older installs a wheel whose library will not load. cmake reads it on mac only. 13.3 and
+    # not lower because pestpp-appl uses floating point std::to_chars, which apple only ships
+    # from 13.3 on.
+    #
+    # the TAG is 14_0, not 13_3: from macos 11 on pip only matches tags with a 0 minor version,
+    # so a 13_3 wheel installs nowhere ("not a supported wheel on this platform"). 13_0 would
+    # install on 13.0-13.2 where the library cannot load, so it goes up to the next 0
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "13.3"
     strategy:
       fail-fast: false
+      # the mac wheel only on develop/master pushes and manual runs - github's free plan allows
+      # only 5 macos jobs at once (see the pestppCI-mac comment in ci.yml). a job-level `if`
+      # cannot see `matrix`, so there are two lists and the gate picks one
       matrix:
-        include:
-          - { os: macos-14,     plat: macosx_11_0_arm64 }
-          - { os: windows-2022, plat: win_amd64 }
+        include: >-
+          ${{ fromJSON(
+            (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' ||
+            (github.event_name == 'push' &&
+             (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/master')))
+            && '[{"os":"macos-15","plat":"macosx_14_0_arm64"},{"os":"windows-2022","plat":"win_amd64"}]'
+            || '[{"os":"windows-2022","plat":"win_amd64"}]') }}
+    timeout-minutes: ${{ startsWith(matrix.os, 'macos') && 120 || 360 }}
     defaults:
       run:
         shell: bash -l {0}
@@ -114,14 +140,20 @@ jobs:
           else
             cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
           fi
-          cmake --build build --target pestpp_capi
+          cmake --build build
 
-      - name: Stage the library into the package
+      - name: Stage the library and tools into the package
         run: |
           mkdir -p python/pestpp/_binaries
           lib=$(find build -name 'pestpp-api.dylib' -o -name 'pestpp-api.dll' | head -1)
           test -n "$lib" || { echo "::error::the shared library was not built"; exit 1; }
           cp "$lib" python/pestpp/_binaries/
+          for t in glm ies opt sen swp mou sqp da appl; do
+            exe=$(find build -type f \( -name "pestpp-$t" -o -name "pestpp-$t.exe" \) | head -1)
+            test -n "$exe" || { echo "::error::pestpp-$t was not built"; exit 1; }
+            cp "$exe" python/pestpp/_binaries/
+          done
+          ls -l python/pestpp/_binaries/
 
       - name: Build and tag the wheel
         run: |
@@ -146,10 +178,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { os: ubuntu-latest, artifact: wheel-linux }
-          - { os: macos-14,      artifact: wheel-macos-14 }
-          - { os: windows-2022,  artifact: wheel-windows-2022 }
+        include: >-
+          ${{ fromJSON(
+            (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' ||
+            (github.event_name == 'push' &&
+             (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/master')))
+            && '[{"os":"macos-15","artifact":"wheel-macos-15"},{"os":"ubuntu-latest","artifact":"wheel-linux"},{"os":"windows-2022","artifact":"wheel-windows-2022"}]'
+            || '[{"os":"ubuntu-latest","artifact":"wheel-linux"},{"os":"windows-2022","artifact":"wheel-windows-2022"}]') }}
+    timeout-minutes: ${{ startsWith(matrix.os, 'macos') && 120 || 360 }}
     steps:
       - uses: actions/setup-python@v6
         with:
@@ -177,6 +213,9 @@ jobs:
           print('api', info['api_version'], '| pestpp', info['pestpp_version'])
           assert info['error'] is None, info['error']
           "
+          # the console scripts are the point of shipping the executables - check one actually
+          # runs from PATH rather than merely existing in the package
+          pestpp-ies --version || pestpp-ies 2>&1 | head -3
 
   # Trusted publishing (OIDC): no api token in secrets. The identity is the repository plus this
   # workflow filename, registered as a publisher on the index side - which is also why a run

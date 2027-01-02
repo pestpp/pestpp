@@ -192,6 +192,8 @@ void ParamTransformSeq::deep_copy(const ParamTransformSeq &rhs)
 
 ParamTransformSeq& ParamTransformSeq::operator=(const ParamTransformSeq &rhs)
 {
+	if (this == &rhs)
+		return *this;
 	copy(rhs);
 	return *this;
 }
@@ -203,7 +205,10 @@ ParamTransformSeq& ParamTransformSeq::operator=(const ParamTransformSeq &rhs)
  */
 void ParamTransformSeq::copy(const ParamTransformSeq &rhs)
 {
-	copy(rhs, rhs.default_deep_copy_tran_set);
+	// a copy owns its own transforms.  sharing them meant that, for example, fixing a par
+	// through a copied Pest (sqp seek_feasible, the pestpp-da par cycle table) also fixed it
+	// in the original
+	deep_copy(rhs);
 }
 
 /**
@@ -218,6 +223,17 @@ void ParamTransformSeq::copy(const ParamTransformSeq &rhs, const set<Transformat
 	name = "copy of " + rhs.name;
 
 	Transformation *t_ptr;
+	// one clone per transform, even if rhs holds it in more than one place
+	map<Transformation*, Transformation*> clones;
+	auto get_clone = [&clones](Transformation* t)
+	{
+		auto it = clones.find(t);
+		if (it != clones.end())
+			return it->second;
+		Transformation* c = t->clone();
+		clones[t] = c;
+		return c;
+	};
 	for(vector<Transformation*>::const_iterator i = rhs.tranSeq_ctl2model.begin(),
 		e=rhs.tranSeq_ctl2model.end(); i != e; ++i)
 	{
@@ -225,7 +241,7 @@ void ParamTransformSeq::copy(const ParamTransformSeq &rhs, const set<Transformat
 			t_ptr = *i;
 		}
 		else {
-			t_ptr = (*i)->clone();
+			t_ptr = get_clone(*i);
 		}
 		push_back_ctl2model(t_ptr);
 		if (rhs.default_deep_copy_tran_set.find(*i) !=  rhs.default_deep_copy_tran_set.end()) {
@@ -239,7 +255,7 @@ void ParamTransformSeq::copy(const ParamTransformSeq &rhs, const set<Transformat
 			t_ptr = *i;
 		}
 		else {
-			t_ptr = (*i)->clone();
+			t_ptr = get_clone(*i);
 		}
 		push_back_ctl2active_ctl(t_ptr);
 		if (rhs.default_deep_copy_tran_set.find(*i) !=  rhs.default_deep_copy_tran_set.end()) {
@@ -253,7 +269,7 @@ void ParamTransformSeq::copy(const ParamTransformSeq &rhs, const set<Transformat
 			t_ptr = *i;
 		}
 		else {
-			t_ptr = (*i)->clone();
+			t_ptr = get_clone(*i);
 		}
 		push_back_active_ctl2numeric(t_ptr);
 		if (rhs.default_deep_copy_tran_set.find(*i) !=  rhs.default_deep_copy_tran_set.end()) {
@@ -268,7 +284,7 @@ void ParamTransformSeq::copy(const ParamTransformSeq &rhs, const set<Transformat
 			t_ptr = itran;
 		}
 		else {
-			t_ptr = itran->clone();
+			t_ptr = get_clone(itran);
 		}
 		custom_tran_seq[itran_seq.first].push_back(t_ptr);
 		if (rhs.default_deep_copy_tran_set.find(itran) !=  rhs.default_deep_copy_tran_set.end()) {

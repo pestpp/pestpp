@@ -39,6 +39,7 @@
 #include <deque>
 #include <utility>
 #include <algorithm>
+#include <cmath>
 #include "network_wrapper.h"
 #include "network_package.h"
 #include "Transformable.h"
@@ -49,8 +50,27 @@
 using namespace std;
 using namespace pest_utils;
 
+/** The value of a "key:value" token in an agent's free-form info text, or empty if it is absent.
+ *
+ * Empty is an ordinary answer, not an error: an agent built before these were added sends none
+ * of them, and it still has to connect and work.
+ */
+static string extract_info_token(const string& info_txt, const string& key)
+{
+	const string want = key + ":";
+	size_t pos = info_txt.find(want);
+	if (pos == string::npos)
+		return "";
+	// only a token START counts. without this, looking for "mem_total_mb" would also match the
+	// tail of some future "host_mem_total_mb" and read the wrong number
+	if ((pos != 0) && (info_txt[pos - 1] != ' ') && (info_txt[pos - 1] != '\t'))
+		return "";
+	const size_t beg = pos + want.size();
+	const size_t end = info_txt.find_first_of(" \t", beg);
+	return info_txt.substr(beg, (end == string::npos) ? string::npos : end - beg);
+}
+
 const int RunManagerPanther::BACKLOG = 1000;
-const int RunManagerPanther::MAX_FAILED_PINGS = 60;
 const int RunManagerPanther::N_PINGS_UNRESPONSIVE = 3;
 const int RunManagerPanther::MAX_PING_INTERVAL_SECS = 120;				// Ping each agent at least once every 2 minutes
 const int RunManagerPanther::MAX_CONCURRENT_RUNS_LOWER_LIMIT = 1;
@@ -82,7 +102,7 @@ AgentInfoRec::AgentInfoRec(int _socket_fd)
 	failed_pings = 0;
 	failed_runs = 0;
 	state_strings = vector<string>({ "NEW", "CWD_REQ", "CWD_RCV", "NAMES_SENT", "LINPACK_REQ", "LINPACK_RCV", "WAITING", "ACTIVE",
-	"KILLED", "KILLED_FAILED", "COMPLETE" });
+	"KILLED", "KILLED_FAILED", "COMPLETE", "QUARANTINED" });
 	state = State::NEW;
 
 }
@@ -580,6 +600,7 @@ void RunManagerPanther::initialize(const Parameters &model_pars, const Observati
 {
 	RunManagerAbstract::initialize(model_pars, obs, _filename);
 	cur_group_id = NetPackage::get_new_group_id();
+	reset_host_screen();
 	
 }
 
@@ -590,7 +611,8 @@ void RunManagerPanther::initialize(const Parameters &model_pars, const Observati
  */
 void RunManagerPanther::initialize_restart(const std::string &_filename)
 {
-	file_stor.init_restart(_filename);
+	// the base class also opens the failed runs file (and the all runs file)
+	RunManagerAbstract::initialize_restart(_filename);
 	free_memory();
 	vector<int> waiting_run_id_vec = get_outstanding_run_ids();
 	for (int &id : waiting_run_id_vec)
@@ -620,6 +642,48 @@ void  RunManagerPanther::free_memory()
 	model_runs_done = 0;
 	failure_map.clear();
 	active_runid_to_iterset_map.clear();
+	// Cancellations are per BATCH, because run ids are. They restart from zero every time a
+	// batch is set up, so a set that is only ever inserted into means a run cancelled in one
+	// batch condemns whichever unrelated realization inherits its number later - silently, and
+	// without ever being cancelled itself. That is how 'base' vanished from an ies iteration:
+	// it took a run id that a violating realization had been given, and abandoned, an
+	// iteration earlier.
+	user_cancelled_runs.clear();
+	partial_info_map.clear();
+	reset_host_screen();
+}
+
+/**
+ * @brief Start the host screen afresh for a new batch.
+ *
+ * Per batch, like the run ids its tallies are keyed by. A host quarantined in one batch gets a
+ * fresh hearing in the next - failure rates move with the parameters, and a host taken out early
+ * in a long run otherwise sat idle for every iteration after it. A host that really is broken is
+ * screened out again within a few runs, and those runs are forgiven when it is.
+ *
+ * Agents that were idle when quarantined go straight back to WAITING. One still on a run keeps
+ * its QUARANTINED state until the result comes in, and its READY then finds the host clear.
+ */
+void RunManagerPanther::reset_host_screen()
+{
+	run_fail_hosts.clear();
+	host_attempt_count.clear();
+	if (quarantined_hosts.empty())
+		return;
+	int n_back = 0;
+	for (auto& a : agent_info_set)
+	{
+		if ((a.get_state() == AgentInfoRec::State::QUARANTINED) && (a.get_run_id() == AgentInfoRec::UNKNOWN_ID))
+		{
+			a.set_state(AgentInfoRec::State::WAITING);
+			n_back++;
+		}
+	}
+	stringstream ss;
+	ss << quarantined_hosts.size() << " quarantined host(s) cleared for the new batch, " << n_back
+	   << " agent(s) back in service";
+	report(ss.str(), true);
+	quarantined_hosts.clear();
 }
 
 /**
@@ -714,17 +778,31 @@ void RunManagerPanther::run()
  *
  * @return Description.
  */
-RunManagerAbstract::RUN_UNTIL_COND RunManagerPanther::run_until(RUN_UNTIL_COND condition, int max_no_ops, double max_time_sec)
+/**
+ * @brief Start a batch: reset the per-batch counters and get the workers ready.
+ *
+ * Split out of run_until() so a caller can drive the batch itself - begin_batch(),
+ * then run_slice() in slices with queries and cancels in between, then end_batch().
+ * run_until() is now just the in-tree composition of those three.
+ */
+void RunManagerPanther::begin_batch()
 {
-	RUN_UNTIL_COND terminate_reason = RUN_UNTIL_COND::NORMAL;
 	stringstream message;
 	NetPackage net_pack;
 
-	// Pause idle pinging thread
+	// Pause idle pinging thread. While it is parked, every message is handled on the thread
+	// that called in - which is what makes the partial-results path single-threaded.
 	pause_idle();
+	batch_open = true;
+	// a STOP_BATCH from the observer ends the batch it was given in.  left set, the next
+	// batch's scheduling loop broke before listening, so through the api run_slice() never
+	// read an agent result and the batch loop spun forever
+	progress_stop_requested = false;
 	stringstream ss;
 	model_runs_done = 0;
 	model_runs_failed = 0;
+	// partial results describe runs that were in flight; a new batch has none
+	partial_info_map.clear();
 	model_runs_timed_out = 0;
 	bytes_transferred = 0;
 	files_transferred = 0;
@@ -767,9 +845,118 @@ RunManagerAbstract::RUN_UNTIL_COND RunManagerPanther::run_until(RUN_UNTIL_COND c
 		cout << "'panther_echo' is 'false', running in silent mode - see rmr file for details" << endl;
 	}
 
-	std::chrono::system_clock::time_point start_time = std::chrono::system_clock::now();
+	batch_start_time = std::chrono::system_clock::now();
     last_echo_time = std::chrono::system_clock::now();
+}
 
+/**
+ * @brief Run the scheduling loop until the given condition trips or the batch finishes.
+ *
+ * This is the body of the old run_until() loop, unchanged. Nothing here resets batch
+ * state, so it is safe to call repeatedly - which is what makes run_slice() work.
+ */
+/* pest.stp values that tell a running master to do something. see the header for what they are.
+ *
+ * kept separate from the 1/2/4 stop handling on purpose - those mean "quit" and every tool acts
+ * on them. these two mean "do something to the batch you are running right now", so they belong
+ * to the master and nobody else should have to know they exist.
+ */
+void RunManagerPanther::process_quit_file_commands()
+{
+	vector<string> args;
+	int q = 0;
+	try
+	{
+		q = pest_utils::quit_file_found(args);
+	}
+	catch (...)
+	{
+		return;
+	}
+	if ((q != 5) && (q != 6))
+		return;
+
+	stringstream ss;
+	try
+	{
+		if (q == 5)
+		{
+			// empty vector means every active run. request_partial_results() skips agents that
+			// are too old to understand the message instead of sending to them - see the
+			// comment there. asking one would kill the run we are asking about.
+			int n = request_partial_results(vector<int>());
+			ss.str("");
+			ss << "'pest.stp' with '5' found: requested partial results from " << n
+			   << " running agent(s)";
+			if (n == 0)
+				ss << " (nothing was running, or no connected agent supports partial results)";
+			report(ss.str(), true);
+		}
+		else
+		{
+			// 6 N - you have to give a run id. a 6 with nothing after it is a mistake worth
+			// saying out loud instead of guessing
+			if (args.size() == 0)
+			{
+				report("'pest.stp' with '6' found but no run id followed it - expected "
+					"'6 <run_id>' to kill and abandon a run; ignoring", true);
+			}
+			else
+			{
+				int run_id = -1;
+				bool ok = true;
+				try
+				{
+					pest_utils::convert_ip(args[0], run_id);
+				}
+				catch (...)
+				{
+					ok = false;
+				}
+				if ((!ok) || (run_id < 0))
+				{
+					ss.str("");
+					ss << "'pest.stp' with '6' found but '" << args[0]
+					   << "' is not a valid run id; ignoring";
+					report(ss.str(), true);
+				}
+				else
+				{
+					int n = cancel_run(run_id);
+					ss.str("");
+					ss << "'pest.stp' with '6 " << run_id << "' found: ";
+					if (n > 0)
+						ss << "killed and abandoned run " << run_id;
+					else
+						ss << "run " << run_id << " was not executing, so nothing was killed - "
+						   << "it is still marked abandoned and will not be requeued";
+					report(ss.str(), true);
+				}
+			}
+		}
+	}
+	catch (const exception& e)
+	{
+		report(string("error processing 'pest.stp' command (run continues): ") + e.what(), true);
+	}
+	catch (...)
+	{
+		report("unknown error processing 'pest.stp' command (run continues)", true);
+	}
+
+	// one-off, so delete the file whether or not the command actually did anything. the loop
+	// below checks every pass, so leaving it there would re-fire the command several times a
+	// second.
+	if (!pest_utils::try_remove_quit_file())
+		report("error removing 'pest.stp' after acting on it - the command may repeat", true);
+}
+
+RunManagerAbstract::RUN_UNTIL_COND RunManagerPanther::run_scheduling_loop(RUN_UNTIL_COND condition, int max_no_ops, double max_time_sec)
+{
+	RUN_UNTIL_COND terminate_reason = RUN_UNTIL_COND::NORMAL;
+	stringstream ss;
+	NetPackage net_pack;
+	std::chrono::system_clock::time_point start_time = std::chrono::system_clock::now();
 	while (!all_runs_complete() && terminate_reason == RUN_UNTIL_COND::NORMAL)
 	{
         int q = pest_utils::quit_file_found();
@@ -779,7 +966,36 @@ RunManagerAbstract::RUN_UNTIL_COND RunManagerPanther::run_until(RUN_UNTIL_COND c
             kill_all_active_runs();
 
         }
+        // 5 and 6 are commands to this master, not requests to stop. handled here because this
+        // is the loop that is running while runs are out, which is the only time they mean
+        // anything
+        else if ((q == 5) || (q == 6))
+        {
+            process_quit_file_commands();
+        }
 		echo();
+		// one place for both entry points: run_slice() and the composed run() both come
+		// through this loop, and it is the calling thread - see notify_progress()
+		{
+			PantherRunTimeStats st = get_run_time_stats();
+			RunProgress p;
+			p.n_total = st.n_completed + st.n_failed + st.n_timed_out + st.n_queued + st.n_running;
+			p.n_completed = st.n_completed;
+			p.n_failed = st.n_failed;
+			p.n_timed_out = st.n_timed_out;
+			p.n_running = st.n_running;
+			p.elapsed_sec = get_duration_sec(start_time);
+			notify_progress(p);
+		}
+		if (progress_stop_requested)
+		{
+			terminate_reason = RUN_UNTIL_COND::NO_OPS;
+			break;
+		}
+		// ask the workers what they have, on the cadence the user set. Sent from HERE, so the
+		// replies land in this same loop on this same thread.
+		if (partial_poll_due())
+			request_partial_results(vector<int>());
 		init_agents();
 		//schedule runs on available nodes
 		schedule_runs();
@@ -810,6 +1026,21 @@ RunManagerAbstract::RUN_UNTIL_COND RunManagerPanther::run_until(RUN_UNTIL_COND c
 		}
 
 	}
+	return terminate_reason;
+}
+
+/**
+ * @brief Finish a batch: drain outstanding file transfers, report, and release workers.
+ */
+void RunManagerPanther::end_batch(RUN_UNTIL_COND terminate_reason)
+{
+	// cleared FIRST: anything arriving from here on is a late reply about a run that is no
+	// longer executing, and must not be acted on
+	batch_open = false;
+	stringstream ss;
+	stringstream message;
+	NetPackage net_pack;
+	std::chrono::system_clock::time_point start_time = batch_start_time;
     w_sleep(get_current_sleep_timeout_milliseconds(timeout_milliseconds));
 	n_no_ops = 0;
     while (true)
@@ -838,7 +1069,7 @@ RunManagerAbstract::RUN_UNTIL_COND RunManagerPanther::run_until(RUN_UNTIL_COND c
                 pair<map<string, ofstream *>::iterator, bool> ret = open_file_trans_streams.insert(
                         pair<string, ofstream *>(fname, new ofstream));
                 ofstream &out = *ret.first->second;
-                int file_size = out.tellp();
+                int64_t file_size = out.tellp();
                 out.flush();
                 out.close();
                 open_file_trans_streams.erase(ret.first);
@@ -869,7 +1100,7 @@ RunManagerAbstract::RUN_UNTIL_COND RunManagerPanther::run_until(RUN_UNTIL_COND c
                 pair<map<string, ofstream *>::iterator, bool> ret = open_file_trans_streams.insert(
                         pair<string, ofstream *>(fname, new ofstream));
                 ofstream &out = *ret.first->second;
-                int file_size = out.tellp();
+                int64_t file_size = out.tellp();
                 out.flush();
                 out.close();
                 open_file_trans_streams.erase(ret.first);
@@ -922,6 +1153,10 @@ RunManagerAbstract::RUN_UNTIL_COND RunManagerPanther::run_until(RUN_UNTIL_COND c
 				f_rmr << " " << fid << "(" << failure_map.count(fid) << ")";
 		}
 		f_rmr << endl << endl;
+
+		// what the host screening did this batch - always says something, so its absence never
+		// has to be read as either "nothing misbehaved" or "the check never ran"
+		report_quarantine_summary();
 			
 
 		if (init_sim.size() == 0)
@@ -961,6 +1196,16 @@ RunManagerAbstract::RUN_UNTIL_COND RunManagerPanther::run_until(RUN_UNTIL_COND c
     }
     resume_idle();
 
+}
+
+/**
+ * @brief One batch, composed from begin_batch()/run_scheduling_loop()/end_batch().
+ */
+RunManagerAbstract::RUN_UNTIL_COND RunManagerPanther::run_until(RUN_UNTIL_COND condition, int max_no_ops, double max_time_sec)
+{
+	begin_batch();
+	RUN_UNTIL_COND terminate_reason = run_scheduling_loop(condition, max_no_ops, max_time_sec);
+	end_batch(terminate_reason);
 	return terminate_reason;
 }
 
@@ -1030,7 +1275,7 @@ void RunManagerPanther::run_idle_async()
 			}
 
 			// Receive any waiting data from agents
-			listen(&terminate_idle_thread);
+			listen(&terminate_idle_thread, true);
 
 			if(terminate_idle_thread.get())
 			{
@@ -1130,7 +1375,7 @@ void RunManagerPanther::end_run_idle_async()
 /**
  * @brief Pause idle.
  */
-void RunManagerPanther::pause_idle()
+void RunManagerPanther::pause_idle(bool report_it)
 {
 	if(!idle_thread)
 	{
@@ -1157,7 +1402,8 @@ void RunManagerPanther::pause_idle()
 		w_sleep(get_current_sleep_timeout_milliseconds(timeout_milliseconds));
 	}
 
-	report("Panther idle ping thread paused prior to scheduling runs.", false);
+	if (report_it)
+		report("Panther idle ping thread paused prior to scheduling runs.", false);
 	if(timed_out)
 	{
 		report("Warning: timed out waiting for acknowledgement of signal from idle thread.", false);
@@ -1168,7 +1414,7 @@ void RunManagerPanther::pause_idle()
 /**
  * @brief Resume idle.
  */
-void RunManagerPanther::resume_idle()
+void RunManagerPanther::resume_idle(bool report_it)
 {
 	// Start up the thread if it has not already been started
 	start_run_idle_async();
@@ -1177,7 +1423,8 @@ void RunManagerPanther::resume_idle()
 	currently_idle.set(true);
 
 	// Don't bother waiting for acknowledgement here, as none of the management code relies on it; we can happily go off and do other processing while the thread gets around to resuming idle pings
-	report("Panther idle ping thread resumed.", false);
+	if (report_it)
+		report("Panther idle ping thread resumed.", false);
 }
 
 /**
@@ -1220,47 +1467,44 @@ bool RunManagerPanther::ping(int i_sock)
 	bool ping_sent = false;
 	list<AgentInfoRec>::iterator agent_info_iter = socket_to_iter_map.at(i_sock);
 	AgentInfoRec::State state = agent_info_iter->get_state();
-	if (state != AgentInfoRec::State::WAITING
-		&& state != AgentInfoRec::State::ACTIVE
-		&& state != AgentInfoRec::State::KILLED
-		&& state != AgentInfoRec::State::KILLED_FAILED)
+	if (!pingable_state(state))
 	{
 		return ping_sent;
 	}
 
 	string sock_hostname = agent_info_iter->get_hostname();
-	fd_set read_fds = master;
-	//if the agent hasn't communicated since the last ping request
-	if ((!FD_ISSET(i_sock, &read_fds)) && agent_info_iter->get_ping())
-	{
-		int fails = agent_info_iter->add_failed_ping();
-		report("failed to receive ping response from agent: " + sock_hostname + "$" + agent_info_iter->get_work_dir(), false);
-		if (fails >= MAX_FAILED_PINGS)
-		{
-			ping_sent = true;
-			report("max failed ping communications since last successful run form agent:" + sock_hostname + "$" + agent_info_iter->get_work_dir() + "  -> terminating", true);
-			close_agent(i_sock);
-			return ping_sent;
-		}
-	}
 	//check if it is time to ping again...
 	double duration = (double)agent_info_iter->seconds_since_last_ping_time();
 	double ping_time = min(double(MAX_PING_INTERVAL_SECS), max(double(min_ping_interval_secs), agent_info_iter->get_runtime_sec()));
 	if (duration >= ping_time)
 	{
+		// listen() clears the ping flag when anything comes in from the agent, so if it is
+		// still set the agent has said nothing since the last ping: a missed ping
+		if (agent_info_iter->get_ping())
+		{
+			int fails = agent_info_iter->add_failed_ping();
+			report("failed to receive ping response from agent: " + sock_hostname + "$" + agent_info_iter->get_work_dir(), false);
+			if (fails >= max_missed_pings)
+			{
+				ping_sent = true;
+				report("max missed pings in a row from agent:" + sock_hostname + "$" + agent_info_iter->get_work_dir() + "  -> terminating", true);
+				close_agent(i_sock);
+				return ping_sent;
+			}
+		}
 		ping_sent = true;
 		const char* data = "\0";
 
 		NetPackage net_pack(NetPackage::PackType::PING, 0, 0, "");
-		pair<int,string> err = net_pack.send(i_sock, data, 0);
+		pair<int,string> err = net_pack.send(i_sock, data, 0, session_for(i_sock));
 		
 		if (err.first <= 0)
 		{
 			int fails = agent_info_iter->add_failed_ping();
 			report("failed to send ping request to agent:" + sock_hostname + "$" + agent_info_iter->get_work_dir() + ": " + err.second, false);
-			if (fails >= MAX_FAILED_PINGS)
+			if (fails >= max_missed_pings)
 			{
-				report("max failed ping communications since last successful run for agent:" + sock_hostname + "$" + agent_info_iter->get_work_dir() + "  -> terminating", true);
+				report("max failed ping sends in a row to agent:" + sock_hostname + "$" + agent_info_iter->get_work_dir() + "  -> terminating", true);
 				close_agent(i_sock);
 				return ping_sent;
 			}
@@ -1285,7 +1529,7 @@ bool RunManagerPanther::ping(int i_sock)
  *
  * @return Description.
  */
-bool RunManagerPanther::listen(pest_utils::thread_flag* terminate/* = nullptr*/)
+bool RunManagerPanther::listen(pest_utils::thread_flag* terminate/* = nullptr*/, bool on_idle_thread/* = false*/)
 {
 	bool got_message = false;
 	struct sockaddr_storage remote_addr;
@@ -1320,19 +1564,152 @@ bool RunManagerPanther::listen(pest_utils::thread_flag* terminate/* = nullptr*/)
 				if (newfd == -1) {}
 				else
 				{
-					add_agent(newfd);
+					// panther_recv_timeout_secs: a host that dies part way through a message
+					// cannot stop the master
+					w_set_recv_timeout(newfd, recv_timeout_secs);
+					if (hmac_on)
+					{
+						// with panther_secret set, an agent only gets a record once it has proved it
+						// holds the secret. the opening message goes out now and the reply is read
+						// below as it arrives - waiting for it here would stop the whole master
+						start_handshake(newfd);
+					}
+					else
+					{
+						add_agent(newfd);
+					}
 				}
+			}
+			else if (pending_handshakes.find(i) != pending_handshakes.end())
+			{
+				continue_handshake(i);
 			}
 			else  // handle data from a client
 			{
 				//set the ping flag since the slave sent something back
 				list<AgentInfoRec>::iterator iter = socket_to_iter_map.at(i);
 				iter->set_ping(false);
-				process_message(i);
+				// a bad message from one agent costs that agent, not the run. the checks in
+				// NetPackage and Serialization throw rather than read past the end, and this
+				// is where that lands: drop the agent (its run goes back in the queue) and
+				// carry on with the rest
+				try
+				{
+					process_message(i, on_idle_thread);
+				}
+				catch (const exception& e)
+				{
+					handle_message_error(i, e.what());
+				}
+				catch (...)
+				{
+					handle_message_error(i, "unknown error");
+				}
 			} // END handle data from client
 		} // END got new incoming connection
 	} // END looping through file descriptors
+	expire_handshakes();
 	return got_message;
+}
+
+void RunManagerPanther::start_handshake(int sock)
+{
+	string peer = w_getnameinfo_string(sock);
+	if (pending_handshakes.size() >= max_pending_handshakes)
+	{
+		stringstream ss;
+		ss << "agent rejected from " << peer << ": already " << pending_handshakes.size()
+			<< " connections part way through the hmac handshake";
+		report(ss.str(), true);
+		w_close(sock);
+		return;
+	}
+	PendingHandshake ph;
+	ph.start = chrono::steady_clock::now();
+	ph.peer = peer;
+	vector<uint8_t> hello = panther_auth::master_hello(ph.hs);
+	int64_t len = int64_t(hello.size());
+	int n = w_sendall(sock, reinterpret_cast<int8_t*>(hello.data()), &len);
+	if ((n <= 0) || (len != int64_t(hello.size())))
+	{
+		report("agent rejected from " + peer + ": could not send the hmac handshake to the agent", true);
+		w_close(sock);
+		return;
+	}
+	pending_handshakes[sock] = ph;
+	FD_SET(sock, &master);
+	if (sock > fdmax)
+		fdmax = sock;
+}
+
+void RunManagerPanther::continue_handshake(int sock)
+{
+	PendingHandshake& ph = pending_handshakes.at(sock);
+	// select says there is something to read, so this does not wait. never more than the
+	// reply still needs, so nothing after it is taken by mistake
+	uint8_t buf[128];
+	size_t want = min(sizeof(buf), panther_auth::master_reply_needed(ph.hs));
+	int k = w_recv(sock, reinterpret_cast<int8_t*>(buf), int64_t(want), 0);
+	if (k <= 0)
+	{
+		reject_handshake(sock, panther_auth::master_incomplete_reply_msg(ph.hs, k == 0 ? "closed" : "error"));
+		return;
+	}
+	panther_auth::Session sess;
+	vector<uint8_t> out;
+	string why;
+	int res = panther_auth::master_take_reply(ph.hs, buf, size_t(k), hmac_base_key, sess, out, why);
+	if (res == 0)
+		return;
+	bool sent = true;
+	if (!out.empty())
+	{
+		int64_t len = int64_t(out.size());
+		int n = w_sendall(sock, reinterpret_cast<int8_t*>(out.data()), &len);
+		sent = (n > 0) && (len == int64_t(out.size()));
+	}
+	if (res < 0)
+	{
+		reject_handshake(sock, why);
+		return;
+	}
+	if (!sent)
+	{
+		reject_handshake(sock, "could not send the hmac handshake confirmation to the agent");
+		return;
+	}
+	string peer = ph.peer;
+	pending_handshakes.erase(sock);
+	list<AgentInfoRec>::iterator it = add_agent(sock);
+	it->get_session() = sess;
+	report("hmac handshake ok with agent: " + peer, false);
+}
+
+void RunManagerPanther::expire_handshakes()
+{
+	if (pending_handshakes.empty())
+		return;
+	auto now = chrono::steady_clock::now();
+	vector<int> expired;
+	for (auto& p : pending_handshakes)
+	{
+		long long ms = chrono::duration_cast<chrono::milliseconds>(now - p.second.start).count();
+		if (ms > handshake_timeout_ms)
+			expired.push_back(p.first);
+	}
+	for (int sock : expired)
+		reject_handshake(sock, panther_auth::master_incomplete_reply_msg(pending_handshakes.at(sock).hs, "timeout"));
+}
+
+void RunManagerPanther::reject_handshake(int sock, const string& why)
+{
+	auto it = pending_handshakes.find(sock);
+	string peer = (it != pending_handshakes.end()) ? it->second.peer : w_getnameinfo_string(sock);
+	report("agent rejected from " + peer + ": " + why, true);
+	if (it != pending_handshakes.end())
+		pending_handshakes.erase(it);
+	FD_CLR(sock, &master);
+	w_close(sock);
 }
 
 /**
@@ -1346,6 +1723,16 @@ void RunManagerPanther::close_agents()
 		if (slave_info_iter != slave_info_set.end())
 			close_slave(slave_info_iter);
 	}*/
+	// connections still part way through the handshake are not agents yet - just close them
+	vector<int> pending;
+	for (auto& p : pending_handshakes)
+		pending.push_back(p.first);
+	for (int sock : pending)
+	{
+		FD_CLR(sock, &master);
+		w_close(sock);
+	}
+	pending_handshakes.clear();
 	int tries = 0;
 	int max_tries = 1e6;
 	while (socket_to_iter_map.size() > 0)
@@ -1403,18 +1790,18 @@ void RunManagerPanther::close_agent(list<AgentInfoRec>::iterator agent_info_iter
 
 	agent_info_set.erase(agent_info_iter);
 	socket_to_iter_map.erase(i_sock);
-	if (open_file_socket_map.find(i_sock) != open_file_socket_map.end())
+	if (auto sock_it = open_file_socket_map.find(i_sock); sock_it != open_file_socket_map.end())
     {
-	    string fname = open_file_socket_map.at(i_sock);
+	    string fname = sock_it->second;
 
 		pair<map<string ,ofstream*>::iterator, bool> ret = open_file_trans_streams.insert(pair<string,ofstream*>(fname,new ofstream));
 		auto it = open_file_trans_streams.find(fname);
 		/*ofstream& out = *ret.first->second;
-        int file_size = out.tellp();
+        int64_t file_size = out.tellp();
         out.flush();
         out.close();*/
 		//open_file_trans_streams.erase(ret.first);
-		int file_size = it->second->tellp();
+		int64_t file_size = it->second->tellp();
 		it->second->flush();
 		it->second->close();
 		delete it->second;
@@ -1438,15 +1825,260 @@ void RunManagerPanther::close_agent(list<AgentInfoRec>::iterator agent_info_iter
 /**
  * @brief Schedule runs.
  */
+/**
+ * @brief Quarantine any host that is an outlier source of run failures.
+ *
+ * The test is a failure RATE against the rest of the hosts still in service, not a share of the
+ * failures by agent count. Agents are not equal - a host with fast cpus does more runs per agent,
+ * so it also meets more of the model's own failures, and judging it by agent count condemned the
+ * fastest host for being fast (and then the next one, on the runs it was handed back):
+ *
+ *     rate(h)     = fails(h) / attempts(h)
+ *     rest        = the same over every other host in service
+ *     expected(h) = attempts(h) * rest
+ *     offending   = fails(h) > expected(h) + delta  AND  z > 3.5
+ *
+ * z is the two-proportion z score of rate(h) against rest. The delta keeps a handful of
+ * failures from tripping it, and z keeps it from tripping on scatter: the check runs on every
+ * scheduling pass, so a cushion of a few failures alone is crossed by chance once the counts are
+ * in the tens. 0 disables the check outright.
+ *
+ * Only failures that can be pinned on one host count. A run that failed on two different hosts
+ * is the model failing at those parameter values, not either host - which is exactly what a
+ * quarantined host's forgiven runs do when they are re-run somewhere else.
+ *
+ * At most one host per call, the worst, so the next comparison is made without it. Hosts already
+ * quarantined are out of it entirely, whatever state their agents are passing through.
+ */
+vector<RunManagerPanther::QuarantineVerdict> RunManagerPanther::decide_quarantine(
+	const vector<QuarantineAgentView>& agents, const map<string, int>& host_attempts,
+	const map<int, map<string, int>>& run_fail_hosts, const set<string>& quarantined,
+	int max_failed_run_delta)
+{
+	vector<QuarantineVerdict> verdicts;
+	if (max_failed_run_delta <= 0)
+		return verdicts;
+	double z_crit = 3.5;
+
+	// hosts in service. an agent on a quarantined host is out whatever its own state says - one
+	// finishing the run it was on passes through COMPLETE, and counting it put the host back on
+	// trial as a one-agent host
+	map<string, int> agents_per_host;
+	for (auto& a : agents)
+	{
+		if ((a.state == AgentInfoRec::State::QUARANTINED) || (quarantined.find(a.host) != quarantined.end()))
+			continue;
+		agents_per_host[a.host]++;
+	}
+	if (agents_per_host.size() < 2)
+		return verdicts;
+
+	map<string, int> host_fails;
+	for (auto& rf : run_fail_hosts)
+	{
+		if (rf.second.size() != 1)
+			continue;
+		host_fails[rf.second.begin()->first] += rf.second.begin()->second;
+	}
+
+	auto get = [](const map<string, int>& m, const string& k)
+	{
+		auto it = m.find(k);
+		return (it == m.end()) ? 0 : it->second;
+	};
+	double tot_attempts = 0.0, tot_fails = 0.0;
+	for (auto& ah : agents_per_host)
+	{
+		tot_attempts += get(host_attempts, ah.first);
+		tot_fails += get(host_fails, ah.first);
+	}
+
+	QuarantineVerdict worst;
+	bool found = false;
+	for (auto& ah : agents_per_host)
+	{
+		double n_h = get(host_attempts, ah.first);
+		double f_h = min((double)get(host_fails, ah.first), n_h);
+		if ((n_h <= 0.0) || (f_h <= 0.0))
+			continue;
+		double n_r = tot_attempts - n_h;
+		double f_r = tot_fails - get(host_fails, ah.first);
+		// nothing finished anywhere else yet - nothing to compare against
+		if (n_r <= 0.0)
+			continue;
+		double rate_r = f_r / n_r;
+		double expected = n_h * rate_r;
+		if (f_h <= expected + (double)max_failed_run_delta)
+			continue;
+		double p = (f_h + f_r) / (n_h + n_r);
+		double se = sqrt(p * (1.0 - p) * ((1.0 / n_h) + (1.0 / n_r)));
+		if (se <= 0.0)
+			continue;
+		double z = ((f_h / n_h) - rate_r) / se;
+		if (z < z_crit)
+			continue;
+		if ((!found) || (z > worst.z))
+		{
+			worst.host = ah.first;
+			worst.fails = (int)f_h;
+			worst.attempts = (int)n_h;
+			worst.expected = expected;
+			worst.z = z;
+			found = true;
+		}
+	}
+	if (found)
+		verdicts.push_back(worst);
+	return verdicts;
+}
+
+bool RunManagerPanther::pingable_state(AgentInfoRec::State state)
+{
+	// quarantined agents too: they are kept connected so the next batch can put them back to
+	// work, and left unpinged every one of them gave up on its no-ping timeout and exited
+	return (state == AgentInfoRec::State::WAITING) || (state == AgentInfoRec::State::ACTIVE)
+		|| (state == AgentInfoRec::State::KILLED) || (state == AgentInfoRec::State::KILLED_FAILED)
+		|| (state == AgentInfoRec::State::QUARANTINED);
+}
+
+void RunManagerPanther::quarantine_offending_hosts()
+{
+	if (max_failed_run_delta <= 0)
+		return;
+
+	vector<QuarantineAgentView> views;
+	for (auto it = agent_info_set.begin(); it != agent_info_set.end(); ++it)
+		views.push_back({ it->get_hostname(), it->get_state() });
+	set<string> quarantined;
+	for (auto& qh : quarantined_hosts)
+		quarantined.insert(qh.first);
+	vector<QuarantineVerdict> verdicts = decide_quarantine(views, host_attempt_count, run_fail_hosts,
+		quarantined, max_failed_run_delta);
+
+	for (auto& v : verdicts)
+	{
+		const string& host = v.host;
+		stringstream ss;
+		ss << "host:" << host << " quarantined - " << v.fails << " of " << v.attempts
+		   << " runs failed against an expected " << setprecision(3) << v.expected
+		   << " at the other hosts' rate (z " << setprecision(3) << v.z
+		   << "), exceeding panther_agent_max_failed_run_delta of " << max_failed_run_delta;
+		report(ss.str(), true);
+
+		// take every agent on it out of service, and gather what failed there
+		set<int> to_requeue;
+		int n_quar = 0;
+		for (auto it = agent_info_set.begin(); it != agent_info_set.end(); ++it)
+		{
+			if ((it->get_hostname() != host) ||
+			    (it->get_state() == AgentInfoRec::State::QUARANTINED))
+				continue;
+			// an active run on a quarantined agent goes back in the queue too - it is running
+			// on a host we have just decided not to trust
+			int rid = it->get_run_id();
+			if ((rid != AgentInfoRec::UNKNOWN_ID) &&
+			    (it->get_state() == AgentInfoRec::State::ACTIVE))
+			{
+				unschedule_run(it);
+				to_requeue.insert(rid);
+			}
+			for (auto frid : it->get_failed_run_ids())
+			{
+				// a run that also failed on another host is the model's failure, not this
+				// host's - it keeps its strikes, or max_run_fail stops meaning anything
+				auto rf = run_fail_hosts.find(frid);
+				if ((rf != run_fail_hosts.end()) && (rf->second.size() > 1))
+					continue;
+				to_requeue.insert(frid);
+			}
+			// an agent that was mid-run keeps its run id until the result comes back; an idle
+			// one is marked idle, which is what lets the next batch put it back to work
+			if (it->get_state() == AgentInfoRec::State::ACTIVE)
+				it->set_state(AgentInfoRec::State::QUARANTINED, it->get_run_id(), it->get_group_id());
+			else
+				it->set_state(AgentInfoRec::State::QUARANTINED, AgentInfoRec::UNKNOWN_ID, AgentInfoRec::UNKNOWN_ID);
+			n_quar++;
+		}
+
+		// forgive the failures. these runs are only marked failed because of where they ran, so
+		// letting them keep those strikes would have max_n_failure condemn them for the host's
+		// sins - and the whole point of quarantining is that we no longer believe the host
+		int n_requeued = 0;
+		for (auto rid : to_requeue)
+		{
+			if (run_finished(rid))
+				continue;
+			if (user_cancelled_runs.find(rid) != user_cancelled_runs.end())
+				continue;
+			failure_map.erase(rid);
+			if (find(waiting_runs.begin(), waiting_runs.end(), rid) == waiting_runs.end())
+			{
+				waiting_runs.push_front(rid);
+				n_requeued++;
+			}
+		}
+
+		stringstream qs;
+		qs << "  " << n_quar << " agent(s) on " << host << " moved to QUARANTINED, "
+		   << n_requeued << " run(s) requeued with their failures forgiven";
+		report(qs.str(), true);
+
+		stringstream why;
+		why << v.fails << " failures vs expected " << setprecision(3) << v.expected
+		    << ", " << n_quar << " agents, " << n_requeued << " runs requeued";
+		quarantined_hosts[host] = why.str();
+	}
+}
+
+/**
+ * @brief End-of-batch summary of quarantined hosts.
+ *
+ * Always says something, including when nothing was quarantined - silence would leave a user
+ * unable to tell "no host misbehaved" from "the check never ran".
+ */
+void RunManagerPanther::report_quarantine_summary()
+{
+	stringstream ss;
+	if (max_failed_run_delta <= 0)
+	{
+		report("host failure screening disabled (panther_agent_max_failed_run_delta = 0)", false);
+		return;
+	}
+	if (quarantined_hosts.empty())
+	{
+		report("no hosts quarantined for excess run failures", false);
+		return;
+	}
+	ss << quarantined_hosts.size() << " host(s) quarantined for excess run failures:";
+	report(ss.str(), true);
+	for (auto& qh : quarantined_hosts)
+	{
+		ss.str("");
+		ss << "   " << qh.first << ": " << qh.second;
+		report(ss.str(), true);
+	}
+}
+
 void RunManagerPanther::schedule_runs()
 {
 	NetPackage net_pack;
+
+	// before handing out work, decide whether any host has earned being taken out of service.
+	// done HERE rather than in update_run_failed(): that runs while process_message() holds an
+	// agent iterator, and this walks and mutates the same container
+	quarantine_offending_hosts();
 
 	std::list<list<AgentInfoRec>::iterator> free_agent_list = get_free_agent_list();
 	int n_responsive_agents = get_n_responsive_agents();
 	//first try to schedule waiting runs
 	for (auto it_run = waiting_runs.begin(); !free_agent_list.empty() && it_run != waiting_runs.end();)
 	{
+		// a run the caller gave up on must not be restarted here
+		if (user_cancelled_runs.find(*it_run) != user_cancelled_runs.end())
+		{
+			it_run = waiting_runs.erase(it_run);
+			continue;
+		}
 		int success = schedule_run(*it_run, free_agent_list, n_responsive_agents);
 		if (success >= 0)
 		{
@@ -1458,14 +2090,20 @@ void RunManagerPanther::schedule_runs()
 		}
 	}
 
-	//check for overdue runs if there are no runs waiting to be processed
-	if (n_no_ops > 0)
+	//check for overdue runs when nothing arrived this pass, and in any case about once a
+	//second: in a busy batch quiet passes are rare and the hard bound would be late
+	auto now = std::chrono::steady_clock::now();
+	bool clock_due = (now - last_overdue_check) >= std::chrono::seconds(1);
+	if ((n_no_ops > 0) || clock_due)
 	{
+		last_overdue_check = now;
 		try
 		{
 			double duration, avg_runtime;
 			double global_avg_runtime = get_global_runtime_minute();
 			bool should_schedule = false;
+			int q = pest_utils::quit_file_found();
+			bool quit_requested = ((q == 1) || (q == 2) || (q == 4));
 
 			list<AgentInfoRec>::iterator it_agent, iter_e;
 			for (it_agent = agent_info_set.begin(), iter_e = agent_info_set.end();
@@ -1483,53 +2121,32 @@ void RunManagerPanther::schedule_runs()
 					avg_runtime = it_agent->get_runtime_minute();
 					if (avg_runtime <= 0) avg_runtime = global_avg_runtime;
 					if (avg_runtime <= 0) avg_runtime = 1.0E+300;
-					vector<int> overdue_kill_runs_vec = get_overdue_runs_over_kill_threshold(run_id);
-
-					if (failure_map.count(run_id) + overdue_kill_runs_vec.size() >= max_n_failure)
+					OverdueDecision decision = decide_overdue(duration, avg_runtime, (int)failure_map.count(run_id), n_concur,
+						!free_agent_list.empty(), overdue_giveup_minutes, overdue_giveup_fac, overdue_reched_fac,
+						max_n_failure, max_concurrent_runs, MIN_AVGRUNMINS_FOR_KILL, quit_requested);
+					stringstream ss;
+					ss << "overdue. duration:" << duration << ", avg:" << avg_runtime << " (" << decision.why << ")";
+					if (decision.action == OverdueAction::KILL_ALL)
 					{
-						// kill the overdue runs
-						//kill_runs(run_id, true, "overdue");
-						stringstream ss;
-						ss << "overdue. duration:" << duration << ", avg:" << avg_runtime;
-						//kill_run(it_slave, ss.str());
+						//the last attempt max_run_fail allows: every copy of this run dies and the run fails
+						record_timed_out(run_id);
 						kill_runs(run_id, true, ss.str());
 						should_schedule = false;
-						//update_run_failed(run_id, it_slave->get_socket_fd());
-						model_runs_timed_out += overdue_kill_runs_vec.size();
+						model_runs_timed_out += max(1, n_concur);
 					}
-					else if (overdue_kill_runs_vec.size() > max_concurrent_runs)
+					else if (decision.action == OverdueAction::KILL_COPY)
 					{
-						// kill the overdue runs
-						kill_runs(run_id, true, "overdue");
-						// reschedule runs as we still haven't reach the max failure threshold
-						// and there are not concurrent runs for this id because we just killed all of them
-						should_schedule = true;
-						model_runs_timed_out += overdue_kill_runs_vec.size();
-					}
-
-					else if (((duration > overdue_giveup_minutes) || ((duration > avg_runtime*overdue_giveup_fac) &&
-                                                                      (avg_runtime > MIN_AVGRUNMINS_FOR_KILL)))
-						&& free_agent_list.empty())
-					{
-						// If there are no free slaves kill the overdue ones
-						// This is necessary to keep runs with small numbers of slaves behaving
-						stringstream ss;
-						ss << "overdue. duration:" << duration << ", avg:" << avg_runtime;
+						//this copy dies, counted as a failure; the run goes back on the queue unless
+						//another copy of it is still running
+						record_timed_out(run_id);
 						kill_run(it_agent, ss.str());
 						update_run_failed(run_id, it_agent->get_socket_fd());
-
-						if (failure_map.count(run_id) + overdue_kill_runs_vec.size() <= max_n_failure)
-						{
-							should_schedule = true;
-						}
+						should_schedule = true;
 						model_runs_timed_out += 1;
 					}
-
-					else if ((duration > avg_runtime*overdue_reched_fac) && (avg_runtime > MIN_AVGRUNMINS_FOR_KILL))
+					else if (decision.action == OverdueAction::RESCHEDULE)
 					{
-						//check how many concurrent runs are going
-						if (n_concur < max_concurrent_runs) should_schedule = true;
-						else should_schedule = false;
+						should_schedule = true;
 					}
 
 					if ((!free_agent_list.empty()) && should_schedule)
@@ -1669,7 +2286,7 @@ int RunManagerPanther::schedule_run(int run_id, std::list<list<AgentInfoRec>::it
 
 		//  info_txt = "sending run to " + host_name + ":" + (*it_agent)->get_work_dir() + " at " + pest_utils::get_time_string();
 		NetPackage net_pack(NetPackage::PackType::START_RUN, cur_group_id, run_id, info_txt);
-		pair<int,string> err = net_pack.send(socket_fd, &data[0], data.size());
+		pair<int,string> err = net_pack.send(socket_fd, &data[0], data.size(), session_for(socket_fd));
 		if (err.first > 0)
 		{
 			(*it_agent)->set_state(AgentInfoRec::State::ACTIVE, run_id, cur_group_id);
@@ -1736,7 +2353,7 @@ void RunManagerPanther::report(std::string message,bool to_cout)
  *
  * @param i_sock Description.
  */
-void RunManagerPanther::process_message(int i_sock)
+void RunManagerPanther::process_message(int i_sock, bool on_idle_thread/* = false*/)
 {
 	NetPackage net_pack;
 	pair<int,string>  err;
@@ -1745,14 +2362,17 @@ void RunManagerPanther::process_message(int i_sock)
 	string host_name = agent_info_iter->get_hostname();
 	string port_name = agent_info_iter->get_port();
 	string socket_name = agent_info_iter->get_socket_name();
-	err = net_pack.recv(i_sock);
+	err = net_pack.recv(i_sock, session_for(i_sock), max_recv_bytes());
 	if( err.first <=0) // error or lost connection
 	{
 		if (err.first  == -2) {
 			report("received corrupt message from agent:" + host_name + "$" + agent_info_iter->get_work_dir() + " error:" + err.second, false);
 		}
 		else if (err.first < 0) {
-			report("receive failed from agent:" + host_name + "$" + agent_info_iter->get_work_dir() + " error:" + err.second, false);
+			string why = "receive failed from agent:" + host_name + "$" + agent_info_iter->get_work_dir() + " error:" + err.second;
+			if (recv_timeout_secs > 0)
+				why += " (or nothing more arrived for panther_recv_timeout_secs = " + to_string(recv_timeout_secs) + " s)";
+			report(why, false);
 		}
 		else {
 			report("lost connection to agent:" + host_name + "$" + agent_info_iter->get_work_dir() + " error:" + err.second, false);
@@ -1791,19 +2411,83 @@ void RunManagerPanther::process_message(int i_sock)
 	{
 		agent_info_iter->end_linpack();
 		agent_info_iter->set_state(AgentInfoRec::State::LINPACK_RCV);
+		// the handshake is the earliest we can learn this, and it has to be learned here: the
+		// next thing that happens to this agent is being given a run
+		if (NetPackage::advertises_partial(net_pack.get_info_txt()))
+			agent_info_iter->set_supports_partial(true);
 		stringstream ss;
 		ss << "new agent ready:" << agent_info_iter->get_hostname() << "$" << agent_info_iter->get_work_dir() << " socket:" << agent_info_iter->get_socket_name() ;
+		// what the agent says its own machine has. it has to come from the agent - the master
+		// cannot see the memory or the disk of a machine it is not on - and the linpack
+		// handshake is the first chance to ask, before the agent is given any work.
+		//
+		// written as key:value tokens, one word each, because that is what pyemu's
+		// parse_rmr_file reads: it takes every token containing a colon, splits on the first
+		// one, and turns the left side into a column. a space anywhere in a value would break
+		// the pair in two, and a second colon would truncate the value.
+		//
+		// an older agent sends none of this and simply leaves the fields out, which the parser
+		// reports as missing rather than as an error.
+		// the agent's whole info text goes through, the same as the run outcome messages below
+		// do. this used to name the tokens it wanted in a fixed list, which meant a token added
+		// on the agent side was sent and then silently dropped here until someone remembered to
+		// add it in two places - which is exactly what happened to agent_mem_mb.
+		//
+		// nothing else needs to be filtered out: the capability tag carries no colon, so
+		// parse_rmr_file ignores it, and anything a future agent adds arrives for free.
+		const string agent_info = net_pack.get_info_txt();
+		if (agent_info.size() > 0)
+		{
+			ss << " " << agent_info;
+		}
 		report(ss.str(), false);
 	}
 	else if (net_pack.get_type() == NetPackage::PackType::READY)
 	{
-		// ready message received from agent
-		agent_info_iter->set_state(AgentInfoRec::State::WAITING);
+		// ready message received from agent. an agent on a quarantined host keeps saying it is
+		// ready, and taking it at its word here is what undid the quarantine - back to WAITING,
+		// picks up more runs, fails them, and the host gets screened out all over again. one
+		// batch quarantined the same host three times over two agents.
+		//
+		// checked against the host rather than the agent's own state on purpose: a run finishing
+		// or being killed sets that state to COMPLETE or KILLED first, so a check for QUARANTINED
+		// would miss it. quarantined_hosts is keyed by host and is never cleared, so it holds.
+		//
+		// this only decides what the agent is allowed to do NEXT. anything it already finished
+		// was stored when the result arrived, and results are taken from any agent regardless of
+		// its state - a run that succeeded on a bad host is still a good run.
+		if (quarantined_hosts.find(agent_info_iter->get_hostname()) == quarantined_hosts.end())
+			agent_info_iter->set_state(AgentInfoRec::State::WAITING);
+		else
+			agent_info_iter->set_state(AgentInfoRec::State::QUARANTINED, AgentInfoRec::UNKNOWN_ID, AgentInfoRec::UNKNOWN_ID);
+		// an agent that can answer REQ_PARTIAL says so here. An older one never does, and
+		// that is what keeps us from sending it a message its in-run loop would treat as
+		// corrupt and kill the run over.
+		// also checked at LINPACK above, which is where a fresh agent is picked up; this
+		// covers an agent that reconnects and goes straight back to work
+		if (NetPackage::advertises_partial(net_pack.get_info_txt()))
+			agent_info_iter->set_supports_partial(true);
 	}
 
+	else if (ignore_run_report_on_idle_thread(net_pack.get_type(), on_idle_thread))
+	{
+		// a run that was killed (overdue) or given up can still finish, and its report can land
+		// here between batches. storing it would read and write run storage from this thread
+		// while the caller reads results back from the same file stream on the main thread -
+		// that race is what threw "get_run_status_native() stream not good"
+		stringstream ss;
+		ss << " run_id:" << net_pack.get_run_id() << " " << net_pack.type_name() << " from:" << host_name << "$"
+			<< agent_info_iter->get_work_dir() << " arrived between batches - ignoring";
+		report(ss.str(), false);
+		// still free the agent's slot (in memory only, same as a kill report) so it isn't seen
+		// as busy when the next batch starts
+		auto it = get_active_run_iter(i_sock);
+		unschedule_run(it);
+	}
 	else if ( (net_pack.get_type() == NetPackage::PackType::RUN_FINISHED
 		|| net_pack.get_type() == NetPackage::PackType::RUN_FAILED
-		|| net_pack.get_type() == NetPackage::PackType::RUN_KILLED)
+		|| net_pack.get_type() == NetPackage::PackType::RUN_KILLED
+		|| net_pack.get_type() == NetPackage::PackType::PARTIAL_OBS)
 			&& net_pack.get_group_id() != cur_group_id)
 	{
 		// this is an old run that did not finish on time
@@ -1815,6 +2499,13 @@ void RunManagerPanther::process_message(int i_sock)
 		ss << " from:" << agent_info_iter->get_hostname() << "$" << agent_info_iter->get_work_dir() << "...ignoring";
 		report(ss.str(), false);
 		//throw PestError(ss.str());
+	}
+	else if ((net_pack.get_type() == NetPackage::PackType::RUN_FINISHED
+		|| net_pack.get_type() == NetPackage::PackType::RUN_FAILED
+		|| net_pack.get_type() == NetPackage::PackType::PARTIAL_OBS)
+		&& !accept_run_report(agent_info_iter, net_pack))
+	{
+		// about a run this agent was never sent - already reported, nothing else to do
 	}
 	else if (net_pack.get_type() == NetPackage::PackType::RUN_FINISHED)
 	{
@@ -1847,6 +2538,118 @@ void RunManagerPanther::process_message(int i_sock)
 
 
 
+	}
+	else if (net_pack.get_type() == NetPackage::PackType::PARTIAL_OBS)
+	{
+		int run_id = net_pack.get_run_id();
+		// A late reply, arriving after the batch ended. Ignore it: the run it describes is no
+		// longer executing, and process_message() may be running on the IDLE THREAD here -
+		// writing run storage from it would race the caller.
+		if (!batch_open)
+		{
+			stringstream lss;
+			lss << " run_id:" << run_id << " partial results arrived after the batch ended - "
+			    << "ignoring";
+			report(lss.str(), false);
+			return;
+		}
+		// a run that finished while the request was in flight: the real result has already
+		// been stored and marked complete, and a partial write over it would be a downgrade
+		if (!run_finished(run_id))
+		{
+			try
+			{
+				Parameters pars;
+				Observations obs;
+				double run_time = 0;
+				Serialization::unserialize(net_pack.get_data(), pars, get_par_name_vec(), obs,
+					get_obs_name_vec(), run_time);
+				file_stor.update_run_partial(run_id, obs);
+				int n_real = 0;
+				vector<double> ovals = obs.get_data_vec(get_obs_name_vec());
+				for (size_t i = 0; i < ovals.size(); i++)
+					if (ovals[i] != Transformable::no_data)
+						n_real++;
+				PartialInfo pi;
+				pi.n_reported = n_real;
+				pi.n_total = (int)ovals.size();
+				partial_info_map[run_id] = pi;
+				stringstream ss;
+				ss << " run_id:" << run_id << " partial results from:" << host_name << "$"
+				   << agent_info_iter->get_work_dir() << " " << n_real << " of " << pi.n_total
+				   << " observations";
+				// whatever the model last said, if the agent was given a
+				// ++panther_worker_status_file to read. the counts above tell you how much of
+				// the output file the agent could read - this tells you what the model is
+				// doing, which is what anybody watching a slow run actually wants to know.
+				// empty if the agent doesnt have the option set, or is an older agent.
+				string status_txt = net_pack.get_info_txt();
+				if (!status_txt.empty())
+					ss << " " << status_txt;
+				report(ss.str(), false);
+
+				// hand it to the tool's predicate. Only the names actually READ are offered
+				// as valid - the rest carry the no-data sentinel, and judging those would
+				// condemn almost every run on the first reply.
+				// screening_enabled(), NOT merely screener_fn: it also carries screen_active,
+				// and a reply can outlive the window it was asked in.
+				//
+				// Requests are asynchronous. set_screening_active(false) stops new ones going
+				// out - screen_poll_due() checks the same predicate - but a PARTIAL_OBS asked
+				// for just BEFORE lambda testing began can land in the middle of it, and
+				// gating only on screener_fn here acted on it. That is the precise case the
+				// suspension exists to prevent: cancel a run mid-comparison and a different
+				// lambda wins. Whether a late reply lands inside the window is a matter of
+				// machine timing, which is why this passed locally and failed on CI.
+				//
+				// An exempt run is not offered to the predicate either. Gating on the VERDICT
+				// would also be correct, but it would let a tool log "abandoning base" and
+				// then not do it; the exemption is easier to trust with one observable place.
+				if (screening_enabled() && (n_real > 0) && is_screen_exempt(run_id))
+				{
+					stringstream xss;
+					xss << " run_id:" << run_id << " is exempt from screening and will not be "
+					    << "abandoned however badly it violates";
+					report(xss.str(), false);
+				}
+				else if (screening_enabled() && (n_real > 0))
+				{
+					set<string> valid;
+					const vector<string>& _onames = get_obs_name_vec();
+					for (size_t vi = 0; vi < _onames.size(); vi++)
+						if (ovals[vi] != Transformable::no_data)
+							valid.insert(_onames[vi]);
+					RunVerdict verdict = RunVerdict::KEEP;
+					try
+					{
+						verdict = screener_fn(run_id, obs, valid);
+					}
+					catch (...)
+					{
+						// a screener must never be able to take down a batch
+						verdict = RunVerdict::KEEP;
+					}
+					if (verdict == RunVerdict::ABANDON)
+					{
+						stringstream ass;
+						ass << " run_id:" << run_id << " abandoned mid-run: its partial "
+						    << "results already violate a nominated observation";
+						report(ass.str(), false);
+						// cancel_runs(), NOT kill_run(): cancelling clears the waiting queue
+						// too, so the run is not simply rescheduled somewhere else - which
+						// would cost more than not screening at all
+						cancel_runs(vector<int>{run_id});
+					}
+				}
+			}
+			catch (const exception& e)
+			{
+				// partial results are advisory - a bad one costs the report, not the batch
+				stringstream ss;
+				ss << " run_id:" << run_id << " unusable partial results: " << e.what();
+				report(ss.str(), false);
+			}
+		}
 	}
 	else if (net_pack.get_type() == NetPackage::PackType::RUN_FAILED)
 	{
@@ -1995,7 +2798,7 @@ void RunManagerPanther::process_message(int i_sock)
                 bytes_transferred += ibuf.size();
                 ss.str("");
                 
-				int file_size = out.tellp();
+				int64_t file_size = out.tellp();
                 string agent_dir = host_name + "$" + agent_info_iter->get_work_dir();
                 if (agent_dir.find(" ") != string::npos)
                 {
@@ -2034,7 +2837,7 @@ void RunManagerPanther::process_message(int i_sock)
                 //pair<map<string ,ofstream*>::iterator, bool> ret = open_file_trans_streams.insert(pair<string,ofstream*>(fnames.second,new ofstream));
                 //ofstream& out = *ret.first->second;
                 ofstream& out = *open_file_trans_streams.at(fnames.second);
-                int file_size = out.tellp();
+                int64_t file_size = out.tellp();
                 out.flush();
                 out.close();
                 delete open_file_trans_streams.at(fnames.second);
@@ -2150,10 +2953,10 @@ pair<string,string> RunManagerPanther::get_recv_filenames(NetPackage& net_pack, 
     replace(new_master_filename.begin(),new_master_filename.end(),' ','-');
     replace(new_master_filename.begin(),new_master_filename.end(),'\t','-');
 
-    if (org_new_master_fxt_map.find(master_filename) == org_new_master_fxt_map.end())
+    // try_emplace tells us whether it went in, so no second lookup to find out
+    if (org_new_master_fxt_map.try_emplace(master_filename, new_master_filename).second)
     {
         nftx++;
-        org_new_master_fxt_map[master_filename] = new_master_filename;
     }
     else
     {
@@ -2182,6 +2985,134 @@ pair<string,string> RunManagerPanther::get_recv_filenames(NetPackage& net_pack, 
  *
  * @return Description.
  */
+bool RunManagerPanther::get_partial_info(int run_id, int& n_reported, int& n_total) const
+{
+	map<int, PartialInfo>::const_iterator it = partial_info_map.find(run_id);
+	if (it == partial_info_map.end())
+		return false;
+	n_reported = it->second.n_reported;
+	n_total = it->second.n_total;
+	return true;
+}
+
+int RunManagerPanther::request_partial_results(const vector<int>& run_ids)
+{
+	// nothing is executing, so there is nothing to ask about - and a reply would arrive
+	// outside the batch and be ignored anyway
+	if (!batch_open)
+		return 0;
+	set<int> want(run_ids.begin(), run_ids.end());
+	int n_sent = 0, n_skipped = 0;
+	for (auto& agent : agent_info_set)
+	{
+		if (agent.get_state() != AgentInfoRec::State::ACTIVE)
+			continue;
+		int run_id = agent.get_run_id();
+		if ((want.size() > 0) && (want.find(run_id) == want.end()))
+			continue;
+		if (!agent.get_supports_partial())
+		{
+			// NOT merely unsupported: this agent would treat the message as corrupt and kill
+			// the run. Skipping it is the difference between no answer and lost work.
+			n_skipped++;
+			continue;
+		}
+		NetPackage net_pack(NetPackage::PackType::REQ_PARTIAL, cur_group_id, run_id, "");
+		char data = '\0';
+		pair<int, string> err = net_pack.send(agent.get_socket_fd(), &data, sizeof(data), session_for(agent.get_socket_fd()));
+		if (err.first == 1)
+			n_sent++;
+		else
+		{
+			stringstream ss;
+			ss << " error requesting partial results for run_id:" << run_id << " : "
+			   << err.second;
+			report(ss.str(), false);
+		}
+	}
+	if (n_skipped > 0)
+	{
+		stringstream ss;
+		ss << " skipped " << n_skipped << " agent(s) that cannot report partial results";
+		report(ss.str(), false);
+	}
+	return n_sent;
+}
+
+int64_t RunManagerPanther::max_recv_bytes()
+{
+	// a RUN_FINISHED or PARTIAL_OBS carries 8 bytes per par and per obs plus 8 for the run
+	// time, and is the biggest thing an agent sends. files come in FILE_TRANS_BUF_SIZE pieces.
+	// header: size + type + group + run id + description
+	int64_t header_sz = sizeof(int64_t) + sizeof(uint32_t) + sizeof(int64_t) + sizeof(int64_t) + NetPackage::DESC_LEN;
+	int64_t n_vals = int64_t(get_par_name_vec().size()) + int64_t(get_obs_name_vec().size());
+	int64_t need = int64_t(sizeof(double)) * (n_vals + 1);
+	int64_t cap = need + need / 2;
+	int64_t floor_sz = 4 * int64_t(NetPackage::FILE_TRANS_BUF_SIZE);
+	if (cap < floor_sz)
+		cap = floor_sz;
+	return cap + header_sz;
+}
+
+bool RunManagerPanther::accept_run_report(list<AgentInfoRec>::iterator agent_info_iter, NetPackage& net_pack)
+{
+	// an agent only ever reports on the run it was sent: the run id is set on its record when
+	// the run goes out and stays there through kill and finish, until the next run is sent.
+	// its file transfers and READY come after the result on the same connection, so they
+	// can't overtake it
+	int64_t run_id = net_pack.get_run_id();
+	int sent_id = agent_info_iter->get_run_id();
+	RunReportAction action = decide_run_report(run_id, sent_id, hmac_on);
+	if (action == RunReportAction::USE)
+		return true;
+	stringstream ss;
+	ss << " run_id:" << run_id << " " << net_pack.type_name() << " from agent:" << agent_info_iter->get_hostname()
+		<< "$" << agent_info_iter->get_work_dir() << " but that agent was sent run_id:";
+	if (sent_id == AgentInfoRec::UNKNOWN_ID)
+		ss << "none";
+	else
+		ss << sent_id;
+	if (action == RunReportAction::REPORT_AND_IGNORE)
+		ss << " - ignoring it";
+	else
+		ss << " - using it anyway since panther_secret is not set";
+	report(ss.str(), false);
+	return action == RunReportAction::REPORT_AND_USE;
+}
+
+bool RunManagerPanther::ignore_run_report_on_idle_thread(NetPackage::PackType type, bool on_idle_thread)
+{
+	// only the reports that read or write run storage when acted on. a kill report only touches
+	// the in-memory schedule, and late partial results have their own between-batch rule
+	if (!on_idle_thread)
+		return false;
+	return (type == NetPackage::PackType::RUN_FINISHED) || (type == NetPackage::PackType::RUN_FAILED);
+}
+
+RunManagerPanther::RunReportAction RunManagerPanther::decide_run_report(int64_t reported_run_id, int sent_run_id, bool hmac_on)
+{
+	// UNKNOWN_ID on the record means nothing was sent, which never matches a real run id
+	if ((sent_run_id != AgentInfoRec::UNKNOWN_ID) && (reported_run_id == int64_t(sent_run_id)))
+		return RunReportAction::USE;
+	// without a secret anyone can connect anyway, so ignoring adds little there - say so
+	// and carry on as before
+	return hmac_on ? RunReportAction::REPORT_AND_IGNORE : RunReportAction::REPORT_AND_USE;
+}
+
+void RunManagerPanther::handle_message_error(int i_sock, const string& what)
+{
+	stringstream ss;
+	ss << "error handling a message from agent";
+	auto it = socket_to_iter_map.find(i_sock);
+	if (it != socket_to_iter_map.end())
+		ss << ":" << it->second->get_hostname() << "$" << it->second->get_work_dir();
+	ss << " - " << what << " - dropping this agent, any run it had goes back in the queue";
+	report(ss.str(), true);
+	// process_message may have closed it already before the error
+	if (it != socket_to_iter_map.end())
+		close_agent(i_sock);
+}
+
 bool RunManagerPanther::process_model_run(int sock_id, NetPackage &net_pack)
 {
 	list<AgentInfoRec>::iterator agent_info_iter = socket_to_iter_map.at(sock_id);
@@ -2201,6 +3132,8 @@ bool RunManagerPanther::process_model_run(int sock_id, NetPackage &net_pack)
 		//slave_info_iter->set_state(SlaveInfoRec::State::WAITING);
 		use_run = true;
 		model_runs_done++;
+		agent_info_iter->add_completed_run_id(run_id);
+		host_attempt_count[agent_info_iter->get_hostname()]++;
 
 	}
 	else
@@ -2239,7 +3172,7 @@ void RunManagerPanther::kill_run(list<AgentInfoRec>::iterator agent_info_iter, c
 		report(ss.str(), false);
 		NetPackage net_pack(NetPackage::PackType::REQ_KILL, 0, 0, "");
 		char data = '\0';
-		pair<int,string> err = net_pack.send(socket_id, &data, sizeof(data));
+		pair<int,string> err = net_pack.send(socket_id, &data, sizeof(data), session_for(socket_id));
 		if (err.first == 1)
 		{
 			agent_info_iter->set_state(AgentInfoRec::State::KILLED);
@@ -2328,7 +3261,7 @@ void RunManagerPanther::kill_all_active_runs()
 		{
 			NetPackage net_pack(NetPackage::PackType::REQ_RUNDIR, 0, 0, "");
 			char data = '\0';
-			pair<int,string> err = net_pack.send(i_sock, &data, sizeof(data));
+			pair<int,string> err = net_pack.send(i_sock, &data, sizeof(data), session_for(i_sock));
 			if (err.first > 0)
 			{
 				i_agent.set_state(AgentInfoRec::State::CWD_REQ);
@@ -2346,7 +3279,7 @@ void RunManagerPanther::kill_all_active_runs()
 			else
 				tmp_vec = file_stor.get_par_name_vec();
 			data = Serialization::serialize(tmp_vec);
-			pair<int,string> err_par = net_pack.send(i_sock, &data[0], data.size());
+			pair<int,string> err_par = net_pack.send(i_sock, &data[0], data.size(), session_for(i_sock));
 			
 			//send observation names
 			net_pack = NetPackage(NetPackage::PackType::OBS_NAMES, 0, 0, "");
@@ -2356,7 +3289,7 @@ void RunManagerPanther::kill_all_active_runs()
 			else
 				tmp_vec = file_stor.get_obs_name_vec();
 			data = Serialization::serialize(tmp_vec);
-			pair<int,string> err_obs = net_pack.send(i_sock, &data[0], data.size());
+			pair<int,string> err_obs = net_pack.send(i_sock, &data[0], data.size(), session_for(i_sock));
 
 			if (err_par.first > 0 && err_obs.first > 0)
 			{
@@ -2375,7 +3308,7 @@ void RunManagerPanther::kill_all_active_runs()
 		{
 			NetPackage net_pack(NetPackage::PackType::REQ_LINPACK, 0, 0, "");
 			char data = '\0';
-			pair<int,string> err = net_pack.send(i_sock, &data, sizeof(data));
+			pair<int,string> err = net_pack.send(i_sock, &data, sizeof(data), session_for(i_sock));
 			if (err.first  > 0)
 			{
 				i_agent.set_state(AgentInfoRec::State::LINPACK_REQ);
@@ -2404,6 +3337,31 @@ void RunManagerPanther::kill_all_active_runs()
  *
  * @return Description.
  */
+RunManagerPanther::OverdueDecision RunManagerPanther::decide_overdue(double duration_min, double avg_min,
+	int n_failures, int n_concurrent, bool agent_free, double giveup_minutes, double giveup_fac,
+	double resched_fac, int max_n_failure, int max_concurrent, double min_avg_for_fac, bool quit_requested)
+{
+	OverdueDecision d;
+	bool have_avg = (avg_min > min_avg_for_fac);
+	bool over_minutes = (duration_min > giveup_minutes);
+	bool over_fac = have_avg && (duration_min > avg_min * giveup_fac);
+	if (quit_requested || over_minutes || over_fac)
+	{
+		d.why = quit_requested ? "quit file" : (over_minutes ? "giveup_minutes" : "giveup_fac");
+		//this copy dies and that is one failure of the run.  if max_run_fail allows no more
+		//attempts, the run is done; otherwise it goes back on the queue
+		d.action = (n_failures + 1 >= max_n_failure) ? OverdueAction::KILL_ALL : OverdueAction::KILL_COPY;
+		return d;
+	}
+	if (have_avg && (duration_min > avg_min * resched_fac) && agent_free && (n_concurrent < max_concurrent))
+	{
+		d.why = "resched_fac";
+		d.action = OverdueAction::RESCHEDULE;
+	}
+	return d;
+}
+
+
  vector<int> RunManagerPanther::get_overdue_runs_over_kill_threshold(int run_id)
  {
 	 vector<int> sock_id_vec;
@@ -2480,6 +3438,38 @@ void RunManagerPanther::kill_all_active_runs()
  *
  * @return Description.
  */
+void RunManagerPanther::set_recv_timeout_secs(int secs)
+{
+	ScopedIdlePause idle_guard(*this);
+	recv_timeout_secs = max(0, secs);
+	for (auto& i : socket_to_iter_map)
+		w_set_recv_timeout(i.first, recv_timeout_secs);
+	for (auto& i : pending_handshakes)
+		w_set_recv_timeout(i.first, recv_timeout_secs);
+}
+
+void RunManagerPanther::set_panther_secret(const string& secret)
+{
+	if (secret.empty())
+	{
+		hmac_on = false;
+		return;
+	}
+	hmac_base_key = panther_auth::derive_base_key(secret);
+	hmac_on = true;
+	report("panther_secret set: every message to and from agents is hmac signed; agents without the same secret are rejected", true);
+}
+
+panther_auth::Session* RunManagerPanther::session_for(int sock)
+{
+	if (!hmac_on)
+		return nullptr;
+	auto it = socket_to_iter_map.find(sock);
+	if (it == socket_to_iter_map.end())
+		return &no_session;
+	return &(it->second->get_session());
+}
+
  list<AgentInfoRec>::iterator RunManagerPanther::add_agent(int sock_id)
  {
 	 stringstream ss;
@@ -2650,6 +3640,23 @@ void RunManagerPanther::kill_all_active_runs()
 	 failure_map.insert(make_pair(run_id, socket_fd));
 	 list<AgentInfoRec>::iterator agent_info_iter = socket_to_iter_map.at(socket_fd);
 	 agent_info_iter->add_failed_run();
+	 agent_info_iter->add_failed_run_id(run_id);
+
+	 // Tally by HOST, not by agent. Counted HERE because this is the one funnel every failure
+	 // path goes through - the RUN_FAILED packet, the overdue kill, and kill_runs() all end up
+	 // in this function, so nothing has to be remembered at each of those sites.
+	 //
+	 // Reported on every failure so the record file shows the running total at the moment it
+	 // happened. A host quietly eating runs - bad node, full disk, missing model exe - reads as
+	 // scattered single failures across several agents until they are added together.
+	 const string host = agent_info_iter->get_hostname();
+	 int n_host_fails = ++host_failure_count[host];
+	 run_fail_hosts[run_id][host]++;
+	 host_attempt_count[host]++;
+	 stringstream hss;
+	 hss << "run_id:" << run_id << " failed on host:" << host << " - " << n_host_fails
+	     << (n_host_fails == 1 ? " failure" : " failures") << " on this host so far";
+	 report(hss.str(), false);
  }
 
 /**
@@ -2682,8 +3689,8 @@ RunManagerPanther::~RunManagerPanther(void)
 		if (FD_ISSET(i, &master))
 		{
 			NetPackage netpack(NetPackage::PackType::TERMINATE, 0, 0,"");
-			char data;
-			netpack.send(i, &data, 0);
+			char data = '\0';
+			netpack.send(i, &data, 0, session_for(i));
 			err = w_close(i);
 			FD_CLR(i, &master);
 		}
@@ -2855,11 +3862,289 @@ void RunManagerYAMRCondor::parse_submit_file()
 	{
 		try
 		{
+			if (tokens.size() < 2)
+				throw runtime_error("no count found on line '" + q_line + "'");
 			pest_utils::convert_ip(tokens[1], max_condor_queue);
 		}
 		catch (exception &e)
 		{
-			runtime_error("error converting '" + tokens[2] + "' from line '" + q_line + "' to int");
+			throw runtime_error("error converting 'queue' count from line '" + q_line + "' in submit file " + submit_file + " to int: " + e.what());
 		}
 	}
+}
+
+/**
+ * @brief Run the scheduling loop for one time slice.
+ *
+ * The master is never blocked on a model run - the models execute on the workers and this
+ * loop only polls sockets - so returning between slices costs nothing and gives the caller
+ * a lock-free window to inspect state or cancel runs.
+ */
+RunManagerAbstract::RUN_SLICE_STATUS RunManagerPanther::run_slice(double max_seconds)
+{
+	run_scheduling_loop(RUN_UNTIL_COND::TIME, 0, max_seconds);
+	return all_runs_complete() ? RUN_SLICE_STATUS::ALL_DONE : RUN_SLICE_STATUS::RUNNING;
+}
+
+/**
+ * @brief Note that a run was killed for exceeding the overdue threshold.
+ *
+ * Records it against the batch and against every worker currently holding it, so a caller
+ * can see which workers are running slow rather than just that something timed out.
+ * Must be called before the kill, while the run is still scheduled.
+ */
+void RunManagerPanther::record_timed_out(int run_id)
+{
+	timed_out_runs.insert(run_id);
+	auto range = active_runid_to_iterset_map.equal_range(run_id);
+	for (auto i = range.first; i != range.second; ++i)
+		i->second->add_timed_out_run_id(run_id);
+}
+
+/**
+ * @brief Aggregate timings and counts for the batch in flight.
+ */
+PantherRunTimeStats RunManagerPanther::get_run_time_stats()
+{
+	PantherRunTimeStats stats;
+	stats.global_avg_run_sec = get_global_runtime_minute() * 60.0;
+	stats.n_completed = model_runs_done;
+	stats.n_failed = model_runs_failed;
+	stats.n_timed_out = model_runs_timed_out;
+	stats.n_queued = (int)waiting_runs.size();
+
+	set<int> running;
+	for (auto& i : active_runid_to_iterset_map)
+		running.insert(i.first);
+	stats.n_running = (int)running.size();
+
+	for (auto& agent : agent_info_set)
+	{
+		AgentInfoRec::State s = agent.get_state();
+		if (s == AgentInfoRec::State::WAITING)
+			stats.n_workers_waiting++;
+		else if (s == AgentInfoRec::State::ACTIVE)
+			stats.n_workers_active++;
+		else
+			stats.n_workers_unavailable++;
+	}
+	stats.n_workers_total = (int)agent_info_set.size();
+	return stats;
+}
+
+/**
+ * @brief State of the runs asked for.
+ *
+ * Current state wins over history: a run that timed out once and has been rescheduled
+ * reports RUNNING, not TIMED_OUT.
+ */
+vector<PantherRunState> RunManagerPanther::get_run_states(const vector<int>& run_ids)
+{
+	vector<PantherRunState> states;
+	set<int> queued(waiting_runs.begin(), waiting_runs.end());
+
+	for (int run_id : run_ids)
+	{
+		PantherRunState st;
+		st.run_id = run_id;
+		st.n_failures = (int)failure_map.count(run_id);
+		// partial results, if a worker has reported any for this run
+		map<int, PartialInfo>::const_iterator pit = partial_info_map.find(run_id);
+		if (pit != partial_info_map.end())
+		{
+			st.has_partial = true;
+			st.n_obs_reported = pit->second.n_reported;
+			st.n_obs_total = pit->second.n_total;
+		}
+		st.n_concurrent = get_n_concurrent(run_id);
+
+		auto range = active_runid_to_iterset_map.equal_range(run_id);
+		bool is_running = (range.first != range.second);
+		if (is_running)
+		{
+			// report the first worker holding it; n_concurrent says how many there are
+			auto agent = range.first->second;
+			st.host = agent->get_hostname();
+			st.work_dir = agent->get_work_dir();
+			st.agent_socket = agent->get_socket_fd();
+			st.elapsed_sec = agent->get_duration_sec();
+		}
+
+		if (is_running)
+			st.status = PantherRunStatus::RUNNING;
+		else if (queued.find(run_id) != queued.end())
+			st.status = PantherRunStatus::QUEUED;
+		else if (user_cancelled_runs.find(run_id) != user_cancelled_runs.end())
+			st.status = PantherRunStatus::CANCELLED;
+		else if (run_finished(run_id))
+			st.status = PantherRunStatus::COMPLETED;
+		else if (timed_out_runs.find(run_id) != timed_out_runs.end())
+			st.status = PantherRunStatus::TIMED_OUT;
+		else if (st.n_failures > 0)
+			st.status = PantherRunStatus::FAILED;
+		else
+			st.status = PantherRunStatus::QUEUED;
+
+		states.push_back(st);
+	}
+	return states;
+}
+
+/**
+ * @brief State of every run in this batch.
+ */
+vector<PantherRunState> RunManagerPanther::get_run_states()
+{
+	vector<int> all_ids;
+	int n = get_nruns();
+	for (int i = 0; i < n; i++)
+		all_ids.push_back(i);
+	return get_run_states(all_ids);
+}
+
+/**
+ * @brief State and per-session history of every connected worker.
+ */
+vector<PantherWorkerState> RunManagerPanther::get_worker_states()
+{
+	// Reads agent_info_set, which the idle thread adds to and erases from between batches.
+	// Cheap to be right about: a reader that loses this race walks an erased list node.
+	ScopedIdlePause idle_guard(*this);
+	vector<PantherWorkerState> states;
+	for (auto& agent : agent_info_set)
+	{
+		PantherWorkerState ws;
+		ws.socket_fd = agent.get_socket_fd();
+		ws.hostname = agent.get_hostname();
+		ws.port = agent.get_port();
+		ws.work_dir = agent.get_work_dir();
+		int state_idx = (int)agent.get_state();
+		if ((state_idx >= 0) && (state_idx < (int)agent.state_strings.size()))
+			ws.state = agent.state_strings[state_idx];
+		ws.current_run_id = agent.get_run_id();
+		ws.current_elapsed_sec = (agent.get_state() == AgentInfoRec::State::ACTIVE) ? agent.get_duration_sec() : 0.0;
+		ws.avg_runtime_sec = agent.get_runtime_sec();
+		ws.linpack_sec = agent.get_linpack_time();
+		ws.n_failed_pings = agent.get_failed_pings();
+		ws.completed_runs = agent.get_completed_run_ids();
+		ws.failed_runs = agent.get_failed_run_ids();
+		ws.timed_out_runs = agent.get_timed_out_run_ids();
+		states.push_back(ws);
+	}
+	return states;
+}
+
+/**
+ * @brief Give up on runs that are in flight or still queued.
+ *
+ * Kills them on whatever workers hold them and remembers them, so schedule_runs() will not
+ * put them back in the queue - without that the scheduler would simply restart them on the
+ * next slice. Returns how many run_ids were acted on.
+ */
+int RunManagerPanther::cancel_runs(const vector<int>& run_ids)
+{
+	// kill_runs() reaches into the agent containers, so this needs the same handshake as
+	// release_workers(). Note the guard is deliberately a no-op when the caller IS the idle
+	// thread: listen() -> process_message() -> cancel_runs() is a real path (mid-run screening
+	// abandons a run from there), and pausing from inside the idle thread would stall it.
+	ScopedIdlePause idle_guard(*this);
+	int n_cancelled = 0;
+	for (int run_id : run_ids)
+	{
+		if (run_finished(run_id))
+			continue;   // nothing to give up on
+		user_cancelled_runs.insert(run_id);
+
+		// drop it from the queue if it has not been dispatched yet
+		for (auto it = waiting_runs.begin(); it != waiting_runs.end(); )
+		{
+			if (*it == run_id)
+				it = waiting_runs.erase(it);
+			else
+				++it;
+		}
+		// and kill any worker currently running it
+		if (active_runid_to_iterset_map.count(run_id) > 0)
+			kill_runs(run_id, false, "cancelled by caller");
+
+		stringstream ss;
+		ss << " run_id:" << run_id << " cancelled by caller";
+		report(ss.str(), false);
+		n_cancelled++;
+	}
+	return n_cancelled;
+}
+
+int RunManagerPanther::release_workers(const vector<int>& worker_idxs)
+{
+	// Park the idle thread: this closes sockets and erases agents, which is exactly what
+	// run_idle_async() is doing between batches. See ScopedIdlePause.
+	ScopedIdlePause idle_guard(*this);
+
+	// Resolve every index to a socket BEFORE releasing anything. close_agent() erases from
+	// agent_info_set, so positional indices resolved as we go would slide onto the wrong
+	// worker the moment the first one is released.
+	vector<int> socks;
+	if (worker_idxs.empty())
+	{
+		for (auto& agent : agent_info_set)
+			socks.push_back(agent.get_socket_fd());
+	}
+	else
+	{
+		vector<int> ordered;   // same ordering get_worker_states() reports
+		for (auto& agent : agent_info_set)
+			ordered.push_back(agent.get_socket_fd());
+		set<int> seen;
+		for (int idx : worker_idxs)
+		{
+			if ((idx < 0) || (idx >= (int)ordered.size()))
+				continue;      // out of range is skipped, not fatal: the caller learns from the count
+			if (!seen.insert(idx).second)
+				continue;      // the same index twice must not release two different workers
+			socks.push_back(ordered[idx]);
+		}
+	}
+
+	int n_released = 0;
+	for (int i_sock : socks)
+	{
+		auto sock_iter = socket_to_iter_map.find(i_sock);
+		if (sock_iter == socket_to_iter_map.end())
+			continue;
+		list<AgentInfoRec>::iterator agent_info_iter = sock_iter->second;
+		int run_id = agent_info_iter->get_run_id();
+		bool was_running = (agent_info_iter->get_state() == AgentInfoRec::State::ACTIVE);
+
+		stringstream ss;
+		ss << "releasing agent: " << agent_info_iter->get_hostname() << ":"
+			<< agent_info_iter->get_port();
+		if (was_running)
+			ss << ", rescheduling its run_id:" << run_id;
+		report(ss.str(), false);
+
+		// Ask the agent to stop rather than just dropping the socket. An agent started with
+		// panther_agent_restart_on_error treats a vanished master as an error and RECONNECTS
+		// (PantherAgent::terminate_or_restart), so a bare close would hand back a worker that
+		// immediately comes home again. TERMINATE is honoured both while idle and mid-run, and
+		// mid-run it also stops the model thread instead of orphaning it.
+		try
+		{
+			NetPackage netpack(NetPackage::PackType::TERMINATE, 0, 0, "");
+			char data = '\0';
+			netpack.send(i_sock, &data, 0, session_for(i_sock));
+		}
+		catch (...)
+		{
+			// A worker that has already gone away still counts as released - the point is that
+			// it is no longer ours, and close_agent() below reschedules its run either way.
+		}
+
+		// close_agent() puts an ACTIVE run back on the FRONT of waiting_runs and records no
+		// failure against it, which is exactly what release means: the machine goes, the work
+		// does not.
+		close_agent(i_sock);
+		n_released++;
+	}
+	return n_released;
 }

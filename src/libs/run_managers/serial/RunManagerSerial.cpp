@@ -31,6 +31,8 @@
 #include <cstring>
 #include <map>
 #include <algorithm>
+#include <chrono>
+#include <thread>
 #include "system_variables.h"
 #include "Transformable.h"
 #include "utilities.h"
@@ -81,7 +83,9 @@ void RunManagerSerial::run(Parameters* pars, Observations* obs)
     thread run_thread(&RunManagerSerial::run_async, this, &f_terminate, &f_finished, std::ref(run_exception),
                       pars, obs);
 
-
+    // wait between checks on the run: starts at 1 ms so a fast model is not held up,
+    // doubles to 20 ms so a long run does not keep a core busy
+    int wait_ms = 1;
     while (true)
     {
 
@@ -97,7 +101,6 @@ void RunManagerSerial::run(Parameters* pars, Observations* obs)
                 cout << ss.str();
             }
             f_terminate.set(true);
-            run_thread.join();
             break;
         }
         //check if the runner thread has finished
@@ -109,14 +112,30 @@ void RunManagerSerial::run(Parameters* pars, Observations* obs)
         if ((q == 1) || (q == 2) || (q == 4))
         {
             f_terminate.set(true);
-            run_thread.join();
             break;
         }
-
+        // the run below is blocking, so this is the only place an observer can be told
+        // anything while a single model run is in flight. Throttled at the source, and this
+        // is the calling thread - see RunManagerAbstract::notify_progress().
+        notify_progress(make_progress());
+        if (progress_stop_requested)
+        {
+            f_terminate.set(true);
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(wait_ms));
+        wait_ms = std::min(20, wait_ms * 2);
     }
+    // single join for every exit path: the exception/quit branches above set
+    // f_terminate and break here rather than joining themselves, so run_thread
+    // is joined exactly once (a second join throws std::system_error/EINVAL on libc++).
     run_thread.join();
     if (run_exception)
         rethrow_exception(run_exception);
+    // stopped (pest.stp or an observer's STOP_BATCH) before the model finished: the outputs
+    // were never read, so this is a failed run, not a good one full of no-data values
+    if (!f_finished.get())
+        throw runtime_error("model run stopped before it finished");
 }
 
 /**
@@ -131,6 +150,8 @@ void RunManagerSerial::run()
 	const vector<string> &obs_name_vec = file_stor.get_obs_name_vec();
 
 	stringstream message;
+	// a STOP_BATCH from the observer ends the batch it was given in, not every batch after it
+	progress_stop_requested = false;
 	int nruns = get_outstanding_run_ids().size();
 	message.str("");
 	message << endl << endl << endl << "    ---  starting serial run manager for " << nruns << " runs ---    " << endl << endl << endl;
@@ -144,10 +165,21 @@ void RunManagerSerial::run()
 	string info_txt;
 	int group_id = -1;
 	double info_value;
+	prog_nruns = nruns;
+	prog_done = 0;
+	prog_failed = 0;
+	prog_cur_run = -1;
+	prog_start = start_time_all;
+	notify_progress(make_progress(), true);
 	while (!(run_id_vec = get_outstanding_run_ids()).empty())
 	{
+		if (progress_stop_requested)
+			break;
 		for (int i_run : run_id_vec)
 		{
+			if (progress_stop_requested)
+				break;
+			prog_cur_run = i_run;
             int q = pest_utils::quit_file_found();
             if ((q == 1) || (q == 2) || (q == 4))
             {
@@ -216,6 +248,10 @@ void RunManagerSerial::run()
 			message << endl << endl << "-->" << pest_utils::get_time_string() << " run complete, took: " << pest_utils::get_duration_sec(start_time) << " seconds";
 			message << endl << "-->" << success_runs << " of " << nruns << " complete, "<<  failed_runs << " failed" << endl << endl << endl;
 			std::cout << message.str();
+			prog_done = success_runs;
+			prog_failed = failed_runs;
+			prog_cur_run = -1;
+			notify_progress(make_progress(), true);
 		}
 	}
 	total_runs += success_runs;

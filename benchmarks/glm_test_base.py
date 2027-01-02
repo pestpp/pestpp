@@ -8,6 +8,7 @@ import platform
 import matplotlib.pyplot as plt
 import pyemu
 
+from fixture_utils import scratch_template
 bin_path = os.path.join("test_bin")
 if "linux" in platform.platform().lower():
     bin_path = os.path.join(bin_path, "linux")
@@ -37,7 +38,7 @@ port = 4016
 def tenpar_superpar_restart_test():
     model_d = "glm_10par_xsec"
     test_d = os.path.join(model_d, "master_basic_restart_test2")
-    template_d = os.path.join(model_d, "template")
+    template_d = scratch_template(os.path.join(model_d, "template"))
     if not os.path.exists(template_d):
         raise Exception("template_d {0} not found".format(template_d))
     if os.path.exists(test_d):
@@ -77,7 +78,9 @@ def tenpar_superpar_restart_test():
                                  port=port)
     pst = pyemu.Pst(os.path.join(test_d, "pest_restart1.pst"))
     print(pst.phi)
-    assert pst.phi < 1.0e-10, pst.phi
+    #heads are saved to 3 decimals and the two nz obs have weight 10, so phi comes in steps of
+    #(10 * 0.001)^2 = 1e-4.  one head a single step off is converged - windows lands there
+    assert pst.phi <= 1.0e-4 + 1.0e-10, pst.phi
     assert os.path.exists(os.path.join(test_d, "pest_restart1.post.obsen.csv"))
     assert os.path.exists(os.path.join(test_d, "pest_restart1.post.obsen.csv"))
     par_unc1 = pd.read_csv(os.path.join(test_d, "pest_restart1.par.usum.csv"), index_col=0)
@@ -97,12 +100,58 @@ def tenpar_superpar_restart_test():
     assert diff.apply(np.abs).sum().sum() == 0.0
 
 
+def tenpar_user_lambdas_unchanged_test():
+    """A user-supplied lambda vector is used as given, not walked between iterations.
+
+    pestpp-glm adapts its lambda window when the best lambda lands on an edge: it appends a
+    value an order of magnitude further out and drops the one at the other end. Reasonable for
+    the default window; wrong when the control file names the lambdas, and actively
+    destructive for a single value - there first == last == best by construction, so the
+    "best is at the top edge" branch fires every time and multiplies the lambda by ten each
+    iteration.
+
+    Two iterations is the minimum that can catch it. The walk happens at the END of an
+    iteration, so with noptmax=1 the rewritten vector is never used and nothing looks wrong.
+    """
+    import re
+
+    model_d = "glm_10par_xsec"
+    template_d = scratch_template(os.path.join(model_d, "template"))
+    test_d = os.path.join(model_d, "master_user_lambdas")
+    if not os.path.exists(template_d):
+        raise Exception("template_d {0} not found".format(template_d))
+    if os.path.exists(test_d):
+        shutil.rmtree(test_d)
+    shutil.copytree(template_d, test_d)
+
+    the_lambda = 5.0
+    pst = pyemu.Pst(os.path.join(test_d, "pest.pst"))
+    pst.pestpp_options = {}
+    pst.pestpp_options["lambdas"] = the_lambda
+    pst.control_data.noptmax = 2
+    pst.write(os.path.join(test_d, "pest_lam.pst"))
+    pyemu.os_utils.run("{0} pest_lam.pst".format(exe_path), cwd=test_d)
+
+    rec = open(os.path.join(test_d, "pest_lam.rec")).read()
+
+    offenders = [l.strip() for l in rec.split("\n") if "Extending lambda_vec" in l]
+    assert not offenders, \
+        "pestpp-glm rewrote a user-supplied lambda vector:\n  " + "\n  ".join(offenders)
+
+    used = {float(v) for v in re.findall(r"lambda\s*=\s*([0-9.eE+-]+)", rec, re.I)}
+    used |= {float(v) for v in re.findall(r"current lambda:\s*([0-9.eE+-]+)", rec, re.I)}
+    assert used, "no lambda values found in the rec file - has the reporting changed?"
+    assert all(abs(v - the_lambda) < 1.0e-8 for v in used), \
+        "expected only lambda {0} across both iterations, found {1}".format(
+            the_lambda, sorted(used))
+
+
 def tenpar_base_test():
     """tenpar basic test"""
 
     model_d = "glm_10par_xsec"
     test_d = os.path.join(model_d, "master_basic_test2")
-    template_d = os.path.join(model_d, "template")
+    template_d = scratch_template(os.path.join(model_d, "template"))
     if not os.path.exists(template_d):
         raise Exception("template_d {0} not found".format(template_d))
     if os.path.exists(test_d):
@@ -152,7 +201,7 @@ def tenpar_base_test():
 def freyberg_basic_restart_test():
     model_d = "glm_freyberg"
     test_d = os.path.join(model_d, "master_basic_test2")
-    template_d = os.path.join(model_d, "template")
+    template_d = scratch_template(os.path.join(model_d, "template"))
     if not os.path.exists(template_d):
         raise Exception("template_d {0} not found".format(template_d))
     if os.path.exists(test_d):
@@ -216,7 +265,8 @@ def new_fmt_load_test():
                 elif "number of prior estimates" in line.lower():
                     raw = line.split('=')
                     npi = int(raw[1])
-                elif "forecasts:" in line.lower():
+                # the registry summary emits the canonical "predictions:" tag (was "forecasts:")
+                elif "predictions:" in line.lower():
                     raw = line.split(":")
                     forecasts = [r.strip().lower() for r in raw[1].split(',') if len(r.strip())]
                     #print(forecasts)
@@ -277,7 +327,7 @@ def new_fmt_load_test():
 def tenpar_hotstart_test():
     model_d = "glm_10par_xsec"
     test_d = os.path.join(model_d, "master_hotstart_test")
-    template_d = os.path.join(model_d, "template")
+    template_d = scratch_template(os.path.join(model_d, "template"))
     if not os.path.exists(template_d):
         raise Exception("template_d {0} not found".format(template_d))
     if os.path.exists(test_d):
@@ -312,7 +362,7 @@ def tenpar_hotstart_test():
 def tenpar_normalform_test():
     model_d = "glm_10par_xsec"
     test_d = os.path.join(model_d, "master_normal_test")
-    template_d = os.path.join(model_d, "template")
+    template_d = scratch_template(os.path.join(model_d, "template"))
     if not os.path.exists(template_d):
         raise Exception("template_d {0} not found".format(template_d))
     if os.path.exists(test_d):
@@ -373,11 +423,17 @@ def tenpar_normalform_test():
                                  master_dir=test_d, verbose=True, worker_root=model_d,
                                  port=port)
 
+    pst.pestpp_options["glm_normal_form"] = "jacobi"
+    pst.write(os.path.join(template_d, "pest_jacobi.pst"))
+    pyemu.os_utils.start_workers(template_d, exe_path, "pest_jacobi.pst", num_workers=10,
+                                 master_dir=test_d, verbose=True, worker_root=model_d,
+                                 port=port)
+
 
 def freyberg_stress_test():
     model_d = "glm_freyberg"
     test_d = os.path.join(model_d, "master_stress")
-    template_d = os.path.join(model_d, "template")
+    template_d = scratch_template(os.path.join(model_d, "template"))
     if not os.path.exists(template_d):
         raise Exception("template_d {0} not found".format(template_d))
     if os.path.exists(test_d):
@@ -428,7 +484,7 @@ def freyberg_stress_test():
 def tenpar_xsec_stress_test():
     model_d = "glm_10par_xsec"
     test_d = os.path.join(model_d, "master_stress")
-    template_d = os.path.join(model_d, "template")
+    template_d = scratch_template(os.path.join(model_d, "template"))
     if not os.path.exists(template_d):
         raise Exception("template_d {0} not found".format(template_d))
     if os.path.exists(test_d):
@@ -464,7 +520,7 @@ def tenpar_xsec_stress_test():
 def threept_fail_test():
     model_d = "glm_10par_xsec"
     test_d = os.path.join(model_d, "master_3pt_fail")
-    template_d = os.path.join(model_d, "template")
+    template_d = scratch_template(os.path.join(model_d, "template"))
     if not os.path.exists(template_d):
         raise Exception("template_d {0} not found".format(template_d))
     if os.path.exists(test_d):
@@ -482,7 +538,7 @@ def threept_fail_test():
 def tenpar_xsec_high_phi_test():
     model_d = "glm_10par_xsec"
     test_d = os.path.join(model_d, "master_high_phi")
-    template_d = os.path.join(model_d, "template")
+    template_d = scratch_template(os.path.join(model_d, "template"))
     if not os.path.exists(template_d):
         raise Exception("template_d {0} not found".format(template_d))
     if os.path.exists(test_d):
@@ -520,7 +576,7 @@ def tenpar_xsec_high_phi_test():
 def tenpar_xsec_stress_test2a():
     model_d = "glm_10par_xsec"
     test_d = os.path.join(model_d, "master_stress2")
-    template_d = os.path.join(model_d, "template")
+    template_d = scratch_template(os.path.join(model_d, "template"))
     if not os.path.exists(template_d):
         raise Exception("template_d {0} not found".format(template_d))
     if os.path.exists(test_d):
@@ -563,7 +619,7 @@ def tenpar_xsec_stress_test2a():
 def tenpar_xsec_stress_test_2():
     model_d = "glm_10par_xsec"
     test_d = os.path.join(model_d, "master_stress2")
-    template_d = os.path.join(model_d, "template")
+    template_d = scratch_template(os.path.join(model_d, "template"))
     if not os.path.exists(template_d):
         raise Exception("template_d {0} not found".format(template_d))
     if os.path.exists(test_d):
@@ -603,7 +659,7 @@ def tenpar_xsec_stress_test_2():
 def tenpar_xsec_stress_test_3():
     model_d = "glm_10par_xsec"
     test_d = os.path.join(model_d, "master_stress3")
-    template_d = os.path.join(model_d, "template")
+    template_d = scratch_template(os.path.join(model_d, "template"))
     if not os.path.exists(template_d):
         raise Exception("template_d {0} not found".format(template_d))
     if os.path.exists(test_d):
@@ -654,7 +710,7 @@ def tenpar_xsec_stress_test_3():
 def tenpar_xsec_stress_test_4():
     model_d = "glm_10par_xsec"
     test_d = os.path.join(model_d, "master_stress4")
-    template_d = os.path.join(model_d, "template")
+    template_d = scratch_template(os.path.join(model_d, "template"))
     if not os.path.exists(template_d):
         raise Exception("template_d {0} not found".format(template_d))
     if os.path.exists(test_d):
@@ -689,7 +745,7 @@ def tenpar_xsec_stress_test_4():
 def tenpar_xsec_stress_test_hp():
     model_d = "glm_10par_xsec"
     test_d = os.path.join(model_d, "master_stressh")
-    template_d = os.path.join(model_d, "template")
+    template_d = scratch_template(os.path.join(model_d, "template"))
     if not os.path.exists(template_d):
         raise Exception("template_d {0} not found".format(template_d))
     if os.path.exists(test_d):
@@ -726,7 +782,7 @@ def tenpar_xsec_stress_test_hp():
 def tenpar_xsec_stress_test_panther():
     model_d = "glm_10par_xsec"
     test_d = os.path.join(model_d, "master_stressp")
-    template_d = os.path.join(model_d, "template")
+    template_d = scratch_template(os.path.join(model_d, "template"))
     if not os.path.exists(template_d):
         raise Exception("template_d {0} not found".format(template_d))
     if os.path.exists(test_d):
@@ -769,7 +825,7 @@ def invest():
 def tenpar_xsec_stress_test_5():
     model_d = "glm_10par_xsec"
     test_d = os.path.join(model_d, "master_stress5")
-    template_d = os.path.join(model_d, "template")
+    template_d = scratch_template(os.path.join(model_d, "template"))
     if not os.path.exists(template_d):
         raise Exception("template_d {0} not found".format(template_d))
     if os.path.exists(test_d):
@@ -845,7 +901,7 @@ def tenpar_fosm_external_stdev_test():
 
     model_d = "glm_10par_xsec"
     test_d = os.path.join(model_d, "master_ext_stdev")
-    template_d = os.path.join(model_d, "template")
+    template_d = scratch_template(os.path.join(model_d, "template"))
     if not os.path.exists(template_d):
         raise Exception("template_d {0} not found".format(template_d))
     if os.path.exists(test_d):
@@ -888,7 +944,7 @@ def tenpar_fosm_external_stdev_test():
 
     model_d = "glm_10par_xsec"
     test_d = os.path.join(model_d, "master_ext_stdev")
-    template_d = os.path.join(model_d, "template")
+    template_d = scratch_template(os.path.join(model_d, "template"))
     if not os.path.exists(template_d):
         raise Exception("template_d {0} not found".format(template_d))
     if os.path.exists(test_d):
@@ -923,6 +979,255 @@ def tenpar_fosm_external_stdev_test():
     diff = df1["post_stdev"] - df2["post_stdev"]
     print(diff)
     assert np.abs(diff.values).sum() < 1e-6
+
+
+def glm_irls_test():
+    """irls (l1) tikhonov in pestpp-glm, glm_irls_eps / glm_irls_start_iter.  serial runs on
+    the 10 par xsec with zeroth order prior info, all pars log transformed.  the selftest pins the reweighting formula
+    on its own; this covers the rest: that the option off is the same as absent, that the
+    reweighting really reaches the next iteration and the reported phi, that start_iter
+    delays it, and that the two refusals fire"""
+    import re
+    model_d = "glm_10par_xsec"
+    t_d = scratch_template(os.path.join(model_d, "template"), suffix="_glm_irls")
+
+    def run_case(name, options, pestmode="regularization", prior_info=True, noptmax=3,
+                 expect_fail=False):
+        m_d = os.path.join(model_d, "master_glm_irls_" + name)
+        if os.path.exists(m_d):
+            shutil.rmtree(m_d)
+        shutil.copytree(t_d, m_d)
+        pst = pyemu.Pst(os.path.join(m_d, "pest.pst"))
+        pst.parameter_data.loc[:, "partrans"] = "log"
+        # every obs weighted so the fit has something to work against
+        pst.observation_data.loc[:, "weight"] = 10.0
+        if prior_info:
+            pyemu.helpers.zero_order_tikhonov(pst, parbounds=False, reset=True)
+        pst.control_data.pestmode = pestmode
+        pst.control_data.noptmax = noptmax
+        pst.control_data.nphinored = 10
+        pst.control_data.relparmax = 5.0
+        pst.control_data.facparmax = 5.0
+        pst.reg_data.phimlim = 1.0e-10
+        pst.reg_data.phimaccept = 1.05e-10
+        pst.reg_data.fracphim = 0.1
+        pst.pestpp_options = {"uncertainty": False}
+        pst.pestpp_options.update(options)
+        pst.write(os.path.join(m_d, "pest.pst"), version=2)
+        failed = False
+        try:
+            pyemu.os_utils.run("{0} pest.pst".format(exe_path), cwd=m_d)
+        except Exception:
+            failed = True
+        rec = open(os.path.join(m_d, "pest.rec")).read()
+        if expect_fail:
+            assert failed, name + ": expected the run to be refused"
+            assert "GLM_IRLS_EPS" in rec, name + ": refusal not reported in the rec"
+            return rec, None, None
+        assert not failed, name + ": run failed"
+        iobj = pd.read_csv(os.path.join(m_d, "pest.iobj"))
+        ipar = pd.read_csv(os.path.join(m_d, "pest.ipar"), index_col=0)
+        return rec, iobj, ipar
+
+    def rec_blocks(rec):
+        """the irls block after each iteration: (iter, n, n_floor, fmin, fmed, fmax, before, after)"""
+        pat = (r"IRLS \(L1\) prior information reweighting after iteration (\d+).*?"
+               r"reweighted\s*:\s*(\d+).*?at floor\)\s*:\s*(\d+).*?"
+               r"max\s*:\s*([\d.eE+-]+) / ([\d.eE+-]+) / ([\d.eE+-]+).*?"
+               r"before / after reweighting\s*:\s*([\d.eE+-]+) / ([\d.eE+-]+)")
+        out = []
+        for m in re.finditer(pat, rec, re.S):
+            it, n, nf = int(m.group(1)), int(m.group(2)), int(m.group(3))
+            out.append((it, n, nf) + tuple(float(m.group(k)) for k in range(4, 9)))
+        return out
+
+    # the refusals first
+    run_case("refuse_mode", {"glm_irls_eps": 1.0e-3}, pestmode="estimation", expect_fail=True)
+    run_case("refuse_nopi", {"glm_irls_eps": 1.0e-3}, prior_info=False, expect_fail=True)
+
+    eps = 1.0e-3
+    rec_b, iobj_b, ipar_b = run_case("base", {})
+    rec_o, iobj_o, ipar_o = run_case("off", {"glm_irls_eps": -1.0})
+    rec_i, iobj_i, ipar_i = run_case("irls", {"glm_irls_eps": eps})
+    rec_s, iobj_s, ipar_s = run_case("start2", {"glm_irls_eps": eps, "glm_irls_start_iter": 2})
+    print("base meas/regul phi:", list(zip(iobj_b.measurement_phi.round(3), iobj_b.regularization_phi.round(3))))
+    print("irls meas/regul phi:", list(zip(iobj_i.measurement_phi.round(3), iobj_i.regularization_phi.round(3))))
+
+    # option off is the option absent
+    hdr = "IRLS (L1) prior information reweighting"
+    assert hdr not in rec_b and hdr not in rec_o, "irls ran without being asked"
+    d = np.abs(iobj_b.values - iobj_o.values).max()
+    assert d == 0.0, "glm_irls_eps -1 differs from absent by {0}".format(d)
+
+    # the block is written after every iteration, and the counts make sense
+    blocks = rec_blocks(rec_i)
+    npi = pyemu.Pst(os.path.join(model_d, "master_glm_irls_irls", "pest.pst")).nprior
+    assert [b[0] for b in blocks] == list(range(1, len(iobj_i))), \
+        "irls: expected a block after each of {0} iterations, got {1}".format(len(iobj_i) - 1, [b[0] for b in blocks])
+    for it, n, nf, fmin, fmed, fmax, before, after in blocks:
+        assert n == npi, "irls iter {0}: reweighted {1} equations, expected {2}".format(it, n, npi)
+        assert 0 <= nf <= n, "irls iter {0}: floor count {1} out of range".format(it, nf)
+        assert fmin <= fmed <= fmax, "irls iter {0}: factors not ordered".format(it)
+        assert fmax <= 1.0 / np.sqrt(eps) * (1.0 + 1.0e-6), "irls iter {0}: factor above the floor cap".format(it)
+        assert (nf > 0) == (abs(fmax - 1.0 / np.sqrt(eps)) < 1.0e-6 * fmax), \
+            "irls iter {0}: floor count and max factor disagree".format(it)
+
+    # iteration 1 is reported before the first reweighting, so it has to match the L2 run
+    # exactly; from iteration 2 the weights differ and so must the parameters and the phi
+    assert np.abs(iobj_i.loc[1, ["measurement_phi", "regularization_phi"]].values
+                  - iobj_b.loc[1, ["measurement_phi", "regularization_phi"]].values).max() < 1.0e-8, \
+        "irls: iteration 1 differs from the L2 run, the reweighting fired too early"
+    assert np.abs(ipar_i.loc[1].values - ipar_b.loc[1].values).max() < 1.0e-10, "irls: iteration 1 parameters differ"
+    assert np.abs(ipar_i.loc[2].values - ipar_b.loc[2].values).max() > 1.0e-8, \
+        "irls: iteration 2 parameters match the L2 run, the reweighting did not reach the upgrade"
+    assert abs(iobj_i.loc[2, "regularization_phi"] - iobj_b.loc[2, "regularization_phi"]) > 1.0e-8, \
+        "irls: iteration 2 regul phi matches the L2 run, the reweighting did not reach the phi"
+
+    # the before/after ratio in the block is set by the residuals alone (the weight factor
+    # cancels), so recompute it from the .ipar file: zeroth order, log pars, so
+    # r = log10(p) - log10(p0).  "before" is with the weights from the previous reweighting
+    # (the control file weights for the first block), "after" with this one, so
+    # ratio = sum(r^2 / max(|r|,eps)) / sum(r^2 / max(|r_prev|,eps))
+    pst_i = pyemu.Pst(os.path.join(model_d, "master_glm_irls_irls", "pest.pst"))
+    par = pst_i.parameter_data
+    pnames = [p for p in par.loc[par.partrans == "log", "parnme"] if p in pst_i.adj_par_names]
+    p0 = np.log10(par.loc[pnames, "parval1"].values.astype(float))
+    for it, n, nf, fmin, fmed, fmax, before, after in blocks:
+        r = np.abs(np.log10(ipar_i.loc[it, pnames].values.astype(float)) - p0)
+        if it == 1:
+            denom = np.sum(r ** 2)
+        else:
+            r_prev = np.abs(np.log10(ipar_i.loc[it - 1, pnames].values.astype(float)) - p0)
+            denom = np.sum(r ** 2 / np.maximum(r_prev, eps))
+        ratio = np.sum(r ** 2 / np.maximum(r, eps)) / denom
+        assert abs(after / before - ratio) < 1.0e-4 * ratio, \
+            "irls iter {0}: rec before/after ratio {1} vs {2} from the residuals".format(it, after / before, ratio)
+        assert nf == int((r < eps).sum()), "irls iter {0}: floor count {1} vs {2} from the residuals".format(it, nf, (r < eps).sum())
+
+    # start_iter 2: nothing after iteration 1, so iterations 1 and 2 match the L2 run and
+    # the first block comes after iteration 2
+    sblocks = rec_blocks(rec_s)
+    assert sblocks and sblocks[0][0] == 2, "start_iter 2: first block after iteration {0}".format(sblocks[0][0] if sblocks else None)
+    assert np.abs(ipar_s.loc[2].values - ipar_b.loc[2].values).max() < 1.0e-10, \
+        "start_iter 2: iteration 2 parameters differ from the L2 run"
+    assert np.abs(ipar_s.loc[3].values - ipar_b.loc[3].values).max() > 1.0e-8, \
+        "start_iter 2: iteration 3 parameters match the L2 run, the reweighting never fired"
+
+
+def glm_rec_lambda_format_test():
+    """the lambda-testing table of the run record writes each lambda with its digits.
+
+    A two-parameter case with lambdas 0.001 and 10. Written fixed with two decimals, 0.001 was
+    0.00, like every lambda below 0.005; in general format it is 0.001 and 10 is 10. The rest
+    of the line is as it was (the upgrade length with two decimals).
+    """
+    import re
+    import sys
+    # two levels down, like the other tests, so the module's relative exe_path resolves
+    test_d = os.path.join("glm_rec_lambda_format_test", "run")
+    if os.path.exists("glm_rec_lambda_format_test"):
+        shutil.rmtree("glm_rec_lambda_format_test")
+    os.makedirs(test_d)
+    xs, ys = [1.0, 2.0, 3.0, 4.0], [1.0, -1.0, 2.0, 0.5]
+    with open(os.path.join(test_d, "model.py"), "w") as f:
+        f.write("v = dict((l.split()[0], float(l.split()[1])) for l in open('in.dat'))\n")
+        f.write("xs, ys = {0}, {1}\n".format(xs, ys))
+        f.write("with open('out.dat', 'w') as f:\n")
+        f.write("    for i, (x, y) in enumerate(zip(xs, ys)):\n")
+        f.write("        f.write('o{0} {1:.15e}\\n'.format(i + 1, v['p1'] * x + v['p2'] * y))\n")
+    with open(os.path.join(test_d, "in.tpl"), "w") as f:
+        f.write("ptf ~\np1 ~p1                       ~\np2 ~p2                       ~\n")
+    with open(os.path.join(test_d, "out.ins"), "w") as f:
+        f.write("pif ~\n" + "".join("l1 w !o{0}!\n".format(i + 1) for i in range(len(xs))))
+    obs = "".join("o{0} {1:.6f} 1.0 obgnme\n".format(i + 1, 2.0 * x + 3.0 * y)
+                  for i, (x, y) in enumerate(zip(xs, ys)))
+    with open(os.path.join(test_d, "pest.pst"), "w") as f:
+        f.write("pcf\n* control data\nrestart estimation\n2 4 1 0 1\n1 1 single point 1 0 0\n")
+        f.write("10.0 -2.0 0.3 0.03 10\n10.0 10.0 0.001\n0.1\n")
+        f.write("1 0.01 3 3 0.01 3\n0 0 0\n")
+        f.write("* parameter groups\npg relative 0.01 0.0 switch 2.0 parabolic\n")
+        f.write("* parameter data\n")
+        f.write("p1 none relative 1.0 -10.0 10.0 pg 1.0 0.0 1\n")
+        f.write("p2 none relative 1.0 -10.0 10.0 pg 1.0 0.0 1\n")
+        f.write("* observation groups\nobgnme\n* observation data\n" + obs)
+        f.write("* model command line\n{0} model.py\n".format(os.path.basename(sys.executable)))
+        f.write("* model input/output\nin.tpl in.dat\nout.ins out.dat\n")
+        f.write("++lambdas(0.001,10.0)\n++lambda_scale_fac(0.75,1.0,1.1)\n++uncertainty(false)\n")
+
+    pyemu.os_utils.run("{0} pest.pst".format(exe_path), cwd=test_d)
+    with open(os.path.join(test_d, "pest.rec")) as f:
+        lines = [line.strip() for line in f if line.strip().startswith("Lambda =")]
+    print("\n".join(lines))
+    assert len(lines) > 0, "no lambda-testing lines in the run record"
+    assert any(line.startswith("Lambda =    0.001;") for line in lines), "lambda 0.001 is not written as 0.001"
+    assert any(line.startswith("Lambda =       10;") for line in lines), "lambda 10 is not written as 10"
+    assert not any(line.startswith("Lambda =     0.00;") for line in lines), "lambda 0.001 is still written as 0.00"
+    assert all(re.search(r"; length = \d\.\d\de[+-]\d\d;", line) for line in lines), \
+        "the upgrade length is not written with two decimals as before"
+
+
+def glm_frozen_scaled_upgrade_test():
+    """the .par written for an accepted scaled-upgrade trial must reproduce its phi.
+
+    p1 starts just inside its upper bound and the upgrade pushes it out, so it is frozen;
+    a single damped lambda makes the scale(1.10) trial the best. Scales > 1 run frozen
+    parameters at their frozen value, so that is the value the .par must report.
+    """
+    import sys
+    # two levels down, like the other tests, so the module's relative exe_path resolves
+    test_d = os.path.join("glm_frozen_scaled_test", "run")
+    if os.path.exists("glm_frozen_scaled_test"):
+        shutil.rmtree("glm_frozen_scaled_test")
+    os.makedirs(test_d)
+    xs, ys = [1.0, 2.0, 3.0, 4.0], [1.0, -1.0, 2.0, 0.5]
+    with open(os.path.join(test_d, "model.py"), "w") as f:
+        f.write("v = dict((l.split()[0], float(l.split()[1])) for l in open('in.dat'))\n")
+        f.write("xs, ys = {0}, {1}\n".format(xs, ys))
+        f.write("with open('out.dat', 'w') as f:\n")
+        f.write("    for i, (x, y) in enumerate(zip(xs, ys)):\n")
+        f.write("        f.write('o{0} {1:.15e}\\n'.format(i + 1, v['p1'] * x + v['p2'] * y))\n")
+    with open(os.path.join(test_d, "in.tpl"), "w") as f:
+        f.write("ptf ~\np1 ~p1                       ~\np2 ~p2                       ~\n")
+    with open(os.path.join(test_d, "out.ins"), "w") as f:
+        f.write("pif ~\n" + "".join("l1 w !o{0}!\n".format(i + 1) for i in range(len(xs))))
+
+    def write_pst(name, p1, p2, noptmax):
+        obs = "".join("o{0} {1:.6f} 1.0 obgnme\n".format(i + 1, 2.0 * x + 3.0 * y)
+                      for i, (x, y) in enumerate(zip(xs, ys)))
+        with open(os.path.join(test_d, name), "w") as f:
+            f.write("pcf\n* control data\nrestart estimation\n2 4 1 0 1\n1 1 single point 1 0 0\n")
+            f.write("10.0 -2.0 0.3 0.03 10\n10.0 10.0 0.001\n0.1\n")
+            f.write("{0} 0.01 3 3 0.01 3\n0 0 0\n".format(noptmax))
+            f.write("* parameter groups\npg relative 0.01 0.0 switch 2.0 parabolic\n")
+            f.write("* parameter data\n")
+            f.write("p1 none relative {0:.15e} 0.0 1.0 pg 1.0 0.0 1\n".format(p1))
+            f.write("p2 none relative {0:.15e} -10.0 10.0 pg 1.0 0.0 1\n".format(p2))
+            f.write("* observation groups\nobgnme\n* observation data\n" + obs)
+            f.write("* model command line\n{0} model.py\n".format(os.path.basename(sys.executable)))
+            f.write("* model input/output\nin.tpl in.dat\nout.ins out.dat\n")
+            f.write("++lambdas(10.0)\n++lambda_scale_fac(0.75,1.0,1.1)\n++uncertainty(false)\n")
+
+    def iobj_phi(name, iteration):
+        df = pd.read_csv(os.path.join(test_d, name + ".iobj"), index_col=0)
+        return df.loc[iteration, "total_phi"]
+
+    def run_glm(pst_name):
+        pyemu.os_utils.run("{0} {1}".format(exe_path, pst_name), cwd=test_d)
+
+    write_pst("pest.pst", 0.99, 1.0, 1)
+    run_glm("pest.pst")
+    with open(os.path.join(test_d, "pest.rec")) as f:
+        rec = f.read()
+    assert "Parameters frozen during best upgrade" in rec, "p1 was not frozen; test case is not exercising frozen parameters"
+    par = pd.read_csv(os.path.join(test_d, "pest.1.par"), sep=r"\s+", skiprows=1, header=None, index_col=0)
+    reported = iobj_phi("pest", 1)
+
+    write_pst("check.pst", par.loc["p1", 1], par.loc["p2", 1], 0)
+    run_glm("check.pst")
+    rerun = iobj_phi("check", 0)
+    print("reported phi", reported, "phi of the written .par", rerun)
+    assert abs(rerun - reported) <= 1.0e-4 * reported, \
+        "written .par gives phi {0}, reported {1}".format(rerun, reported)
 
 
 if __name__ == "__main__":

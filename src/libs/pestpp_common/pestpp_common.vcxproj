@@ -36,6 +36,7 @@
     <ClInclude Include="EnsembleMethodUtils.h" />
     <ClInclude Include="EnsembleSmoother.h" />
     <ClInclude Include="FileManager.h" />
+    <ClInclude Include="GPR.h" />
     <ClInclude Include="Jacobian.h" />
     <ClInclude Include="Jacobian_1to1.h" />
     <ClInclude Include="linear_analysis.h" />
@@ -57,7 +58,6 @@
     <ClInclude Include="RestartController.h" />
     <ClInclude Include="sequential_lp.h" />
     <ClInclude Include="SQP.h" />
-    <ClInclude Include="SVDASolver.h" />
     <ClInclude Include="SVDPackage.h" />
     <ClInclude Include="SVDSolver.h" />
     <ClInclude Include="targetver.h" />
@@ -71,9 +71,12 @@
     <ClCompile Include="DifferentialEvolution.cpp" />
     <ClCompile Include="eigen_tools.cpp" />
     <ClCompile Include="Ensemble.cpp" />
+    <ClCompile Include="EnifGraph.cpp" />
+    <ClCompile Include="MahaPdc.cpp" />
     <ClCompile Include="EnsembleMethodUtils.cpp" />
     <ClCompile Include="EnsembleSmoother.cpp" />
     <ClCompile Include="FileManager.cpp" />
+    <ClCompile Include="GPR.cpp" />
     <ClCompile Include="Jacobian.cpp" />
     <ClCompile Include="Jacobian_1to1.cpp" />
     <ClCompile Include="linear_analysis.cpp" />
@@ -95,7 +98,6 @@
     <ClCompile Include="RestartController.cpp" />
     <ClCompile Include="sequential_lp.cpp" />
     <ClCompile Include="SQP.cpp" />
-    <ClCompile Include="SVDASolver.cpp" />
     <ClCompile Include="SVDPackage.cpp" />
     <ClCompile Include="SVDSolver.cpp" />
     <ClCompile Include="TerminationController.cpp" />

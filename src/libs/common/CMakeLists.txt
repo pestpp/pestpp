@@ -3,6 +3,7 @@
 add_library(common
   fortran_wrappers.cpp
   network_package.cpp
+  panther_auth.cpp
   network_wrapper.cpp
   pest_error.cpp
   system_variables.cpp
@@ -27,7 +28,8 @@ set_target_properties(common PROPERTIES CXX_EXTENSIONS OFF)
 
 if(WIN32)
   # Winsock library required
-  target_link_libraries(common ws2_32)
+  # bcrypt: os random bytes for the panther hmac handshake (panther_auth.cpp)
+  target_link_libraries(common ws2_32 bcrypt)
 endif()
 
 if(BUILD_SHARED_LIBS)

@@ -242,6 +242,7 @@
   <ItemGroup>
     <ClCompile Include="fortran_wrappers.cpp" />
     <ClCompile Include="network_package.cpp" />
+    <ClCompile Include="panther_auth.cpp" />
     <ClCompile Include="network_wrapper.cpp" />
     <ClCompile Include="pest_error.cpp" />
     <ClCompile Include="system_variables.cpp" />
@@ -252,6 +253,7 @@
     <ClInclude Include="config_os.h" />
     <ClInclude Include="csv.h" />
     <ClInclude Include="network_package.h" />
+    <ClInclude Include="panther_auth.h" />
     <ClInclude Include="network_wrapper.h" />
     <ClInclude Include="pest_error.h" />
     <ClInclude Include="system_variables.h" />

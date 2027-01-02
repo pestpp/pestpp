@@ -166,9 +166,9 @@ void DataAssimilator::da_update(int cycle)
 		performance_log->log_event(ss.str());
 		//accept = solve_new_da();
 		if (pest_scenario.get_pestpp_options().get_ies_use_mda())
-			accept = solve_mda(islast_iter,cycle);
+			accept = (solve_mda(islast_iter,cycle) != UpgradeStatus::REJECTED_RETRY);
 		else
-			accept = solve_glm(cycle);
+			accept = (solve_glm(cycle) != UpgradeStatus::REJECTED_RETRY);
 		report_and_save(cycle);
 		ph.update(oe, pe, weights);
 		last_best_mean = ph.get_representative_phi(L2PhiHandler::phiType::COMPOSITE);
@@ -680,8 +680,8 @@ void write_global_phi_info(int icycle, ofstream& f_phi, DataAssimilator& da, vec
 	map<string, double> final_actual = da.get_phi_handler().get_phi_map(L2PhiHandler::phiType::ACTUAL);
 	for (auto rname : init_real_names)
 	{
-		if (final_actual.find(rname) != final_actual.end())
-			f_phi << "," << final_actual.at(rname);
+		if (auto fa_it = final_actual.find(rname); fa_it != final_actual.end())
+			f_phi << "," << fa_it->second;
 		else
 			f_phi << ",";
 	}
@@ -710,7 +710,7 @@ void generate_global_ensembles(DataAssimilator& da, ofstream& fout_rec, Paramete
 		da.initialize_pe(*da.get_parcov_ptr());
 		curr_pe = da.get_pe();
 		Parameters pars = pest_scenario_ptr->get_ctl_parameters();
-		ParamTransformSeq pts = pest_scenario_ptr->get_base_par_tran_seq();
+		const ParamTransformSeq& pts = pest_scenario_ptr->get_base_par_tran_seq();
 		if (curr_pe.get_trans_status() != ParameterEnsemble::transStatus::NUM)
 			throw runtime_error("parameter ensemble not in numeric transform status");
 		pts.ctl2numeric_ip(pars);

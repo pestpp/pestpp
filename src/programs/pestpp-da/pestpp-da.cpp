@@ -34,6 +34,7 @@
 #include "Ensemble.h"
 #include "EnsembleSmoother.h"
 #include "DataAssimilator.h"
+#include "DaCycleDriver.h"
 #include "RunManagerExternal.h"
 
 
@@ -51,11 +52,16 @@ using namespace pest_utils;
  */
 int main(int argc, char* argv[])
 {
+	//the rec file, once it is known, so an error that stops the run is written there too
+	string fatal_rec_file;
 #ifndef _DEBUG
 	try
 	{
 #endif
 
+        //-v / --version: the version number alone on stdout, before any banner
+        if (CmdLine::version_only(argc, argv))
+        	return 0;
         string version = PESTPP_VERSION;
         cout << endl << endl;
         cout << "             pestpp-da: generalized iterative sequential/batch data assimilation" << endl << endl;
@@ -65,6 +71,9 @@ int main(int argc, char* argv[])
         auto start = chrono::steady_clock::now();
         string start_string = get_time_string();
         CmdLine cmdline(argc, argv);
+        // -v/--version has already printed the version; nothing else is set up
+        if (cmdline.version_requested)
+        	return 0;
 
         if (quit_file_found())
         {
@@ -155,6 +164,7 @@ int main(int argc, char* argv[])
 		}
 
 		ofstream& fout_rec = file_manager.rec_ofstream();
+		fatal_rec_file = file_manager.build_filename("rec", true);
 		PerformanceLog performance_log(file_manager.open_ofile_ext("log"));
 
 
@@ -201,22 +211,7 @@ int main(int argc, char* argv[])
         output_file_writer.scenario_par_report(fout_rec);
         output_file_writer.scenario_obs_report(fout_rec);
 
-		//reset some default args for da here:		
-		set<string> pp_args = ppo->get_passed_args();
-        if (pp_args.find("MAX_RUN_FAIL") == pp_args.end()) {
-            ppo->set_max_run_fail(1);
-            fout_rec << "...resetting max_run_fail to 1" << endl;
-        }
-
-        if (pp_args.find("OVERDUE_GIVEUP_FAC") == pp_args.end()) {
-            ppo->set_overdue_giveup_fac(2.0);
-            fout_rec << "...resetting overdue_giveup_fac to 2.0" << endl;
-        }
-
-        if (pp_args.find("OVERDUE_RESCHED_FAC") == pp_args.end()) {
-            ppo->set_overdue_reched_fac(1.15);
-            fout_rec << "...resetting overdue_resched_fac to 1.15" << endl;
-        }
+		ppo->apply_tool_defaults(PestppOptions::ToolType::DA, fout_rec);
 
 
         pest_scenario.get_pestpp_options().summary(fout_rec);
@@ -471,6 +466,14 @@ int main(int argc, char* argv[])
                 pest_scenario.get_pestpp_options().get_panther_echo_interval_milliseconds(),
                 pest_scenario.get_pestpp_options().get_panther_persistent_workers(),
 				pest_scenario.get_pestpp_options().get_panther_ping_interval_secs());
+			// hmac signing of panther messages - a no-op when panther_secret is not set
+			dynamic_cast<RunManagerPanther*>(run_manager_ptr)->set_panther_secret(pest_scenario.get_pestpp_options().get_panther_secret());
+			dynamic_cast<RunManagerPanther*>(run_manager_ptr)->set_recv_timeout_secs(pest_scenario.get_pestpp_options().get_panther_recv_timeout_secs());
+			dynamic_cast<RunManagerPanther*>(run_manager_ptr)->set_max_missed_pings(pest_scenario.get_pestpp_options().get_panther_max_missed_pings());
+			// host failure screening is a master-side policy, so it is set here rather than threaded
+			// through the constructor's already long parameter list
+			dynamic_cast<RunManagerPanther*>(run_manager_ptr)->set_max_failed_run_delta(
+			    pest_scenario.get_pestpp_options().get_panther_agent_max_failed_run_delta());
 			run_manager_ptr->initialize(pest_scenario.get_ctl_parameters(), pest_scenario.get_ctl_observations());
 		}
         else if (cmdline.runmanagertype == CmdLine::RunManagerType::EXTERNAL)
@@ -502,509 +505,28 @@ int main(int argc, char* argv[])
 			run_manager_ptr->initialize(pest_scenario.get_ctl_parameters(), pest_scenario.get_ctl_observations());
 		}
 		
-		//generate a parent ensemble which includes all parameters across all cycles
+		// DaCycleDriver::initialize() builds the global ensembles, the noptmax schedule, the phi
+		// file, the localizer and the par change summarizer now. all of that is per-run state
+		// that every caller needs, not setup for this one program, and having a copy here is
+		// exactly how the two entry points would end up drifting apart.
 
-		DataAssimilator da(pest_scenario, file_manager, output_file_writer, &performance_log, run_manager_ptr);
-        //initialize the dynamic states here only for error checking...
+		// the cycle sequence lives in DaCycleDriver now, not here. it used to be this loop, which
+		// is why the c api could only ever run cycle one - somebody with a handle to a
+		// DataAssimilator has one cycle, and everything that made it assimilation (the child
+		// pest object per cycle, the posterior becoming the next prior, the dropped
+		// realizations) was stuck in main() where nobody else could get at it.
+		DaCycleDriver::RunManagerKind rm_kind = DaCycleDriver::RunManagerKind::OTHER;
+		if (cmdline.runmanagertype == CmdLine::RunManagerType::PANTHER_MASTER)
+			rm_kind = DaCycleDriver::RunManagerKind::PANTHER_MASTER;
+		else if (cmdline.runmanagertype == CmdLine::RunManagerType::SERIAL)
+			rm_kind = DaCycleDriver::RunManagerKind::SERIAL;
+		else if (cmdline.runmanagertype == CmdLine::RunManagerType::EXTERNAL)
+			rm_kind = DaCycleDriver::RunManagerKind::EXTERNAL;
 
-		da.initialize_dynamic_states();
-		da.sanity_checks();
-		ParameterEnsemble curr_pe(&pest_scenario);
-		ObservationEnsemble curr_oe(&pest_scenario);
-		ObservationEnsemble curr_noise(&pest_scenario);
-		generate_global_ensembles(da, fout_rec, curr_pe, curr_oe, curr_noise);
-
-		//now reset ies_include_base to false b/c later if the base real fails, all kinds of shit goes wrong
-		pest_scenario.get_pestpp_options_ptr()->set_ies_include_base(false);
-
-		map<int,int> noptmax_schedule = da.initialize_noptmax_schedule(assimilation_cycles);
-
-		//prepare a phi csv file for all cycles
-		string phi_file = file_manager.get_base_filename() + ".global.phi.actual.csv";
-		ofstream f_phi(phi_file);
-		if (f_phi.bad())
-			throw runtime_error("error opening " + phi_file + " for writing");
-		f_phi << "cycle,iteration,mean,standard_deviation,min,max";
-		vector<string> init_real_names = curr_oe.get_real_names();
-		for (auto real : init_real_names)
-			f_phi << "," << pest_utils::lower_cp(real);
-		f_phi << endl;
-	
-		cout << "initializing 'global' localizer" << endl;
-		fout_rec << "initializing 'global' localizer" << endl;
-		Localizer global_loc(&pest_scenario);
-		bool forgive_missing = pest_scenario.get_pestpp_options().get_ies_localizer_forgive_missing();
-		global_loc.initialize(&performance_log,fout_rec,forgive_missing);
-
-		//ParameterEnsemble *_base_pe_ptr, FileManager *_file_manager_ptr, OutputFileWriter* _output_file_writer_ptr
-		ParChangeSummarizer pcs(&curr_pe, &file_manager, &output_file_writer);
-
-		Parameters prev_cycle_ctl_pars;
-		Observations prev_cycle_obs;
-
-		for (auto icycle = assimilation_cycles.begin(); icycle != assimilation_cycles.end(); icycle++)
-		{
-			if (*icycle < start_cycle)
-			{
-				cout << "fast-forwarding past cycle " << *icycle << endl;
-				continue;
-			}
-			// da_start_cycle, da_end_cycle
-			cout << endl << endl ;
-			cout << " =======================================" << endl;
-			cout << " >>>> processing cycle " << *icycle << endl;
-			cout << " =======================================" << endl << endl;
-
-			fout_rec << endl;
-			fout_rec << " =======================================" << endl;
-			fout_rec << " >>>> processing cycle " << *icycle << endl;
-			fout_rec << " =======================================" << endl;
-
-			performance_log.log_event("instantiating child pest object");
-
-			Pest childPest = pest_scenario.get_child_pest(*icycle);
-			childPest.get_control_info_4_mod().noptmax = noptmax_schedule[*icycle];
-			OutputFileWriter output_file_writer(file_manager, childPest, restart_flag);
-
-			cout << "checking inputs...";
-			childPest.check_inputs(fout_rec, false, true,*icycle);
-			cout << "done" << endl;
-
-			//------------------------------
-
-			if (cmdline.runmanagertype == CmdLine::RunManagerType::PANTHER_MASTER)
-			{
-				performance_log.log_event("reinitializing panther master");
-				run_manager_ptr->initialize(childPest.get_ctl_parameters(), childPest.get_ctl_observations());
-			}
-			else
-			{
-
-				performance_log.log_event("starting basic model IO error checking");
-				
-				cout << "checking model IO files...";
-				childPest.check_io(fout_rec);
-				//pest_scenario.check_par_obs();
-				performance_log.log_event("finished basic model IO error checking");
-				cout << "done" << endl;
-				const ModelExecInfo& exi = childPest.get_model_exec_info();
-				run_manager_ptr = new RunManagerSerial(exi.comline_vec,
-					exi.tplfile_vec, exi.inpfile_vec, exi.insfile_vec, exi.outfile_vec,
-					file_manager.build_filename("rns"), pathname,
-					childPest.get_pestpp_options().get_max_run_fail(),
-					childPest.get_pestpp_options().get_fill_tpl_zeros(),
-					childPest.get_pestpp_options().get_additional_ins_delimiters(),
-					pest_scenario.get_pestpp_options().get_num_tpl_ins_threads(),
-					pest_scenario.get_pestpp_options().get_tpl_force_decimal());
-			}
-
-			ParamTransformSeq& base_trans_seq = childPest.get_base_par_tran_seq_4_mod();
-
-			//check for entries in the par cycle table
-			if (par_cycle_info.find(*icycle) != par_cycle_info.end())
-			{
-				performance_log.log_event("updating pars using da par cycle table info");
-				//Parameters pars = childPest.get_ctl_parameters_4_mod();
-				//TranFixed* fixed_ptr = base_trans_seq.get_fixed_ptr_4_mod();
-				map<string, double> cycle_map = par_cycle_info[*icycle];
-				for (auto item : cycle_map)
-				{
-					base_trans_seq.get_fixed_ptr_4_mod()->insert(item.first, item.second);
-					childPest.get_ctl_parameters_4_mod().update_rec(item.first, item.second);
-				}
-			}
-			//check for entries in the obs cycle table
-			if (obs_cycle_info.find(*icycle) != obs_cycle_info.end())
-
-			{
-				performance_log.log_event("updating obs using da obs cycle table info");
-				map<string, double> cycle_map = obs_cycle_info[*icycle];
-				map<string, double> weight_cycle_map;
-				if (weight_cycle_info.find(*icycle) != weight_cycle_info.end())
-					weight_cycle_map = weight_cycle_info[*icycle];
-				ObservationInfo oi = pest_scenario.get_ctl_observation_info();
-				childPest.set_observation_info(oi);
-				for (auto tbl_obs_name : obs_in_tbl) {
-                    //if this obs is not in this cycle, give it a zero weight
-                    if (cycle_map.find(tbl_obs_name) == cycle_map.end()) {
-                        oi.set_weight(tbl_obs_name, 0.0);
-                    } else {
-                        childPest.get_ctl_observations_4_mod().update_rec(tbl_obs_name, cycle_map.at(tbl_obs_name));
-                        //check if this obs is in this cycle's weight info
-                        if (weight_cycle_map.find(tbl_obs_name) != weight_cycle_map.end()) {
-                            oi.set_weight(tbl_obs_name, weight_cycle_map.at(tbl_obs_name));
-                            //pest_scenario.get_observation_info_ptr()->set_weight(tbl_obs_name, weight_cycle_map[tbl_obs_name]);
-                        }
-                    }
-                }
-				childPest.set_observation_info(oi);
-
-			}
-			//cout << childPest.get_ctl_observations().get_rec("GAGE_1") << ", " << childPest.get_ctl_observation_info().get_weight("GAGE_1") << endl;
-
-			if (pest_scenario.get_pestpp_options().get_ies_verbose_level() > 1) // todo: add da verbose
-			{
-			    fout_rec << "...verbose level > 1, cycle " << *icycle << " Pest Interface Summary:" << endl;
-                output_file_writer.scenario_io_report(fout_rec);
-				output_file_writer.scenario_pargroup_report(fout_rec);
-				output_file_writer.scenario_par_report(fout_rec);
-				output_file_writer.scenario_obs_report(fout_rec);
-			}
-			
-
-			Parameters par1 = childPest.get_ctl_parameters();
-			base_trans_seq.ctl2numeric_ip(par1);
-			base_trans_seq.numeric2model_ip(par1);
-			ParameterInfo pi = pest_scenario.get_ctl_parameter_info();//I change this as well. TODO use pest_scenrio instead of child
-
-			int nadj_par = 0;
-			for (auto par : par1)
-
-			{
-				// ayman:  base_trans_seq above was copied from parent pest without any changes; the following statement temporary fix
-				// the issue; permenat solution should occur during the creation of childpest
-//				if ((pi.get_parameter_rec_ptr(par.first)->cycle == *icycle) ||
-//					(pi.get_parameter_rec_ptr(par.first)->cycle < 0))
-				if (cycle_in_range(*icycle,pi.get_parameter_rec_ptr(par.first)->dci))
-				{
-					if ((pi.get_parameter_rec_ptr(par.first)->tranform_type != ParameterRec::TRAN_TYPE::FIXED) &&
-						(pi.get_parameter_rec_ptr(par.first)->tranform_type != ParameterRec::TRAN_TYPE::TIED))
-						nadj_par++;
-				}
-			}
-
-
-            cout << "...number of parameters in cycle " << *icycle << ": " << childPest.get_ctl_parameters().size() << endl;
-            fout_rec << "...number of parameters in cycle " << *icycle << ": " << childPest.get_ctl_parameters().size() << endl;
-            cout << "...number of adjustable parameters in cycle " << *icycle << ": " << nadj_par << endl;
-			fout_rec << "...number of adjustable parameters in cycle " << *icycle << ": " << nadj_par << endl;
-
-			ObservationInfo oi = childPest.get_ctl_observation_info();
-			int nnz_obs = 0;
-			for (auto o : childPest.get_ctl_observations())
-			{
-				if (oi.get_observation_rec_ptr(o.first)->weight != 0.0)
-					nnz_obs++;
-			}
-
-            cout << "...number of observations in cycle " << *icycle << ": " << childPest.get_ctl_observations().size() << endl;
-            fout_rec << "...number of observations in cycle " << *icycle << ": " << childPest.get_ctl_observations().size() << endl;
-            cout << "...number of non-zero weighted observations in cycle " << *icycle << ": " << nnz_obs << endl;
-			fout_rec << "...number of non-zero weighted observations in cycle " << *icycle << ": " << nnz_obs << endl;
-            cout << "...number of template files in cycle " << *icycle << ": " << childPest.get_model_exec_info().tplfile_vec.size() << endl;
-            fout_rec << "...number of template files in cycle " << *icycle << ": " << childPest.get_model_exec_info().tplfile_vec.size() << endl;
-            cout << "...number of instruction files in cycle " << *icycle << ": " << childPest.get_model_exec_info().insfile_vec.size() << endl;
-            fout_rec << "...number of instruction files in cycle " << *icycle << ": " << childPest.get_model_exec_info().insfile_vec.size() << endl;
-
-
-            //ObjectiveFunc obj_func(&(childPest.get_ctl_observations()), &(childPest.get_ctl_observation_info()), &(childPest.get_prior_info()));
-
-			Parameters cur_ctl_parameters = childPest.get_ctl_parameters();
-			//Allocates Space for Run Manager.  This initializes the model parameter names and observations names.
-			//Neither of these will change over the course of the simulation
-			//make sure we use the vector-based initializer so that the pars and obs are in order on the 
-			//workers - PantherAgent uses this same strategy (child pest with cycle number, then sorted par and 
-			//obs names)
-			vector<string> par_names = base_trans_seq.ctl2model_cp(cur_ctl_parameters).get_keys();
-			sort(par_names.begin(), par_names.end());
-			vector<string> obs_names = childPest.get_ctl_observations().get_keys();
-			sort(obs_names.begin(), obs_names.end());
-			run_manager_ptr->set_save_all_runs(pest_scenario.get_pestpp_options().get_save_all_runs());
-			run_manager_ptr->initialize(par_names, obs_names);
-			performance_log.log_event("instantiating DA instance");
-			DataAssimilator da(childPest, file_manager, output_file_writer, &performance_log, run_manager_ptr);
-			da.initialize_dynamic_states();
-			//da.da_type = pest_scenario.get_pestpp_options_ptr()->da_ctl_params.get_svalue("DA_TYPE");
-			std::mt19937 rand_gen = da.get_rand_gen();
-			vector<string> act_par_names = childPest.get_ctl_ordered_adj_par_names();
-			performance_log.log_event("instantiating cycle parameter ensemble instance");
-			ParameterEnsemble cycle_curr_pe(&childPest, &rand_gen, curr_pe.get_eigen(vector<string>(), act_par_names), curr_pe.get_real_names(), act_par_names);
-			cycle_curr_pe.set_trans_status(curr_pe.get_trans_status());
-			cycle_curr_pe.set_fixed_info(curr_pe.get_fixed_info());
-			//cycle_curr_pe.set_fixed_names(curr_pe.get_fixed_names());
-			if (par_cycle_info.find(*icycle) != par_cycle_info.end())
-            {
-				map<string, double> cycle_info = par_cycle_info.at(*icycle);
-				cycle_curr_pe.get_fixed_info().update_par_values(cycle_info);
-               /* map<pair<string, string>, double> fm = cycle_curr_pe.get_fixed_map();
-
-			    for (auto& info : par_cycle_info.at(*icycle))
-                {
-			        for (auto& fi: fm)
-                    {
-			            if (fi.first.second == info.first)
-                        {
-			                fi.second = info.second;
-                        }
-                    }
-
-                }
-			    cycle_curr_pe.set_fixed_info(fm);*/
-            }
-			da.set_pe(cycle_curr_pe);
-			obs_names = childPest.get_ctl_ordered_obs_names();
-			ObservationEnsemble cycle_curr_oe(&childPest, &rand_gen, curr_oe.get_eigen(vector<string>(),obs_names), curr_oe.get_real_names(), obs_names);
-			da.set_oe(cycle_curr_oe);
-			if (nnz_obs > 0)
-			{
-				obs_names = childPest.get_ctl_ordered_nz_obs_names();
-				ObservationEnsemble cycle_curr_noise(&childPest, &rand_gen, curr_noise.get_eigen(cycle_curr_oe.get_real_names(), obs_names), cycle_curr_oe.get_real_names(), obs_names);
-				//correct for obs cycle table
-				if ((pest_scenario.get_pestpp_options().get_da_weight_cycle_table().size() > 0) && (
-				        !pest_scenario.get_pestpp_options().get_ies_no_noise())
-				        )
-                {
-				    cout << "...'da_weight_cycle_table' passed, redrawing noise realizations" << endl;
-				    fout_rec << "...'da_weight_cycle_table' passed, redrawing noise realizations" << endl;
-				    da.initialize_obscov();
-				    cycle_curr_noise.draw(cycle_curr_oe.shape().first,*da.get_obscov_ptr(),&performance_log,
-                              pest_scenario.get_pestpp_options().get_ies_verbose_level(),fout_rec);
-				    vector<string> names = cycle_curr_oe.get_real_names();
-				    cycle_curr_noise.set_real_names(names);
-                }
-
-				else if (pest_scenario.get_pestpp_options().get_da_obs_cycle_table().size() > 0)
-                {
-                    cout << "...'da_obs_cycle_table' passed, translating noise realizations" << endl;
-                    fout_rec << "...'da_obs_cycle_table' passed, translating noise realizations" << endl;
-				    cycle_curr_noise.update_var_map();
-				    Observations org_obs = pest_scenario.get_ctl_observations();
-				    map<string,int> vmap = cycle_curr_noise.get_var_map();
-                    for (auto o : childPest.get_ctl_observations())
-                    {
-                        if (oi.get_observation_rec_ptr(o.first)->weight != 0.0)
-                        {
-                            cycle_curr_noise.get_eigen_ptr_4_mod()->col(vmap[o.first]).array() +=o.second -  org_obs[o.first];
-                        }
-                    }
-                }
-				da.set_noise_oe(cycle_curr_noise);
-				if (verbose_level >= 3)
-					cycle_curr_noise.to_csv("cycle_curr_noise.csv");
-			}
-			else
-            {
-			    da.set_noise_oe(cycle_curr_oe);
-            }
-			da.set_localizer(global_loc);
-
-			//check if we can use the previous outputs
-			bool use_existing = false;
-			//if there are no dynamic states,then we can possibly reuse sim outputs
-			if (da.get_par_dyn_state_names().size() == 0)
-            {
-			    // if npar is the same...
-                if (prev_cycle_ctl_pars.size() == cur_ctl_parameters.size()) {
-                    //if nobs is the same
-                    if (prev_cycle_obs.size() == childPest.get_ctl_observations().size()) {
-                        //check that all pars have the same values
-                        Parameters::iterator pend = cur_ctl_parameters.end();
-                        bool pars_same = true;
-                        for (auto &p : prev_cycle_ctl_pars) {
-                            if (cur_ctl_parameters.find(p.first) == pend) {
-                                pars_same = false;
-                                break;
-                            }
-                            if (cur_ctl_parameters.get_rec(p.first) != p.second) {
-                                pars_same = false;
-                                break;
-                            }
-                        }
-                        if (pars_same) {
-                            //check that all obs have the same values
-                            Observations cur_cycle_obs = childPest.get_ctl_observations();
-                            bool obs_same = true;
-                            Observations::iterator oend = cur_cycle_obs.end();
-                            for (auto &o : prev_cycle_obs) {
-                                if (cur_cycle_obs.find(o.first) == oend) {
-                                    obs_same = false;
-                                    break;
-                                }
-                                if (cur_cycle_obs.get_rec(o.first) != o.second) {
-                                    obs_same = false;
-                                    break;
-                                }
-                            }
-                            //if we get to here, it should be safe to reuse the sim outputs from the
-                            //previous cycle...
-                            if (obs_same) {
-                                use_existing = true;
-                            }
-                        }
-                    }
-                }
-            }
-
-			if (use_existing)
-            {
-			    ss.str("");
-			    ss << "...parameters and observations are consistent with previous cycle, reusing existing simulated outputs" << endl;
-			    cout << ss.str();
-			    fout_rec << ss.str();
-            }
-            output_file_writer.scenario_io_report(fout_rec);
-            if (verbose_level > 1) //
-            {
-
-                output_file_writer.scenario_pargroup_report(fout_rec);
-                output_file_writer.scenario_par_report(fout_rec);
-                output_file_writer.scenario_obs_report(fout_rec);
-            }
-
-
-            da.initialize(*icycle,true,use_existing);
-
-			write_global_phi_info(*icycle, f_phi, da, init_real_names);
-
-            da.transfer_dynamic_state_from_oe_to_final_pe(*da.get_pe_ptr(), *da.get_oe_ptr());
-
-			//da.get_pe_ptr()->to_csv("prior_test.csv");
-
-			if (childPest.get_ctl_ordered_nz_obs_names().size() > 0)
-			{
-
-				if (pest_scenario.get_control_info().noptmax > 0)
-				{
-                    if ((da.get_phi_handler().get_mean(L2PhiHandler::phiType::ACTUAL) == 0) ||
-                    (da.get_phi_handler().get_mean(L2PhiHandler::phiType::MEAS) == 0))
-                    {
-                        ss.str("");
-                        ss << "...Note:current mean actual and/or measurement phi is too low for solution, continuing..." << endl;
-                        fout_rec << ss.str();
-                        cout << ss.str();
-                    }
-                    else {
-
-                        da.da_update(*icycle);
-                        ss.str("");
-                        ss << file_manager.get_base_filename() << ".global." << *icycle << "." << da.get_iter()
-                           << ".pcs.csv";
-                        pcs.summarize(*da.get_pe_ptr(), ss.str());
-                    }
-				}
-				write_global_phi_info(*icycle, f_phi, da, init_real_names);
-			}
-			else
-			{
-				cout << "...Note: no non-zero-weighted observations in cycle " << *icycle << ", continuing..." << endl;
-				fout_rec << "...Note: no non-zero-weighted observations in cycle " << *icycle << ", continuing..." << endl;
-				performance_log.log_event("no non-zero-weighted observations in current cycle");
-			}
-
-			//replace all the pars used in this cycle in the parent parameter ensemble
-			performance_log.log_event("updating global ensemble with cycle ensemble columns");
-			cycle_curr_pe = da.get_pe();
-			//if we lost some realizations...
-			if (curr_pe.shape().first > cycle_curr_pe.shape().first)
-			{
-				vector<string> missing;
-				vector<string> t = cycle_curr_pe.get_real_names();
-				set<string> ccp_reals(t.begin(), t.end());
-				for (auto r : curr_pe.get_real_names())
-					if (ccp_reals.find(r) == ccp_reals.end())
-						missing.push_back(r);
-				fout_rec << "...dropping the following " << missing.size() << " realizations from global parameter ensemble:" << endl;
-				cout << "...dropping " << missing.size() << " realizations from global parameter ensemble, see rec file for listing" << endl;
-				int i = 0;
-				for (auto m : missing)
-				{
-					fout_rec << m << ",";
-					if (i > 10)
-					{
-						fout_rec << endl;
-						i = 0;
-					}
-				}
-				curr_pe.drop_rows(missing);
-				curr_pe.reorder(t, vector<string>());
-			}
-
-			cycle_curr_pe.transform_ip(curr_pe.get_trans_status());
-			curr_pe.replace_col_vals(cycle_curr_pe.get_var_names(), *cycle_curr_pe.get_eigen_ptr());
-			
-			cycle_curr_oe = da.get_oe();
-			//if we lost some realizations...
-			if (curr_oe.shape().first > cycle_curr_oe.shape().first)
-			{
-				vector<string> missing;
-				vector<string> t = cycle_curr_oe.get_real_names();
-				set<string> ccp_reals(t.begin(), t.end());
-				for (auto r : curr_oe.get_real_names())
-					if (ccp_reals.find(r) == ccp_reals.end())
-						missing.push_back(r);
-				fout_rec << "...dropping the following " << missing.size() << " realizations from global observation ensemble:" << endl;
-				cout << "...dropping " << missing.size() << " realizations from global observation ensemble, see rec file for listing" << endl;
-				int i = 0;
-				for (auto m : missing)
-				{
-					fout_rec << m << ",";
-					if (i > 10)
-					{
-						fout_rec << endl;
-						i = 0;
-					}
-				}
-				curr_oe.drop_rows(missing);
-				curr_oe.reorder(t, vector<string>());
-			}
-
-			curr_oe.replace_col_vals(cycle_curr_oe.get_var_names(), *cycle_curr_oe.get_eigen_ptr());
-			ss.str("");
-			ss << ".global." << *icycle << ".oe.csv";
-			curr_oe.to_csv(file_manager.get_base_filename() + ss.str());
-			ss.str("");
-			ss << ".global." << *icycle << ".pe.csv";
-			curr_pe.to_csv(file_manager.get_base_filename() + ss.str());
-
-			file_manager.close_all_files_containing(".phi.");
-
-			//transfer the best (current) simulated final states to the initial states pars in the pe for the cycle
-			//is the place to do this?
-			if (pest_scenario.get_pestpp_options().get_da_use_simulated_states()) {
-                da.transfer_dynamic_state_from_oe_to_initial_pe(curr_pe, curr_oe);
-            }
-			else
-            {
-			    da.transfer_par_dynamic_state_final_to_initial_ip(curr_pe);
-            }
-			//curr_pe.to_csv("post_test.csv");
-			/*ss.str("");
-			ss << "test_" << *icycle << ".csv";
-			curr_pe.to_csv(ss.str());
-			cout << curr_oe.get_eigen() << endl;
-			cout << endl;*/
-			if (*icycle >= pest_scenario.get_pestpp_options().get_da_stop_cycle())
-            {
-			    cout << "'da_stop_cycle' criteria met" << endl;
-                fout_rec << "'da_stop_cycle' criteria met" << endl;
-                break;
-            }
-			prev_cycle_ctl_pars = Parameters(childPest.get_ctl_parameters());
-			prev_cycle_obs = Observations(childPest.get_ctl_observations());
-
-            int q = pest_utils::quit_file_found();
-            if ((q == 1) || (q == 2))
-            {
-			    cout << "'pest.stp' found, quitting" << endl;
-                fout_rec << "'pest.stp' found, quitting" << endl;
-                break;
-            }
-            else if (q == 4) {
-                cout << "...pest.stp found with '4'.  run mgr has returned control, removing file." << endl;
-                fout_rec << "...pest.stp found with '4'.  run mgr has returned control, removing file." << endl;
-                if (!pest_utils::try_remove_quit_file()) {
-                    cout << "...error removing pest.stp file, bad times ahead..." << endl;
-                    fout_rec << "...error removing pest.stp file, bad times ahead..." << endl;
-
-                }
-            }
-            if (cmdline.runmanagertype == CmdLine::RunManagerType::SERIAL)
-            {
-                delete run_manager_ptr;
-            }
-            //childPest.get_base_group_info_ptr_4_mod()->free_mem();
-
-		} // end cycle loop
+		DaCycleDriver driver(pest_scenario, file_manager, &performance_log, run_manager_ptr,
+			rm_kind, restart_flag);
+		driver.set_pathname(pathname);
+		driver.run_all_cycles();
 
 		cout << endl << endl << "pestpp-da analysis complete..." << endl;
         fout_rec << endl << endl << "pestpp-da analysis complete..." << endl;
@@ -1032,7 +554,7 @@ int main(int argc, char* argv[])
 	}
 	catch (exception & e)
 	{
-		cout << "Error condition prevents further execution: " << endl << e.what() << endl;
+		pest_utils::report_fatal_error(fatal_rec_file, e.what());
 		//cout << "press enter to continue" << endl;
 		//char buf[256];
 		//OperSys::gets_s(buf, sizeof(buf));
@@ -1040,7 +562,7 @@ int main(int argc, char* argv[])
 	}
 	catch (...)
 	{
-		cout << "Error condition prevents further execution: " << endl;
+		pest_utils::report_fatal_error(fatal_rec_file, "unknown error");
 		return 1;
 	}
 #endif

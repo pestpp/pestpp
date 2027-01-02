@@ -11,11 +11,16 @@
 #include <fstream>
 #include <vector>
 #include <cstring>
+#include <cerrno>
+#include <cctype>
+#include <cmath>
+#include <cstdlib>
 #include <sstream>
 #include <thread>
 #include <unordered_set>
 #include "model_interface.h"
 #include <limits>
+#include <filesystem>
 
 using namespace std;
 
@@ -545,6 +550,36 @@ void ModelInterface::write_input_files(Parameters *pars_ptr)
  *
  * @param obs Description.
  */
+void ModelInterface::try_read_output_files(Observations *obs, vector<string>& missing,
+	vector<string>& problems)
+{
+	// built from insfile_vec, the way ThreadedInstructionProcess::work does. The
+	// `instructionfiles` member looks like the right thing to iterate and is always empty -
+	// its only push_back sits inside a commented-out block.
+	for (int i = 0; i < insfile_vec.size(); i++)
+	{
+		Observations file_obs;
+		vector<string> file_missing, file_problems;
+		InstructionFile ins(insfile_vec[i]);
+		ins.set_additional_delimiters(additional_ins_delimiters);
+		// never throws, by contract - so one unreadable output file cannot cost us the
+		// results sitting in the others, which is the entire point of asking
+		ins.try_read_output_file(outfile_vec[i], file_obs, file_missing, file_problems);
+		vector<string> keys = file_obs.get_keys();
+		obs->update_without_clear(keys, file_obs.get_data_vec(keys));
+		missing.insert(missing.end(), file_missing.begin(), file_missing.end());
+		problems.insert(problems.end(), file_problems.begin(), file_problems.end());
+	}
+	// fill the gaps with the sentinel so the caller gets a complete vector, and keep the
+	// names alongside so it never has to detect absence by comparing against a magic number
+	if (missing.size() > 0)
+	{
+		vector<double> fill(missing.size(), Transformable::no_data);
+		obs->update_without_clear(missing, fill);
+	}
+	sort(missing.begin(), missing.end());
+}
+
 void ModelInterface::read_output_files(Observations *obs)
 {
 	int nnum_threads = num_threads;
@@ -668,7 +703,7 @@ void ModelInterface::read_output_files(Observations *obs)
 	if (diff.size() > 0)
 	{
 		stringstream ss;
-		ss << "ModelInterace error: the following instruction observations are not in the control file:";
+		ss << "ModelInterace error: the following control file observations are not in the instruction files:";
 		for (auto d : diff)
 			ss << d << ",";
 		throw_mio_error(ss.str());
@@ -682,7 +717,7 @@ void ModelInterface::read_output_files(Observations *obs)
 	if (diff.size() > 0)
 	{
 		stringstream ss;
-		ss << "ModelInterace error: the following control file observations are not in the instruction files:";
+		ss << "ModelInterace error: the following instruction observations are not in the control file:";
 		for (auto d : diff)
 			ss << d << ",";
 		throw_mio_error(ss.str());
@@ -709,20 +744,34 @@ void ModelInterface::remove_existing()
 	{
 		vector<string> failed_file_vec;
 		failed_file_op = false;
+		// One call, not check-then-act. std::filesystem::remove() returns true when it
+		// deleted something and false when there was nothing there, and only sets the
+		// error_code on a real failure - so "already gone" is not an error and there is no
+		// window between the test and the removal for anything to change.
+		//
+		// It also stops the test from being destructive. The check_exist_out() this replaced
+		// opens an ofstream, which CREATES the file when it is missing and TRUNCATES it when
+		// it is not, so the old pair created every absent model file purely in order to
+		// delete it again.
+		std::error_code ec;
 		for (auto& out_file : outfile_vec)
 		{
-			if ((pest_utils::check_exist_out(out_file)) && (remove(out_file.c_str()) != 0))
+			std::filesystem::remove(out_file, ec);
+			if (ec)
 			{
 				failed_file_vec.push_back(out_file);
 				failed_file_op = true;
+				ec.clear();
 			}
 		}
 		for (auto& in_file : inpfile_vec)
 		{
-			if ((pest_utils::check_exist_out(in_file)) && (remove(in_file.c_str()) != 0))
+			std::filesystem::remove(in_file, ec);
+			if (ec)
 			{
 				failed_file_vec.push_back(in_file);
 				failed_file_op = true;
+				ec.clear();
 			}
 		}
 		if (failed_file_op)
@@ -751,154 +800,25 @@ void ModelInterface::run(pest_utils::thread_flag* terminate, pest_utils::thread_
 	try
 	{
 		remove_existing();
+		// from here the output files on disk can only be THIS run's: the previous run's are
+		// gone, and anything that appears was written by the model we are about to call. Until
+		// this point a partial read would have returned the previous realization's results.
+		if (outputs_cleared) outputs_cleared->store(true);
 		write_input_files(pars_ptr);
 		
 		std::chrono::system_clock::time_point start_time = chrono::system_clock::now();
 		if (should_echo)
             cout << pest_utils::get_time_string() << " calling forward run command(s)" << endl;
 
-#ifdef OS_WIN
-		//a flag to track if the run was terminated
-		bool term_break = false;
-		//create a job object to track child and grandchild process
-		HANDLE job = CreateJobObject(NULL, NULL);
-		if (job == NULL) throw PestError("could not create job object handle");
-		JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli = { 0 };
-		jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-		if (0 == SetInformationJobObject(job, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli)))
-		{
-			throw PestError("could not assign job limit flag to job object");
-		}
-		for (auto &cmd_string : comline_vec)
-		{
-            if (should_echo)
-		        cout << pest_utils::get_time_string() << " calling forward run command: '" << cmd_string << "' " << endl;
-			//start the command
-			PROCESS_INFORMATION pi;
-			try
-			{
-				pi = start(cmd_string);
-			}
-			catch (...)
-			{
-				finished->set(true);
-				throw std::runtime_error("start_command() failed for command: " + cmd_string);
-			}
-			if (0 == AssignProcessToJobObject(job, pi.hProcess))
-			{
-				throw PestError("could not add process to job object: " + cmd_string);
-			}
-			DWORD pid = pi.dwProcessId;
-            if (should_echo)
-			    cout << "...pid: " << pid << endl;
-			DWORD exitcode;
-			while (true)
-			{
-                //sleep
-				std::this_thread::sleep_for(std::chrono::milliseconds(sleep_ms));
-				//check if process is still active
-				GetExitCodeProcess(pi.hProcess, &exitcode);
-				//if the process ended, break
-				if (exitcode != STILL_ACTIVE)
-				{
-					if (exitcode != 0)
-					{
-						finished->set(true);
-						cout << "exit_code: " << exitcode << endl;
-						throw std::runtime_error("GetExitCodeProcess() returned error status for command: " + cmd_string);
-					}
-                    if (should_echo)
-                    {
-                        cout << "...exit_code: " << exitcode << endl;
-                    }
-					break;
-				}
-				//else cout << exitcode << "...still waiting for command " << cmd_string << endl;
-				//check for termination flag
-				if (terminate->get())
-				{
-                    if (should_echo)
-					    std::cout << "received terminate signal" << std::endl;
-					//try to kill the process
-					bool success = (CloseHandle(job) != 0);
-
-					//bool success = TerminateProcess(pi.hProcess, 0);
-					if (!success)
-					{
-						finished->set(true);
-						throw std::runtime_error("unable to terminate process for command: " + cmd_string);
-					}
-					term_break = true;
-
-					break;
-				}
-
-			}
-			//jump out of the for loop if terminated
-			if (term_break) break;
-		}
-
-
-#endif
-
-#ifdef OS_LINUX
-		//a flag to track if the run was terminated
-		bool term_break = false;
-		for (auto &cmd_string : comline_vec)
-		{
-            if (should_echo)
-                cout << pest_utils::get_time_string() << " calling forward run command: '" << cmd_string << "' " << endl;
-			//start the command
-			int command_pid = start(cmd_string);
-            if (should_echo)
-			    cout << "...pid: " << command_pid << endl;
-			while (true)
-			{
-                std::this_thread::sleep_for(std::chrono::milliseconds(sleep_ms));
-                //check if process is still active
-				int status = 0;
-				pid_t exit_code = waitpid(command_pid, &status, WNOHANG);
-
-                //if the process ended, break
-				if ((exit_code == -1) || (status != 0))
-				{
-                    cout << "exit_code: " << exit_code << endl;
-                    cout << "status: " << status << endl;
-					finished->set(true);
-					throw std::runtime_error("waitpid() returned error status for command: " + cmd_string);
-				}
-				else if (exit_code != 0)
-				{
-                    if (should_echo)
-                    {
-                        cout << "...exit_code: " << exit_code << endl;
-                        cout << "...status: " << status << endl;
-                    }
-				    break;
-				}
-				//check for termination flag
-				if (terminate->get())
-				{
-                    if (should_echo)
-					    std::cout << "received terminate signal" << std::endl;
-					//try to kill the process
-					errno = 0;
-					int success = kill(-command_pid, SIGKILL);
-					if (success == -1)
-					{
-						finished->set(true);
-						throw std::runtime_error("unable to terminate process for command: " + cmd_string);
-					}
-					term_break = true;
-					break;
-				}
-                //sleep
-
-			}
-			//jump out of the for loop if terminated
-			if (term_break) break;
-		}
-#endif
+		// The OS-specific spawn/poll/kill is pest_utils::run_commands() now - windows job
+		// objects, posix process groups, and the grandchild-killing each exists for. It lived
+		// here and in a drifted near-copy in RunManagerExternal; one of them is enough.
+		//
+		// It does NOT touch `finished`: that flag is this class's contract with its listener
+		// thread, not something a general command runner should know about. The catch blocks
+		// below set it instead, which also covers write_input_files()/read_output_files()
+		// throwing - paths that previously left the listener waiting forever.
+		bool term_break = !pest_utils::run_commands(comline_vec, terminate, should_echo, sleep_ms);
         if (should_echo)
 		    cout << pest_utils::get_time_string() << " forward run command(s) finished, took " << pest_utils::get_duration_sec(start_time) << " seconds" << endl;
 
@@ -913,11 +833,14 @@ void ModelInterface::run(pest_utils::thread_flag* terminate, pest_utils::thread_
 	catch (const std::exception& e)
 	{
 		cout << "exception raised by run thread: " << e.what() << endl;
+		// the listener thread waits on this; without it a failed run hangs rather than reports
+		finished->set(true);
 		eptr = current_exception();
 	}
 	catch (...)
 	{
 		cout << "exception raised by run thread" << endl;
+		finished->set(true);
 		eptr = current_exception();
 	}
 	return;
@@ -974,7 +897,7 @@ Parameters TemplateFile::write_input_file(const string& input_filename, Paramete
 			continue;
 		}
 		tpl_line_map = parse_tpl_line(line);
-		for (auto t : tpl_line_map)
+		for (const auto& t : tpl_line_map)
 		{
 			name = t.first;
 			//if (pnames.find(name) == end)
@@ -1090,7 +1013,7 @@ unordered_set<string> TemplateFile::get_names(ifstream& f)
 			break;
 		line = read_line(f);
 		tpl_line_info = parse_tpl_line(line);
-		for (auto t : tpl_line_info)
+		for (const auto& t : tpl_line_info)
 			names.insert(t.first);
 	}
 	return names;
@@ -1224,7 +1147,9 @@ string TemplateFile::cast_to_fixed_len_string(int size, double value, string& na
 		{
 			//time for desperate measures:
 			//if the exponent has a leading zero, drop it
-			if (val_str.substr(val_str.size() - 2, 1) == "0")
+			//(only if it really is the leading zero: the char before it is the exponent's sign)
+			if ((val_str.size() > 3) && (val_str.substr(val_str.size() - 2, 1) == "0") &&
+				(val_str.find_first_of("+-", val_str.size() - 3) == val_str.size() - 3))
 			{
 				string t = val_str.substr(0, val_str.size() - 2);
 				val_str = t + val_str.substr(val_str.size() - 1, 1);
@@ -1334,6 +1259,163 @@ string TemplateFile::read_line( ifstream& f_tpl)
  *
  * @return Description.
  */
+/**
+ * @brief PROTOTYPE: turn an output-file token into a double, or say why not.
+ *
+ * See the header for what this is for. The order matters: a straight parse first, so anything
+ * that reads correctly today reads identically, and only then the fortran repair.
+ *
+ * The repair is narrow ON PURPOSE. The whole risk of a fall-back like this is that it turns
+ * something that is not a number into a number - "10-20" into 1.0e-19, a date into a
+ * magnitude - and hands back a confident wrong answer, which is worse than the refusal it
+ * replaced. So it insists on all of:
+ *
+ *   - a mantissa with a decimal point in it, which is what kills "10-20" and "2024-01-15";
+ *     every fortran E/ES/D descriptor writes the point
+ *   - exactly one exponent sign, after at least one mantissa digit, not at the very end
+ *   - nothing but digits after that sign, at most three of them (a double cannot need more:
+ *     the extreme exponents are 308 and 324)
+ *   - nothing left over
+ *
+ * A 'd' or 'D' exponent marker is handled by the same path, since it fails for the same
+ * reason and is the same fortran-ism.
+ */
+bool InstructionFile::try_parse_double(const string& token, double& value, string& why)
+{
+	value = 0.0;
+	why.clear();
+	if (token.empty())
+	{
+		why = "empty token";
+		return false;
+	}
+
+	//classify what strtod made of a candidate string.  errno rather than the return value
+	//alone, because a subnormal and a genuine small number are not distinguishable after the
+	//fact, and inf could have been written literally
+	auto convert = [&](const string& text, double& out, string& problem) -> bool
+	{
+		errno = 0;
+		const char* start = text.c_str();
+		char* end = nullptr;
+		double v = strtod(start, &end);
+		if (end == start)
+		{
+			problem = "no number found";
+			return false;
+		}
+		//trailing whitespace is fine; anything else is left-over junk
+		while ((*end != '\0') && (isspace((unsigned char)*end) != 0))
+			end++;
+		if (*end != '\0')
+		{
+			problem = "left-over chars: '" + string(end) + "'";
+			return false;
+		}
+		if (isnan(v))
+		{
+			problem = "not a number";
+			return false;
+		}
+		if (isinf(v))
+		{
+			//either "inf" was written literally or the exponent is past DBL_MAX.  both mean
+			//the model has no answer for us, and both must stay refusals
+			problem = "value overflows a double";
+			return false;
+		}
+		if ((errno == ERANGE) || ((v != 0.0) && (!isnormal(v))))
+		{
+			//underflow: subnormal, or all the way to zero.  ERANGE alone is not enough to
+			//call it underflow - overflow sets it too - but inf was already handled above
+			out = 0.0;
+			return true;
+		}
+		out = v;
+		return true;
+	};
+
+	string problem;
+	if (convert(token, value, problem))
+		return true;
+
+	//straight parse failed - try the fortran forms
+	string repaired = token;
+	bool has_marker = false;
+	for (size_t i = 0; i < repaired.size(); i++)
+	{
+		if ((repaired[i] == 'd') || (repaired[i] == 'D'))
+		{
+			repaired[i] = 'E';
+			has_marker = true;
+			break;
+		}
+		if ((repaired[i] == 'e') || (repaired[i] == 'E'))
+		{
+			has_marker = true;
+			break;
+		}
+	}
+	if (!has_marker)
+	{
+		//no exponent marker at all: look for the exponent's sign, which must sit after the
+		//mantissa rather than in front of it
+		size_t sign_pos = string::npos;
+		int n_signs = 0;
+		for (size_t i = 1; i < repaired.size(); i++)
+		{
+			if ((repaired[i] == '+') || (repaired[i] == '-'))
+			{
+				n_signs++;
+				sign_pos = i;
+			}
+		}
+		bool ok = (n_signs == 1) && (sign_pos != string::npos) && (sign_pos + 1 < repaired.size());
+		if (ok)
+		{
+			string mantissa = repaired.substr(0, sign_pos);
+			string exponent = repaired.substr(sign_pos + 1);
+			//the mantissa must contain a digit AND a decimal point, and the exponent must be
+			//nothing but one to three digits
+			bool m_digit = false, m_point = false;
+			for (auto c : mantissa)
+			{
+				if (isdigit((unsigned char)c) != 0) m_digit = true;
+				else if (c == '.') m_point = true;
+			}
+			//EXACTLY three digits, not "up to three".  fortran drops the E/D only when the
+			//exponent needs three digits - a one or two digit exponent always keeps its
+			//marker, zero-padded (1e-99 goes out as E-99, never as -99), and that holds for
+			//es/e/en/d/g editing and at any field width.  so anything with a shorter exponent
+			//was not written by a fortran format, and reading "1.5-2" as 0.015 would be
+			//inventing a number out of what is much more likely a subtraction or a range.
+			bool e_digits = (exponent.size() == 3);
+			for (auto c : exponent)
+				if (isdigit((unsigned char)c) == 0)
+					e_digits = false;
+			if (m_digit && m_point && e_digits)
+				repaired.insert(sign_pos, "E");
+			else
+				ok = false;
+		}
+		if (!ok)
+		{
+			why = problem;
+			return false;
+		}
+	}
+	if (repaired == token)
+	{
+		why = problem;
+		return false;
+	}
+	string second_problem;
+	if (convert(repaired, value, second_problem))
+		return true;
+	why = second_problem;
+	return false;
+}
+
 string InstructionFile::read_ins_line(ifstream& f_ins)
 {
 	if (f_ins.bad())
@@ -1417,7 +1499,7 @@ unordered_set<string> InstructionFile::parse_and_check()
 					names.emplace(name);
 				}
 			}
-			else if ((first == marker) || (first == 'L') || (first == 'W'))
+			else if ((first == marker) || (first == 'L') || (first == 'W') || (first == 'T'))
             {
 
             }
@@ -1477,6 +1559,13 @@ void InstructionFile::prep_ins_file_for_reading(ifstream& f_ins)
  */
 Observations InstructionFile::read_output_file(const string& output_filename)
 {
+	Observations obs;
+	read_output_file(output_filename, obs);
+	return obs;
+}
+
+void InstructionFile::read_output_file(const string& output_filename, Observations& obs)
+{
 	if (!pest_utils::check_exist_in(output_filename))
 		throw_ins_error("output file'" + output_filename + "' not found");
 	ifstream f_ins(ins_filename);
@@ -1488,7 +1577,6 @@ Observations InstructionFile::read_output_file(const string& output_filename)
 	}
 	string ins_line, out_line;
 	vector<string> tokens;
-	Observations obs;
 	pair<string, double> lhs;
 	while (true)
 	{
@@ -1519,10 +1607,19 @@ Observations InstructionFile::read_output_file(const string& output_filename)
 			if (token[0] == 'L')
 			{
 				execute_line_advance(token, out_line, f_out);
+				//a line advance fixes the line, so a secondary marker after it is searched for
+				//on this line only.  left true, a missed marker started the instruction line
+				//over: the line advance ran again and a later match was read with no error
+				all_markers_so_far = false;
 			}
 			else if (token[0] == 'W')
 			{
 				execute_whitespace(token, out_line, f_out);
+			}
+			else if (token[0] == 'T')
+			{
+				execute_tab(token, out_line, f_out);
+				all_markers_so_far = false;
 			}
 			else if (token[0] == '[')
 			{
@@ -1533,7 +1630,11 @@ Observations InstructionFile::read_output_file(const string& output_filename)
 			}
 			else if (token[0] == '!')
 			{
-				lhs = execute_free(token, out_line, f_out);
+				//a secondary marker straight after a free obs also ends the number
+				string next_marker;
+				if ((itoken + 1 < tokens.size()) && (tokens[itoken + 1][0] == marker) && (tokens[itoken + 1].size() > 2))
+					next_marker = tokens[itoken + 1].substr(1, tokens[itoken + 1].size() - 2);
+				lhs = execute_free(token, out_line, f_out, next_marker);
 				if (lhs.first != "DUM")
 					obs.insert(lhs.first, lhs.second);
 				all_markers_so_far = false;
@@ -1577,7 +1678,141 @@ Observations InstructionFile::read_output_file(const string& output_filename)
 	}
 	f_ins.close();
 	f_out.close();
-	return obs;	
+}
+
+/**
+ * @brief Copy the complete (newline-terminated) prefix of a file to a temp file.
+ *
+ * Returns the temp file's name, or "" when the file has no complete line yet. Used only by
+ * the tolerant reader - see try_read_output_file() for why a partial final line must not be
+ * parsed. Written to the system temp directory rather than beside the output file, because
+ * the model may still be writing in that directory.
+ */
+string InstructionFile::write_complete_lines_to_temp(const string& output_filename)
+{
+	ifstream f_in(output_filename, ios::binary);
+	if (!f_in.good())
+		throw runtime_error("could not open '" + output_filename + "' for reading");
+	stringstream buf;
+	buf << f_in.rdbuf();
+	f_in.close();
+	string text = buf.str();
+	size_t last = text.find_last_of('\n');
+	if (last == string::npos)
+		return string();                 // nothing complete to read yet
+	// BESIDE the output file, never in the shared system temp directory.
+	//
+	// temp_directory_path() is machine-wide and this name derives only from the output file's
+	// BASENAME - which is identical for every agent running the same case. So every agent on
+	// one host wrote to, and read back, one single file. Whichever wrote last won, and all of
+	// them then reported ITS observations as their own: four agents on four realizations
+	// returned byte-identical values, and mid-run screening abandoned runs on the strength of
+	// another realization's results.
+	//
+	// The output file's own directory is the right home because PANTHER already guarantees one
+	// working directory per agent, so it is per-agent by construction. A relative
+	// output_filename gives an empty parent_path(), which resolves to the agent's cwd - the
+	// same directory - so both forms land in the right place.
+	std::filesystem::path out_path(output_filename);
+	std::filesystem::path tmp = out_path.parent_path() /
+		(out_path.filename().string() + ".pestpp_partial");
+	ofstream f_out(tmp, ios::binary | ios::trunc);
+	if (!f_out.good())
+		throw runtime_error("could not open a temp file for the partial read");
+	f_out.write(text.data(), (streamsize)(last + 1));
+	f_out.close();
+	return tmp.string();
+}
+
+void InstructionFile::try_read_output_file(const string& output_filename, Observations& obs,
+	vector<string>& missing, vector<string>& problems)
+{
+	// every name this instruction file is responsible for. Asked up front because it is the
+	// only way to report what is MISSING after a parse that stopped early - and because a
+	// file that could not be opened at all still has to name everything it was going to
+	// supply rather than reporting nothing at all.
+	unordered_set<string> covered;
+	try
+	{
+		covered = parse_and_check();
+	}
+	catch (const exception& e)
+	{
+		// the instruction file itself is unreadable, which is not a partial-results problem:
+		// there is nothing to be partial about, and nothing can be named as missing
+		problems.push_back(string("could not parse instruction file '") + ins_filename +
+			"': " + e.what());
+		return;
+	}
+	catch (...)
+	{
+		problems.push_back(string("could not parse instruction file '") + ins_filename + "'");
+		return;
+	}
+
+	// A missing or unopenable output file is NOT an error here. A run that has not written
+	// its output yet is the ordinary case when asking a run in flight what it has.
+	if (!pest_utils::check_exist_in(output_filename))
+	{
+		problems.push_back("output file '" + output_filename + "' not found (yet)");
+	}
+	else
+	{
+		// Only COMPLETE lines are trusted. A run that is still going may be mid-write, and an
+		// unterminated final line is indistinguishable from a finished one to getline() - so
+		// "1.2345" caught at "1.2" parses cleanly and would be reported as a confident WRONG
+		// value rather than an absent one. That is the one outcome partial results must never
+		// produce: a caller computing phi from them would get a plausible wrong answer.
+		//
+		// The cost is a legitimately-complete last line with no trailing newline being
+		// skipped. That is the right trade here - a run that has genuinely FINISHED is read
+		// by the strict path, which is unchanged and reads it.
+		string safe_name;
+		try
+		{
+			safe_name = write_complete_lines_to_temp(output_filename);
+		}
+		catch (const exception& e)
+		{
+			problems.push_back(string("could not stage output file '") + output_filename +
+				"' for a partial read: " + e.what());
+		}
+		if (safe_name.empty())
+		{
+			if (problems.empty())
+				problems.push_back("output file '" + output_filename +
+					"' has no complete lines yet");
+		}
+		else
+		{
+			try
+			{
+				read_output_file(safe_name, obs);
+			}
+			catch (const exception& e)
+			{
+				// obs keeps whatever was read before this - that is the point of the reference
+				problems.push_back(e.what());
+			}
+			catch (...)
+			{
+				problems.push_back("unknown error reading output file '" + output_filename + "'");
+			}
+			std::error_code ec;
+			std::filesystem::remove(safe_name, ec);
+		}
+	}
+
+	vector<string> have = obs.get_keys();
+	unordered_set<string> hset(have.begin(), have.end());
+	for (const string& name : covered)
+	{
+		if (name == "DUM")            // the throwaway name; never a real observation
+			continue;
+		if (hset.find(name) == hset.end())
+			missing.push_back(name);
+	}
+	sort(missing.begin(), missing.end());
 }
 
 
@@ -1766,29 +2001,15 @@ pair<string, double> InstructionFile::execute_fixed(const string& token, string&
 	}
 	int len = (info.second.second - info.second.first) + 1;
 	temp = last_out_line.substr(info.second.first, len);
-	size_t idx = 0;
-	try
+	string why;
+	if ((!try_parse_double(temp, value, why)) && (info.first != "DUM"))
 	{
-		//pest_utils::convert_ip(temp, value);
-		value = stod(temp,&idx);
+		throw_ins_error("error converting '" + temp + "' to double on output line '" + last_out_line + "' for fixed instruction: '" + token + "': " + why, ins_line_num, out_line_num);
 	}
-	catch (...)
-	{
-		if (info.first != "DUM")
-		throw_ins_error("error casting fixed observation instruction '" + token + "' from output string '" + temp + "' on line '" + line + "'",ins_line_num, out_line_num);
-	}
-	if ((info.first != "DUM") && (idx != temp.size()))
-	{
-		throw_ins_error("error converting '" + temp + "' to double on output line '" + last_out_line + "' for fixed instruction: '" + token + "', left-over chars: '" + temp.substr(idx, temp.size()) + "'", ins_line_num, out_line_num);
-	}
-	int pos = line.find(temp);
-	if (pos == string::npos)
-		throw_ins_error("internal error: string t: '"+temp+"' not found in line: '"+line+"'",ins_line_num,out_line_num);
-	if ((value != 0.0) && (!isnormal(value)))
-	{
-		throw_ins_error("casting '" + temp + "' to double yielded denormal value on line '" + line + "' for fixed observation instruction '" + token + "'", ins_line_num, out_line_num);
-	}
-	line = line.substr(pos + temp.size());
+	//the cursor goes to the end of the columns that were read.  looking for the text of the
+	//number in what is left of the line can land on an earlier copy of the same text
+	size_t after = info.second.first + temp.size();
+	line = (after < last_out_line.size()) ? last_out_line.substr(after) : string();
 	
 	return pair<string, double>(info.first,value);
 }
@@ -1821,31 +2042,22 @@ pair<string, double> InstructionFile::execute_semi(const string& token, string& 
 		throw_ins_error("EOL encountered when looking for non-whitespace char in semi-fixed instruction '" + token + "' on line: '" + line + "'",ins_line_num,out_line_num);
 	if (pos > info.second.second)
 		throw_ins_error("no non-whitespace char found before end index in semi-fixed instruction '" + token + "' on line: '" + line + "'", ins_line_num,out_line_num);
-	pest_utils::tokenize(last_out_line.substr(pos), tokens);
-	temp = tokens[0];
-	size_t idx = 0;
-	try
+	//the number is everything around that char, out to a delimiter on either side
+	string delims = ", \t\n\r" + additional_delimiters;
+	size_t start = pos;
+	while ((start > 0) && (delims.find(last_out_line[start - 1]) == string::npos))
+		start--;
+	size_t end = last_out_line.find_first_of(delims, pos);
+	if (end == string::npos)
+		end = last_out_line.size();
+	temp = last_out_line.substr(start, end - start);
+	string why;
+	if ((!try_parse_double(temp, value, why)) && (info.first != "DUM"))
 	{
-		//pest_utils::convert_ip(temp, value);
-		value = stod(temp,&idx);
+		throw_ins_error("error converting '" + temp + "' to double on output line '" + last_out_line + "' for semi-fixed instruction: '" + token + "': " + why, ins_line_num, out_line_num);
 	}
-	catch (...)
-	{
-		if (info.first != "DUM")
-			throw_ins_error("error casting string '" + temp + "' to double for semi-fixed instruction '" + token + "' on line: '" + line + "'", ins_line_num, out_line_num);
-	}
-	if ((info.first != "DUM") && (idx != tokens[0].size()))
-	{
-		throw_ins_error("error converting '" + temp + "' to double on output line '" + last_out_line + "' for semi-fixed instruction: '" + token + "', left-over chars: '" + temp.substr(idx, temp.size()) + "'", ins_line_num, out_line_num);
-	}
-	pos = line.find(temp);
-	if (pos == string::npos)
-		throw_ins_error("internal error: temp '" + temp + "' not found in line: '" + line + "'", ins_line_num, out_line_num);
-	if ((value != 0.0) && (!isnormal(value)))
-	{
-		throw_ins_error("casting '" + temp + "' to double yielded denormal value for semi-fixed instruction '" + token + "' on line: '" + line + "'", ins_line_num, out_line_num);
-	}
-	line = line.substr(pos + temp.size());
+	//the cursor goes to the end of the number that was read
+	line = last_out_line.substr(end);
 	return pair<string, double>(info.first,value);
 }
 
@@ -1860,7 +2072,7 @@ pair<string, double> InstructionFile::execute_semi(const string& token, string& 
  *
  * @return Description.
  */
-pair<string, double> InstructionFile::execute_free(const string& token, string& line, ifstream& f_out)
+pair<string, double> InstructionFile::execute_free(const string& token, string& line, ifstream& f_out, const string& next_marker)
 {
 	int tsize = line.size() / 20;
 	if (tsize > 50)
@@ -1871,30 +2083,23 @@ pair<string, double> InstructionFile::execute_free(const string& token, string& 
 	tokenize(line, tokens,", \t\n\r" + additional_delimiters,true,1) ; //include the comma in the delimiters here
 	if (tokens.size() == 0)
 		throw_ins_error("error tokenizing output line ('"+last_out_line+"') for free instruction '"+token+"' on line: " +last_ins_line, ins_line_num, out_line_num);
+	//the number also ends at the first char of the secondary marker that follows it
+	if (next_marker.size() > 0)
+	{
+		size_t mpos = tokens[0].find(next_marker);
+		if ((mpos != string::npos) && (mpos > 0))
+			tokens[0] = tokens[0].substr(0, mpos);
+	}
 	double value = 1.0e+30;
-	std::size_t idx = 0;
-	try
+	string why;
+	if ((!try_parse_double(tokens[0], value, why)) && (name != "DUM"))
 	{
-		//pest_utils::convert_ip(tokens[0], value);
-		value = stod(tokens[0],&idx);
-	}
-	catch (...)
-	{
-		if (name != "DUM")
-			throw_ins_error("error converting '" + tokens[0] + "' to double on output line '" + last_out_line + "' for free instruction: '"+token+"'", ins_line_num, out_line_num);
-	}
-	if ((name != "DUM") && (idx != tokens[0].size()))
-	{
-		throw_ins_error("error converting '" + tokens[0] + "' to double on output line '" + last_out_line + "' for free instruction: '" + token + "', left-over chars: '" + tokens[0].substr(idx,tokens[0].size())+"'", ins_line_num, out_line_num);
+		throw_ins_error("error converting '" + tokens[0] + "' to double on output line '" + last_out_line + "' for free instruction: '" + token + "': " + why, ins_line_num, out_line_num);
 	}
 	int pos = line.find(tokens[0]);
 	if (pos == string::npos)
 	{
 		throw_ins_error("internal error: could not find free obs token '"+tokens[0]+"'", ins_line_num, out_line_num);
-	}
-	if ((value != 0.0) && (!isnormal(value)))
-	{
-		throw_ins_error("casting '" + tokens[0] + "' to double yielded denormal value for free instruction: '" + token + "' on line: '" + line + "'", ins_line_num, out_line_num);
 	}
 	line = line.substr(pos + tokens[0].size());
 
@@ -2037,6 +2242,38 @@ void InstructionFile::execute_whitespace(const string& token, string& line, ifst
 	line = line.substr(pos);
 }
 
+
+/**
+ * @brief Execute tab: tn puts the cursor on column n of the output line.
+ *
+ * @param token the tab instruction
+ * @param line what is left of the output line
+ * @param f_out the model output file
+ */
+void InstructionFile::execute_tab(const string& token, string& line, ifstream& f_out)
+{
+	int num = 0;
+	try
+	{
+		size_t used = 0;
+		num = stoi(token.substr(1), &used);
+		if (used != token.size() - 1)
+			num = 0;
+	}
+	catch (...)
+	{
+		num = 0;
+	}
+	if (num < 1)
+		throw_ins_error("tab instruction error: column must be an integer greater or equal to 1, not '" + token.substr(1) + "'", ins_line_num, out_line_num);
+	if (num > last_out_line.size())
+		throw_ins_error("tab instruction '" + token + "' is past the end of the output line", ins_line_num, out_line_num);
+	//the cursor only moves to the right
+	if (num < last_out_line.size() - line.size())
+		throw_ins_error("tab instruction '" + token + "' would move the cursor backwards on the output line", ins_line_num, out_line_num);
+	//the cursor sits on column num, what comes next starts after it
+	line = last_out_line.substr(num);
+}
 
 /**
  * @brief Execute line advance.

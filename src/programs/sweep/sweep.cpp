@@ -503,10 +503,15 @@ void process_sweep_runs(ofstream &out, Pest &pest_scenario, RunManagerAbstract* 
  */
 int main(int argc, char* argv[])
 {
+	//the rec file, once it is known, so an error that stops the run is written there too
+	string fatal_rec_file;
 #ifndef _DEBUG
 	try
 	{
 #endif
+		//-v / --version: the version number alone on stdout, before any banner
+		if (CmdLine::version_only(argc, argv))
+			return 0;
 		string version = PESTPP_VERSION;
 		cout << endl << endl;
 		cout << "             pestpp-swp - a parametric sweep utility, version " << version << endl;
@@ -517,6 +522,9 @@ int main(int argc, char* argv[])
 
 
 		CmdLine cmdline(argc, argv);
+		// -v/--version has already printed the version; nothing else is set up
+		if (cmdline.version_requested)
+			return 0;
 
         if (quit_file_found())
         {
@@ -604,6 +612,7 @@ int main(int argc, char* argv[])
 		file_manager.open_default_files();
 
 		ofstream &fout_rec = file_manager.rec_ofstream();
+		fatal_rec_file = file_manager.build_filename("rec", true);
 		PerformanceLog performance_log(file_manager.open_ofile_ext("log"));
 
 		fout_rec << "             pestpp-swp.exe - a parametric sweep utility" << endl << "for PEST(++) datasets " << endl << endl;
@@ -640,35 +649,31 @@ int main(int argc, char* argv[])
 
 		OutputFileWriter ofw(file_manager, pest_scenario, false, false, 0);
 		ofw.scenario_report(fout_rec, false);
-		PestppOptions ppopt = pest_scenario.get_pestpp_options();
-        set<string> passed = ppopt.get_passed_args();
+        set<string> passed = pest_scenario.get_pestpp_options().get_passed_args();
         if (passed.find("SWEEP_OUTPUT_FILE")==passed.end())
         {
-            if (ppopt.get_save_dense())
+            if (pest_scenario.get_pestpp_options().get_save_dense())
             {
                 fout_rec << "'save_dense' is true, resetting 'sweep_output_file' to 'sweep_output.bin'" << endl;
                 pest_scenario.get_pestpp_options_ptr()->set_sweep_output_csv_file("sweep_output.bin");
             }
         }
-        //get a fresh copy
-        ppopt = pest_scenario.get_pestpp_options();
         // process the parameter csv file
-        string par_csv_file;
         if (pest_scenario.get_pestpp_options().get_sweep_parameter_csv_file().empty())
         {
             //throw runtime_error("control file pest++ type argument 'SWEEP_PARAMETER_CSV_FILE' is required for sweep");
             cout << "pest++ arg SWEEP_PARAMETER_CSV_FILE not set, using 'SWEEP_IN.CSV'" << endl;
-            par_csv_file = "sweep_in.csv";
+            //write the default back to the options so the scenario is the source of truth
+            pest_scenario.get_pestpp_options_ptr()->set_sweep_parameter_csv_file("sweep_in.csv");
         }
-        else
-            par_csv_file = pest_scenario.get_pestpp_options().get_sweep_parameter_csv_file();
+        string par_csv_file = pest_scenario.get_pestpp_options().get_sweep_parameter_csv_file();
 
 
 		fout_rec << "    sweep parameter file = " << left << setw(50) << par_csv_file << endl;
-		fout_rec << "    sweep output file = " << left << setw(50) << ppopt.get_sweep_output_csv_file() << endl;
-		fout_rec << "    sweep chunk size = " << left << setw(10) << ppopt.get_sweep_chunk() << endl;
-		//fout_rec << "    sweep base run = " << left << setw(10) << ppopt.get_sweep_base_run() << endl;
-		fout_rec << "    sweep forgive failed runs = " << left << setw(10) << ppopt.get_sweep_forgive() << endl;
+		fout_rec << "    sweep output file = " << left << setw(50) << pest_scenario.get_pestpp_options().get_sweep_output_csv_file() << endl;
+		fout_rec << "    sweep chunk size = " << left << setw(10) << pest_scenario.get_pestpp_options().get_sweep_chunk() << endl;
+		//fout_rec << "    sweep base run = " << left << setw(10) << pest_scenario.get_pestpp_options().get_sweep_base_run() << endl;
+		fout_rec << "    sweep forgive failed runs = " << left << setw(10) << pest_scenario.get_pestpp_options().get_sweep_forgive() << endl;
 
 
 		if (pest_scenario.get_pestpp_options().get_debug_parse_only())
@@ -702,6 +707,14 @@ int main(int argc, char* argv[])
                     pest_scenario.get_pestpp_options().get_panther_echo_interval_milliseconds(),
                     pest_scenario.get_pestpp_options().get_panther_persistent_workers(),
 					pest_scenario.get_pestpp_options().get_panther_ping_interval_secs());
+            // hmac signing of panther messages - a no-op when panther_secret is not set
+            dynamic_cast<RunManagerPanther*>(run_manager_ptr)->set_panther_secret(pest_scenario.get_pestpp_options().get_panther_secret());
+            dynamic_cast<RunManagerPanther*>(run_manager_ptr)->set_recv_timeout_secs(pest_scenario.get_pestpp_options().get_panther_recv_timeout_secs());
+            dynamic_cast<RunManagerPanther*>(run_manager_ptr)->set_max_missed_pings(pest_scenario.get_pestpp_options().get_panther_max_missed_pings());
+            // host failure screening is a master-side policy, so it is set here rather than threaded
+            // through the constructor's already long parameter list
+            dynamic_cast<RunManagerPanther*>(run_manager_ptr)->set_max_failed_run_delta(
+                pest_scenario.get_pestpp_options().get_panther_agent_max_failed_run_delta());
 		}
 		else if (cmdline.runmanagertype == CmdLine::RunManagerType::EXTERNAL)
 		{
@@ -821,7 +834,6 @@ int main(int argc, char* argv[])
 
 		prep_sweep_output_file(pest_scenario,obs_stream,is_binary_output);
 
-		int chunk = pest_scenario.get_pestpp_options().get_sweep_chunk();
 		//pair<vector<string>,vector<Parameters>> sweep_par_info;
 
 		//if desired, add the base run to the list of runs
@@ -836,6 +848,8 @@ int main(int argc, char* argv[])
 		vector<int> irun_ids;
 		while (true)
 		{
+			//read sweep_chunk live each pass so a mid-run change to the option propagates
+			int chunk = pest_scenario.get_pestpp_options().get_sweep_chunk();
 			//read some realizations
 			//sweep_pars.clear();
 			cout << "reading par values...";
@@ -988,7 +1002,7 @@ int main(int argc, char* argv[])
 	}
 	catch (exception &e)
 	{
-		cout << "Error condition prevents further execution: " << endl << e.what() << endl;
+		pest_utils::report_fatal_error(fatal_rec_file, e.what());
 		//cout << "press enter to continue" << endl;
 		//char buf[256];
 		//OperSys::gets_s(buf, sizeof(buf));
@@ -996,7 +1010,7 @@ int main(int argc, char* argv[])
 	}
 	catch (...)
 	{
-		cout << "Error condition prevents further execution" << endl;
+		pest_utils::report_fatal_error(fatal_rec_file, "unknown error");
 		return 1;
 	}
 #endif

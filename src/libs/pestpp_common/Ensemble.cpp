@@ -5,6 +5,8 @@
 #include <random>
 #include <iomanip>
 #include <unordered_set>
+#include <unordered_map>
+#include <string_view>
 #include <iterator>
 #include <limits>
 #include "Ensemble.h"
@@ -48,13 +50,14 @@ bool Ensemble::try_align_other_rows(PerformanceLog* performance_log, Ensemble& o
 {
 	map<string, int> other_real_map = other.get_real_map(), this_real_map = get_real_map();
 	bool need_to_align = false;
-	for (auto item : this_real_map)
+	for (const auto& item : this_real_map)
 	{
 		//if even one realization name is not common, we are done here
-		if (other_real_map.find(item.first) == other_real_map.end())
+		auto orm_it = other_real_map.find(item.first);
+		if (orm_it == other_real_map.end())
 			return false;
 		//if this realization name is not at the same location then we do need to reorder
-		if (item.second != other_real_map.at(item.first))
+		if (item.second != orm_it->second)
 			need_to_align = true;
 	}
 	//if we made it to here and need_to_align is false, then two ensembles are already row aligned
@@ -101,6 +104,15 @@ void Ensemble::check_for_dups()
  * @param _var_names Description.
  */
 void Ensemble::reserve(vector<string> _real_names, vector<string> _var_names)
+{
+	reals.resize(_real_names.size(), _var_names.size());
+	reals.setZero();
+	var_names = std::move(_var_names);
+	real_names = std::move(_real_names);
+	org_real_names = real_names;
+}
+
+void Ensemble::reserve(const vector<string>& _real_names, const SharedNames& _var_names)
 {
 	reals.resize(_real_names.size(), _var_names.size());
 	reals.setZero();
@@ -190,11 +202,12 @@ void Ensemble::add_2_row_ip(const string& real_name,const Eigen::VectorXd& row_v
         throw_ensemble_error("Ensemble::add_2_row_ip(): dimensions don't match");
 
     map<string,int> real_map = get_real_map();
-    if (real_map.find(real_name) == real_map.end())
+    auto rm_it = real_map.find(real_name);
+    if (rm_it == real_map.end())
     {
         throw_ensemble_error("Ensemble::add_2_row_ip(): real name '"+real_name+"' not found");
     }
-    reals.row(real_map.at(real_name)) += row_vec;
+    reals.row(rm_it->second) += row_vec;
 }
 
 /**
@@ -251,7 +264,7 @@ void Ensemble::add_2_cols_ip(Ensemble &other)
 	}
 	if (mismatch.size() > 0)
 	throw_ensemble_error("the following real_names don't match other", mismatch);
-	vector<string> other_var_names = other.get_var_names();
+	const vector<string>& other_var_names = other.get_var_names();
 	add_2_cols_ip(other_var_names, other.get_eigen());
 
 }
@@ -358,7 +371,7 @@ void Ensemble::draw(int num_reals, Covariance cov, Transformable &tran, const ve
 			for (int i = 0; i < var_names.size(); i++)
 				idx_map[var_names[i]] = i;
 			vector<string> group_keys;
-			for (auto gi : grouper)
+			for (const auto& gi : grouper)
 				group_keys.push_back(gi.first);
 			DrawThread worker(plog, cov, &draws, group_keys, grouper);
 			int num_threads = pest_scenario_ptr->get_pestpp_options().get_ies_num_threads();
@@ -427,7 +440,7 @@ void Ensemble::draw(int num_reals, Covariance cov, Transformable &tran, const ve
 		}
 		if ((level>2) && (iv > 0))
 		{
-			cout << iv+1 << " invalid values found for " << draw_names[j] << endl;
+			cout << iv << " invalid values found for " << draw_names[j] << endl;
 
 		}
 	}
@@ -502,12 +515,13 @@ pair<Covariance,Covariance> Ensemble::get_empirical_cov_matrices(FileManager* fi
 {
 	//Eigen::MatrixXd rmat = get_obs_resid(oe, false); //dont apply ineq constraints
 	//ObservationEnsemble(Pest *_pest_scenario_ptr, Eigen::MatrixXd _reals, vector<string> _real_names, vector<string> _var_names);
-	Eigen::MatrixXd ercov = reals.transpose() * reals;
-	Covariance rcov(var_names, ercov.sparseView());
+	//the empirical covariance, and the schafer-strimmer (2005) shrinkage of its off-diagonals
+	//toward zero.  both are worked out from the mean-centred values, with n-1
 	Eigen::MatrixXd anom = get_eigen_anomalies();
-    anom = anom * (1.0/double(anom.rows()-1));
-	Eigen::VectorXd wij;
 	double num_reals = static_cast<double>(shape().first);
+	Eigen::MatrixXd ercov = (anom.transpose() * anom) / (num_reals - 1.0);
+	Covariance rcov(var_names, ercov.sparseView());
+	Eigen::VectorXd wij;
 	double wij_sum = 0;
 	double demon = 0;
 	for (int i = 0; i < ercov.rows(); i++)
@@ -531,7 +545,9 @@ pair<Covariance,Covariance> Ensemble::get_empirical_cov_matrices(FileManager* fi
 		}
 	}
 	double scale = (num_reals / ((num_reals - 1.) * (num_reals - 1.) * (num_reals - 1.))) * wij_sum;
-	scale = scale / demon;
+	//no off-diagonals to shrink means full shrinkage; the factor stays between 0 and 1
+	scale = (demon > 0.0) ? scale / demon : 1.0;
+	scale = min(1.0, max(0.0, scale));
 		
 	Covariance rcov_diag;
 	rcov_diag.from_diagonal(rcov);
@@ -559,7 +575,8 @@ Covariance Ensemble::get_diagonal_cov_matrix()
 	for (int j = 0; j < var_names.size(); j++)
 	{
 		//calc variance for this var_name
-		var = (reals.col(j).cwiseProduct(reals.col(j))).sum() / num_reals;
+		//from the anomalies, not the raw values (that was the mean square, not the variance)
+		var = (meandiff.col(j).cwiseProduct(meandiff.col(j))).sum() / max(num_reals - 1.0, 1.0);
 		//if (var == 0.0)
 		if (var <=1.0e-30)
 		{
@@ -718,7 +735,8 @@ void Ensemble::fill_moment_maps(map<string, double>& mean_map, map<string, doubl
 	Eigen::VectorXd mean = reals.colwise().mean();
 	Eigen::MatrixXd mean_diff = get_eigen_anomalies();
 	//std = mean_diff.array().pow(2).colwise().sum().sqrt();
-	Eigen::VectorXd std = (mean_diff.array() * mean_diff.array()).colwise().sum().sqrt() / sqrt((double)real_names.size());
+	//the sample standard deviation (n-1), the same as get_diagonal_cov_matrix()
+	Eigen::VectorXd std = (mean_diff.array() * mean_diff.array()).colwise().sum().sqrt() / sqrt((double)max((int)real_names.size() - 1, 1));
 	int i = 0;
 	for (auto& name : var_names)
 	{
@@ -765,9 +783,8 @@ void Ensemble::fill_moment_maps(map<string, double>& mean_map, map<string, doubl
  */
 void Ensemble::replace_col(string var_name, Eigen::VectorXd& vec, bool update_map)
 {
-	if (update_map)
-		update_var_map();
-	if (var_map.find(var_name) == var_map.end())
+	int icol = var_names.find(var_name);
+	if (icol < 0)
 		throw_ensemble_error("replace_col(): var_name not found: " + var_name);
 	if (vec.size() != reals.rows())
 	{
@@ -775,7 +792,7 @@ void Ensemble::replace_col(string var_name, Eigen::VectorXd& vec, bool update_ma
 		ss << "replace_col(): vec of length " << vec.size() << " not aligned with reals first dimen " << reals.rows();
 		throw_ensemble_error(ss.str());
 	}
-	reals.col(var_map[var_name]) = vec;
+	reals.col(icol) = vec;
 }
 
 //Ensemble Ensemble::get_mean()
@@ -800,6 +817,7 @@ void Ensemble::from_eigen_mat(Eigen::MatrixXd _reals, const vector<string> &_rea
 	if (_reals.cols() != _var_names.size())
 		throw_ensemble_error("Ensemble.from_eigen_mat() cols != var_names.size");
 	reals = _reals;
+	view_guard.invalidate();
 	var_names = _var_names;
 	real_names = _real_names;
 	org_real_names = real_names;
@@ -818,6 +836,7 @@ void Ensemble::set_eigen(Eigen::MatrixXd _reals)
 	if (_reals.cols() != var_names.size())
 		throw_ensemble_error("Ensemble.set_reals() cols != var_names.size");
 	reals = _reals;
+	view_guard.invalidate();
 }
 
 
@@ -948,6 +967,14 @@ void Ensemble::keep_rows(const vector<string> &keep_names)
 			missing.push_back(n);
 	if (missing.size() > 0)
 		throw_ensemble_error("Ensemble::keep_rows() error: the following real names not found: ", missing);
+	//get_eigen() takes an empty row list as "all rows", so an empty keep list has to be
+	//handled here or the matrix keeps every row while the names are cleared
+	if (keep_names.size() == 0)
+	{
+		reals.resize(0, reals.cols());
+		real_names.clear();
+		return;
+	}
 	reals = get_eigen(keep_names, vector<string>());
 	real_names = keep_names;
 }
@@ -962,7 +989,7 @@ void Ensemble::keep_rows(const vector<string> &keep_names)
  *
  * @return Description.
  */
-Eigen::MatrixXd Ensemble::get_eigen(vector<string> row_names, vector<string> col_names, bool update_vmap)
+Eigen::MatrixXd Ensemble::get_eigen(const vector<string>& row_names, const vector<string>& col_names, bool update_vmap)
 {
 	//get a dense eigen matrix from reals by row and col names
 	vector<string> missing_rows,missing_cols;
@@ -993,21 +1020,52 @@ Eigen::MatrixXd Ensemble::get_eigen(vector<string> row_names, vector<string> col
 	}
 	if (col_names.size() > 0)
 	{
-		//map<string, int> var_map;
-		//for (int i = 0; i < var_names.size(); i++)
-		//	var_map[var_names[i]] = i;
-		if (update_vmap)
-			update_var_map();
-
-		//set<string> var_set(var_names.begin(), var_names.end());
-		map<string,int>::iterator end = var_map.end();
-		for (auto& name : col_names)
+		//when only a few columns are wanted from a lot of names (like the weighted obs out of
+		//millions of obs) and the name lookup hasn't been built, scan the names once against
+		//a small lookup of the wanted columns instead of building the big one.
+		//update_vmap is kept for callers but doesn't change anything now.
+		if ((!var_names.has_lookup()) && (col_names.size() * 4 < var_names.size()))
 		{
-			auto it = var_map.find(name);
-			if (it == end)
-				missing.push_back(name);
-			else
-				col_idxs.push_back(it->second);
+			std::unordered_map<std::string_view, int> want;
+			want.reserve(col_names.size());
+			for (int j = 0; j < col_names.size(); j++)
+				want.emplace(std::string_view(col_names[j]), j);
+			vector<int> found(col_names.size(), -1);
+			int ivar = 0;
+			for (auto& name : var_names)
+			{
+				auto it = want.find(std::string_view(name));
+				//first one wins if a name is in there twice
+				if ((it != want.end()) && (found[it->second] < 0))
+					found[it->second] = ivar;
+				ivar++;
+			}
+			for (int j = 0; j < col_names.size(); j++)
+			{
+				int icol = found[j];
+				//a name asked for twice only went in the small lookup once
+				if (icol < 0)
+				{
+					auto it = want.find(std::string_view(col_names[j]));
+					if (it != want.end())
+						icol = found[it->second];
+				}
+				if (icol < 0)
+					missing.push_back(col_names[j]);
+				else
+					col_idxs.push_back(icol);
+			}
+		}
+		else
+		{
+			for (auto& name : col_names)
+			{
+				int icol = var_names.find(name);
+				if (icol < 0)
+					missing.push_back(name);
+				else
+					col_idxs.push_back(icol);
+			}
 		}
 		if (missing.size() > 0)
 			throw_ensemble_error("Ensemble.get_eigen() error: the following variable names were not found:", missing);
@@ -1220,10 +1278,10 @@ Eigen::VectorXd Ensemble::get_real_vector(int ireal)
  */
 Eigen::VectorXd Ensemble::get_var_vector(const string& var_name)
 {
-	update_var_map();
-	if (var_map.find(var_name) == var_map.end())
+	int icol = var_names.find(var_name);
+	if (icol < 0)
 		throw_ensemble_error("Ensemble::get_var_vector(): var_name not found: " + var_name);
-	return reals.col(var_map[var_name]);
+	return reals.col(icol);
 
 }
 
@@ -1305,16 +1363,69 @@ void Ensemble::update_real_ip(const string & rname, Eigen::VectorXd & real)
  */
 void Ensemble::update_var_map()
 {
-	var_map.clear();
-	
-	//for (int i = 0; i < var_names.size(); i++)
-	int i = 0;
-	for (auto& name : var_names)
+	//the lookup lives with the (shared) names and always matches them, so this just makes
+	//sure it has been built
+	var_names.build_lookup();
+}
+
+vector<string>& SharedNames::mut()
+{
+	if (p.use_count() > 1)
+		p = std::make_shared<Data>(p->names);
+	else
+		p->lookup.reset();
+	return p->names;
+}
+
+const std::unordered_map<std::string_view, int>& SharedNames::get_lookup() const
+{
+	std::lock_guard<std::mutex> g(p->lookup_lock);
+	if (!p->lookup)
 	{
-		//var_map[var_names[i]] = i;
-		var_map.insert(make_pair(name, i));
+		auto lu = std::make_unique<std::unordered_map<std::string_view, int>>();
+		lu->reserve(p->names.size());
+		int i = 0;
+		for (auto& name : p->names)
+		{
+			//first one wins if a name is in there twice, same as the old map insert()
+			lu->emplace(std::string_view(name), i);
+			i++;
+		}
+		p->lookup = std::move(lu);
+	}
+	return *p->lookup;
+}
+
+bool SharedNames::has_lookup() const
+{
+	std::lock_guard<std::mutex> g(p->lookup_lock);
+	return p->lookup != nullptr;
+}
+
+void SharedNames::build_lookup() const
+{
+	get_lookup();
+}
+
+int SharedNames::find(const string& name) const
+{
+	const auto& lu = get_lookup();
+	auto it = lu.find(std::string_view(name));
+	if (it == lu.end())
+		return -1;
+	return it->second;
+}
+
+map<string, int> SharedNames::to_map() const
+{
+	map<string, int> m;
+	int i = 0;
+	for (auto& name : p->names)
+	{
+		m.insert(make_pair(name, i));
 		i++;
 	}
+	return m;
 }
 
 /**
@@ -1487,6 +1598,28 @@ pair<map<string,int>, map<string, int>> Ensemble::prepare_csv(const vector<strin
 		}
 	}
 
+	//a realization name used twice collapses to one entry below, so the matrix would be
+	//sized for fewer realizations than the csv holds and the reader would write past its end
+	{
+		vector<string> rnames;
+		if (csv_by_reals)
+			rnames = index_tokens;
+		else if (header_tokens.size() > 1)
+			rnames = vector<string>(header_tokens.begin() + 1, header_tokens.end());
+		set<string> seen, dups;
+		for (auto& rn : rnames)
+			if (!seen.insert(rn).second)
+				dups.insert(rn);
+		if (dups.size() > 0)
+		{
+			stringstream dss;
+			dss << dups.size() << " realization name(s) used more than once in the csv file:";
+			for (auto& d : dups)
+				dss << " " << d;
+			throw_ensemble_error(dss.str());
+		}
+	}
+
 	vector<string> header_names;
 	map<string, int> header_info,index_info;
 	hset.clear();
@@ -1646,10 +1779,19 @@ void Ensemble::append_other_rows(Ensemble &other, bool reset_org_real_names)
 	}
 	reals.conservativeResize(new_real_names.size(), var_names.size());
 
+	//the other ensemble can have the same columns in another order, so they are matched by name
+	vector<string> this_var_names = get_var_names();
+	bool same_order = (other.get_var_names() == this_var_names);
+	Eigen::MatrixXd other_reals;
+	if (!same_order)
+		other_reals = other.get_eigen(vector<string>(), this_var_names);
 	int iother = 0;
 	for (int i = real_names.size(); i < new_real_names.size(); i++)
 	{
-		reals.row(i) = other.get_real_vector(iother);
+		if (same_order)
+			reals.row(i) = other.get_real_vector(iother);
+		else
+			reals.row(i) = other_reals.row(iother);
 		iother++;
 	}
 	real_names = new_real_names;
@@ -1823,45 +1965,34 @@ void Ensemble::to_dense(string file_name)
     fout.write((char*)&n, sizeof(n));
     fout.write((char*)&n, sizeof(n));
 
-    //save var names
-    int mx = 0;
-    for (vector<string>::const_iterator b = vnames.begin(), e = vnames.end();
-         b != e; ++b)
+    //save var names - all the lengths in one write, then all the chars in one write
+    vector<int> name_lens(n_var);
+    string all_names;
+    for (int j = 0; j < n_var; ++j)
     {
-        string name = pest_utils::lower_cp(*b);
-        tmp = name.size();
-        fout.write((char*)&tmp, sizeof(tmp));
-        mx = max(tmp, mx);
+        string name = pest_utils::lower_cp(vnames[j]);
+        name_lens[j] = name.size();
+        all_names += name;
     }
-    for (vector<string>::const_iterator b = vnames.begin(), e = vnames.end();
-         b != e; ++b)
-    {
-        string name = pest_utils::lower_cp(*b);
-        char* par_name = new char[name.size()];
-        pest_utils::string_to_fortran_char(name, par_name, name.size());
-        fout.write(par_name, name.size());
-        delete[] par_name;
-    }
+    fout.write((char*)name_lens.data(), sizeof(int) * n_var);
+    fout.write(all_names.data(), all_names.size());
 
-    //write matrix
-    n = 0;
-    double data;
-    Eigen::VectorXd t;
-    double fvalue;
-    for (int irow = 0; irow < n_real; ++irow)
+    //write matrix - reals is stored by column, so copy a block of reals into row
+    //order so each real's values are contiguous and go out in one write.
+    //(1000 reals x 1e6 obs: 14.7 s writing value by value, ~8 s this way)
+    int block_size = 64;
+    Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor> blk;
+    for (int r0 = 0; r0 < n_real; r0 += block_size)
     {
-        t = reals.row(irow);
-        string name = real_names[irow];
-        tmp = name.size();
-        char* real_name = new char[tmp];
-        fout.write((char*)&tmp, sizeof(tmp));
-        pest_utils::string_to_fortran_char(name, real_name, tmp);
-        fout.write(real_name, tmp);
-        delete[] real_name;
-        for (int jcol = 0; jcol < var_names.size(); ++jcol)
+        int nb = min(block_size, n_real - r0);
+        blk = reals.middleRows(r0, nb);
+        for (int i = 0; i < nb; ++i)
         {
-            data = t[jcol];
-            fout.write((char*)&(data), sizeof(data));
+            const string& name = real_names[r0 + i];
+            tmp = name.size();
+            fout.write((char*)&tmp, sizeof(tmp));
+            fout.write(name.data(), tmp);
+            fout.write((const char*)blk.row(i).data(), sizeof(double) * n_var);
         }
     }
     fout.close();
@@ -1961,7 +2092,7 @@ map<string, int> Ensemble::from_binary(string file_name, vector<string> &names, 
 	var_names.clear();
 	real_names.clear();
 	reals.resize(0, 0);
-	bool is_new_format = pest_utils::read_binary(file_name, real_names, var_names, reals);
+	bool is_new_format = pest_utils::read_binary(file_name, real_names, var_names.mut(), reals);
 	if ((!is_new_format) && (transposed))
 	{
 		vector<string> temp = real_names;
@@ -2015,8 +2146,8 @@ map<string,int> Ensemble::from_binary_old(string file_name, vector<string> &name
 	{
 		char col_name[200];
 		char row_name[200];
-		n_col = n_col;
-		n_row = n_row;
+		// there were two self-assignments here, n_col = n_col and n_row = n_row. they did
+		// nothing at all - both values are already what was read from the file just above
 		in.read((char*)&n_nonzero, sizeof(n_nonzero));
 
 		// record current position in file
@@ -2026,7 +2157,7 @@ map<string,int> Ensemble::from_binary_old(string file_name, vector<string> &name
 		in.seekg(n_nonzero*(sizeof(double) + sizeof(int) + sizeof(int)), ios_base::cur);
 
 		//read col names
-		vector<string>* col_names = &var_names;
+		vector<string>* col_names = &var_names.mut();
 		vector<string>* row_names = &real_names;
 		
 
@@ -2099,12 +2230,12 @@ map<string,int> Ensemble::from_binary_old(string file_name, vector<string> &name
 		in.seekg(n_nonzero*(sizeof(double) + sizeof(int)), ios_base::cur);
 
 		//read col names
-		vector<string>* col_names = &var_names;
+		vector<string>* col_names = &var_names.mut();
 		vector<string>* row_names = &real_names;
 		if (transposed)
 		{
 			col_names = &real_names;
-			row_names = &var_names;
+			row_names = &var_names.mut();
 		}
 
 		for (int i_rec = 0; i_rec < n_col; ++i_rec)
@@ -2286,8 +2417,15 @@ void Ensemble::read_csv_by_vars(int num_reals, ifstream &csv, map<string, int> &
 			ss << "error converting token '" << tokens[0] << "' to <string> var_name on line " << lcount << ": " << line << endl << e.what();
 			throw runtime_error(ss.str());
 		}
-		//real_names.push_back(real_id);
-		var_idx = var_map[var_name];
+		//a row for a name not in the ensemble is skipped (as extra columns are when the csv
+		//is by reals).  var_map[] would have handed back column 0 and overwritten it
+		auto vit = var_map.find(var_name);
+		if (vit == var_map.end())
+		{
+			lcount++;
+			continue;
+		}
+		var_idx = vit->second;
 		for (auto &hi : header_info)
 		{
 			try
@@ -2372,7 +2510,7 @@ ParameterEnsemble::ParameterEnsemble(Pest* _pest_scenario_ptr):
 void ParameterEnsemble::draw_uniform(int num_reals, vector<string> par_names, PerformanceLog* plog, int level, ofstream& frec)
 {
 	var_names = par_names;
-	ParamTransformSeq ptrans = pest_scenario_ptr->get_base_par_tran_seq();
+	const ParamTransformSeq& ptrans = pest_scenario_ptr->get_base_par_tran_seq();
 	Parameters lb = pest_scenario_ptr->get_ctl_parameter_info().get_low_bnd(par_names);
 	Parameters ub = pest_scenario_ptr->get_ctl_parameter_info().get_up_bnd(par_names);
 	ptrans.ctl2numeric_ip(lb);
@@ -2574,11 +2712,39 @@ ParameterEnsemble ParameterEnsemble::zeros_like(int nrows)
 
 }
 
-map<int,int> ParameterEnsemble::add_runs(RunManagerAbstract *run_mgr_ptr,const vector<int> &real_idxs,
+bool ParameterEnsemble::per_par_transforms()
+{
+	TranTied* tied_ptr = par_transform.get_tied_ptr();
+	if ((tied_ptr != nullptr) && (tied_ptr->get_items().size() > 0))
+		return false;
+	const TranLog10* log_ptr = par_transform.get_log10_ptr();
+	const TranScale* scale_ptr = par_transform.get_scale_ptr();
+	const TranOffset* offset_ptr = par_transform.get_offset_ptr();
+	const TranFixed* fixed_ptr = par_transform.get_fixed_ptr();
+	//anything in the sequences beyond these five and the shortcut doesnt hold
+	size_t n_known = (log_ptr ? 1 : 0) + (scale_ptr ? 1 : 0) + (offset_ptr ? 1 : 0) + (fixed_ptr ? 1 : 0) + (tied_ptr ? 1 : 0);
+	vector<Transformation*> c2m = par_transform.get_ctl2model_tranformations();
+	size_t n_tran = c2m.size() + par_transform.get_ctl2active_ctl_tranformations().size() +
+		par_transform.get_active_ctl2numeric_tranformations().size();
+	if (n_tran != n_known)
+		return false;
+	//the shortcut applies scale then offset going to model space
+	if ((scale_ptr != nullptr) && (offset_ptr != nullptr))
+	{
+		auto is = find(c2m.begin(), c2m.end(), (Transformation*)scale_ptr);
+		auto io = find(c2m.begin(), c2m.end(), (Transformation*)offset_ptr);
+		if (is > io)
+			return false;
+	}
+	return true;
+}
+
+map<string,int> ParameterEnsemble::add_runs(RunManagerAbstract *run_mgr_ptr,const vector<int> &real_idxs,
                                          int da_cycle, string additional_tag)
 {
-	//add runs to the run manager using int indices
-	map<int,int> real_run_ids;
+	//add runs to the run manager, keyed by realization name so the caller can change
+	//ensemble membership before processing
+	map<string,int> real_run_ids;
 
 	//get the pars and transform to be in sync with ensemble trans status
 	Parameters pars = pest_scenario_ptr->get_ctl_parameters();
@@ -2621,7 +2787,118 @@ map<int,int> ParameterEnsemble::add_runs(RunManagerAbstract *run_mgr_ptr,const v
 	    info_txt = info_txt + " " + additional_tag;
     }
 	string rname,rinfo_txt;
-	//for (auto &rname : run_real_names)
+
+	//fast path: with only per-parameter transformations, each run's model-space vector is a
+	//base vector (every par not in the ensemble, already in model space) with the ensemble
+	//columns dropped in after their own log/scale/offset. this skips copying and transforming
+	//a name-keyed map of every parameter for every run, which is most of the queueing cost
+	//when there are lots of pars. the ops and their order match the map path exactly.
+	const TranFixed* fixed_ptr = par_transform.get_fixed_ptr();
+	bool fast = per_par_transforms();
+	if (fast && (fixed_ptr != nullptr))
+	{
+		//an ensemble column that is also a fixed par gets overwritten by the fixed value in
+		//the map path - rare enough to just use that path
+		for (auto& vname : var_names)
+			if (fixed_ptr->get_value(vname).first)
+			{
+				fast = false;
+				break;
+			}
+	}
+	if (fast)
+	{
+		const vector<string>& run_par_names = run_mgr_ptr->get_par_name_vec();
+		unordered_map<string, int> run_par_idx;
+		run_par_idx.reserve(run_par_names.size());
+		for (int k = 0; k < run_par_names.size(); k++)
+			run_par_idx[run_par_names[k]] = k;
+		Parameters base_pars = pars;
+		if (tstat == ParameterEnsemble::transStatus::CTL)
+			par_transform.active_ctl2model_ip(base_pars);
+		else if (tstat == ParameterEnsemble::transStatus::NUM)
+			par_transform.numeric2model_ip(base_pars);
+		vector<double> base_vec = base_pars.get_data_vec(run_par_names);
+
+		const TranLog10* log_ptr = par_transform.get_log10_ptr();
+		const TranScale* scale_ptr = par_transform.get_scale_ptr();
+		const TranOffset* offset_ptr = par_transform.get_offset_ptr();
+		int nvar = var_names.size();
+		vector<int> var_run_idx(nvar, -1);
+		vector<char> var_log(nvar, 0), var_has_scale(nvar, 0), var_has_offset(nvar, 0);
+		vector<double> var_scale(nvar, 1.0), var_offset(nvar, 0.0);
+		pair<bool, double> tv;
+		for (int j = 0; j < nvar; j++)
+		{
+			auto it = run_par_idx.find(var_names[j]);
+			if (it != run_par_idx.end())
+				var_run_idx[j] = it->second;
+			if (tstat == ParameterEnsemble::transStatus::MODEL)
+				continue;
+			if ((tstat == ParameterEnsemble::transStatus::NUM) && (log_ptr != nullptr) &&
+				(log_ptr->get_items().find(var_names[j]) != log_ptr->get_items().end()))
+				var_log[j] = 1;
+			if (scale_ptr != nullptr)
+			{
+				tv = scale_ptr->get_value(var_names[j]);
+				var_has_scale[j] = tv.first;
+				var_scale[j] = tv.second;
+			}
+			if (offset_ptr != nullptr)
+			{
+				tv = offset_ptr->get_value(var_names[j]);
+				var_has_offset[j] = tv.first;
+				var_offset[j] = tv.second;
+			}
+		}
+
+		vector<double> run_vec;
+		double v;
+		int k;
+		for (int i = 0; i < run_real_names.size(); i++)
+		{
+			rname = run_real_names[i];
+			idx = rmap[rname];
+			run_vec = base_vec;
+			for (int j = 0; j < nvar; j++)
+			{
+				k = var_run_idx[j];
+				if (k < 0)
+					continue;
+				v = reals(idx, j);
+				if (var_log[j])
+					v = pow(10.0, v);
+				if (var_has_scale[j])
+					v *= var_scale[j];
+				if (var_has_offset[j])
+					v += var_offset[j];
+				run_vec[k] = v;
+			}
+			//per-realization fixed values are already in model space, same as replace_fixed(...,true)
+			for (auto& r : pfinfo.get_real_fixed_values(rname))
+			{
+				auto it = run_par_idx.find(r.first);
+				if (it != run_par_idx.end())
+					run_vec[it->second] = r.second;
+			}
+			nn.clear();
+			for (k = 0; k < run_vec.size(); k++)
+				if ((!isnormal(run_vec[k])) && (run_vec[k] != 0.0))
+					nn.push_back(run_par_names[k]);
+			if (nn.size() > 0)
+			{
+				stringstream ss;
+				ss << "ParameterEnsemble:: add_runs() error: denormal values for realization " << rname << " : ";
+				for (auto n : nn)
+					ss << n << ",";
+				throw_ensemble_error(ss.str());
+			}
+			run_id = run_mgr_ptr->add_run(run_vec, info_txt + "  realization:" + rname);
+			real_run_ids[rname] = run_id;
+		}
+	}
+	//the general path, through a map of every parameter
+	else
 	for (int i=0;i<run_real_names.size();i++)
 	{
 	    rname = run_real_names[i];
@@ -2645,8 +2922,28 @@ map<int,int> ParameterEnsemble::add_runs(RunManagerAbstract *run_mgr_ptr,const v
             throw_ensemble_error(ss.str());
         }
 		run_id = run_mgr_ptr->add_run(pars_real,info_txt+"  realization:"+rname);
-		real_run_ids[idx]  = run_id;
+		real_run_ids[rname]  = run_id;
 	}
+
+	// Tell the run manager which of these runs mid-run screening may not abandon.
+	//
+	// 'base' is the control file's own parameter values rather than a draw, and every drop
+	// path spares it - EnsembleMethod::drop_bad_reals(), MOEA and SeqQuadProgram all say so
+	// explicitly. Screening is only allowed to be an EARLY version of a decision the tool
+	// would have made anyway, so it has to honour the same exception; abandoning base's run
+	// removes a realization no process would have removed, which shifts the mean phi and can
+	// flip an iteration from accepting its upgrade to rejecting it.
+	//
+	// Registered HERE, rather than in the three tools' screener callbacks, because this is the
+	// only point that knows both the realization names and the run ids just issued for them -
+	// and the only one every tool goes through. mou and sqp do not use queue_ensemble_util(),
+	// so anything written there would have silently covered ies alone.
+	// Accumulates: a single batch may be queued from several ensembles, each with its own
+	// 'base' run, and all of them need the exemption. reinitialize() clears it per batch.
+	map<string, int>::const_iterator bit = real_run_ids.find(BASE_REAL_NAME);
+	if (bit != real_run_ids.end())
+		run_mgr_ptr->add_screen_exempt_run(bit->second);
+
 	return real_run_ids;
 }
 
@@ -2872,9 +3169,68 @@ void ParameterEnsemble::prep_par_ensemble_after_read(map<string, int>& header_in
 		drop_cols(tied_names);
 	}
 
+	//...and the adjustable ones the file did not carry either. Done after the tied columns are
+	//dropped so the count reported is the count that survives into the run.
+	fill_missing_from_ctl(header_info, fixed_names);
+
 	tstat = transStatus::CTL;
 	org_real_names = real_names;
 	update_var_map();
+}
+
+/**
+ * @brief Give ADJUSTABLE parameters absent from a user-supplied ensemble their control-file value.
+ *
+ * fill_fixed() above does this for fixed parameters and has for a long time. Adjustable ones
+ * got nothing, and "nothing" is not neutral here: ParameterEnsemble::from_csv() sets var_names
+ * to EVERY control-file parameter and read_csv_by_reals() then does
+ *
+ *     reals.resize(num_reals, var_names.size());
+ *     reals.setZero();
+ *
+ * so a parameter the csv did not mention is not absent - it is present, and it is ZERO. The
+ * caller is warned that the column is missing (or refused outright, when forgive is false) but
+ * the value it silently acquired was never the control value. Zero is a perfectly plausible
+ * number, so nothing downstream could tell; the model simply ran with it. On a LOG parameter it
+ * is not even plausible - it is out of bounds, and becomes NaN when transformed.
+ *
+ * This is a no-op on the binary path, where var_names comes from the file itself, so a missing
+ * parameter really is an absent column and the tools fill it from the control file already.
+ *
+ * @param header_info The columns the file actually supplied.
+ * @param fixed_names Already handled by fill_fixed(); skipped so the two do not double-count.
+ */
+void ParameterEnsemble::fill_missing_from_ctl(const map<string, int> &header_info, vector<string>& fixed_names)
+{
+	unordered_set<string> already(fixed_names.begin(), fixed_names.end());
+	map<string, int> var_map;
+	for (int i = 0; i < var_names.size(); i++)
+		var_map[var_names[i]] = i;
+
+	Parameters pars = pest_scenario_ptr->get_ctl_parameters();
+	vector<string> filled;
+	for (auto& name : var_names)
+	{
+		if (header_info.find(name) != header_info.end())
+			continue;                       // the file supplied it
+		if (already.find(name) != already.end())
+			continue;                       // fill_fixed() has it
+		if (pars.find(name) == pars.end())
+			continue;                       // not a control-file parameter; leave it alone
+		Eigen::VectorXd vec(reals.rows());
+		vec.setOnes();
+		reals.col(var_map[name]) = (pars.get_rec(name) * vec);
+		filled.push_back(name);
+	}
+	if (filled.size() > 0)
+	{
+		//named rather than counted: which parameter reverted to its control value decides
+		//whether the ensemble still means what the caller thought it meant
+		cout << "filled " << filled.size() << " adjustable par(s) not listed in user-supplied "
+			 << "par ensemble with `parval1` values from control file:" << endl;
+		for (auto& name : filled)
+			cout << "  " << name << endl;
+	}
 }
 
 /**
@@ -2945,8 +3301,15 @@ void ParameterEnsemble::save_fixed(vector<string>& fixed_names)
 	// add the "base" if its not in the real names already
 	if (find(real_names.begin(), real_names.end(), BASE_REAL_NAME) == real_names.end())
 	{
-		Parameters pars = pest_scenario_ptr->get_ctl_parameters();
+		const Parameters& pars = pest_scenario_ptr->get_ctl_parameters();
 		v = pars.get_data_eigen_vec(fixed_names);
+		// held in model values (scale and offset on), like every other realization above
+		const ParameterInfo* pinfo = &pest_scenario_ptr->get_ctl_parameter_info();
+		for (int i = 0; i < fixed_names.size(); i++)
+		{
+			const ParameterRec* prec = pinfo->get_parameter_rec_ptr(fixed_names[i]);
+			v[i] = v[i] * prec->scale + prec->offset;
+		}
 		pfinfo.add_realization(BASE_REAL_NAME, v, fixed_names);
 		/*for (auto fname : fixed_names)
 		{
@@ -2979,7 +3342,7 @@ map<string,double> ParameterEnsemble::enforce_change_limits_and_bounds(Performan
 	Eigen::VectorXd other_real;
 	double init_norm, shrunk_norm;
 	map<string, double> norm_map;
-	ParamTransformSeq bts = pest_scenario_ptr->get_base_par_tran_seq();
+	const ParamTransformSeq& bts = pest_scenario_ptr->get_base_par_tran_seq();
 	
 	for (int i = 0; i < reals.rows(); i++)
 	{
@@ -3005,8 +3368,14 @@ map<string,double> ParameterEnsemble::enforce_change_limits_and_bounds(Performan
 			norm_map[rname] = 1.0;
 	}
 	map<string, double> bounds_norm_map = enforce_bounds(plog, false);
+	//the bounds map only has the realizations that were shrunk to a bound.  a lookup with []
+	//makes a 0 for every other name, which put a ratio of 0 on everything
 	for (auto& n : norm_map)
-		n.second = min(n.second, bounds_norm_map[n.first]);
+	{
+		auto b_it = bounds_norm_map.find(n.first);
+		if (b_it != bounds_norm_map.end())
+			n.second = min(n.second, b_it->second);
+	}
 	return norm_map;
 }
 
@@ -3030,7 +3399,7 @@ map<string,double> ParameterEnsemble::enforce_bounds(PerformanceLog* plog, bool 
 	double init_norm, shrunk_norm;
 	Parameters base = pest_scenario_ptr->get_ctl_parameters();
 	Eigen::VectorXd base_vec = base.get_data_eigen_vec(var_names);
-	ParamTransformSeq bts = pest_scenario_ptr->get_base_par_tran_seq();
+	const ParamTransformSeq& bts = pest_scenario_ptr->get_base_par_tran_seq();
 	
 	//fancy vector shrinking style enforcement
 	if (shrink)
@@ -3210,7 +3579,9 @@ void ParameterEnsemble::replace_col_vals_and_fixed(const vector<string>& other_v
 
 		vector<string> fixed_names(found.begin(),found.end());
 
-		pfinfo.set_fixed_names(fixed_names);
+		// add these to the fixed pars already held - set_fixed_names would clear the
+		// per-realization values of every other fixed par
+		pfinfo.add_fixed_names(fixed_names);
 		pfinfo.update_realizations(other_var_names, real_names, mat);
 
 		//update the other_varmap and the other mat
@@ -3339,7 +3710,9 @@ void ParameterEnsemble::to_binary_unordered(string file_name)
 			p = pair<string, string>(real_names[irow], fname);
 			if (pfinfo.get_fixed_value(fname,real_names[irow],fvalue))
 			{
-				data = fvalue;
+				//the stored values of fixed pars have scale and offset applied, the file holds
+				//control file values (as the ordered writers save them)
+				data = (fvalue - pi.get_parameter_rec_ptr(fname)->offset) / pi.get_parameter_rec_ptr(fname)->scale;
 				
 			}
 			else
@@ -3357,7 +3730,7 @@ void ParameterEnsemble::to_binary_unordered(string file_name)
 		for (auto& tname : t_names)
 		{
 			n = irow + 1 + (jcol * n_real);
-			data = t[var_map[tied_items.at(tname).first]] * tied_items.at(tname).second;
+			data = t[var_names.find(tied_items.at(tname).first)] * tied_items.at(tname).second;
 			n = irow;
 			fout.write((char*)&(n), sizeof(n));
 			n = jcol;
@@ -3596,7 +3969,87 @@ void ParameterEnsemble::to_dense_ordered(string file_name)
 		par_transform.ctl2model_ip(org_pars);
 	else if (tstat == transStatus::NUM)
 		par_transform.ctl2numeric_ip(org_pars);
-	
+
+	//fast path: with only per-parameter transformations, each row is a base vector (every par
+	//not in the ensemble, in ctl space) with the ensemble columns dropped in after undoing their
+	//own log. same ops and order as the map path below, without copying and transforming a
+	//name-keyed map of every parameter for every row.
+	bool fast = (tstat != transStatus::MODEL) && per_par_transforms();
+	const TranFixed* fixed_ptr = par_transform.get_fixed_ptr();
+	if (fast && (fixed_ptr != nullptr))
+	{
+		for (auto& vname : var_names)
+			if (fixed_ptr->get_value(vname).first)
+			{
+				fast = false;
+				break;
+			}
+	}
+	if (fast)
+	{
+		Parameters base_pars = org_pars;
+		if (tstat == transStatus::NUM)
+			par_transform.numeric2ctl_ip(base_pars);
+		vector<double> base_vec(n_var);
+		unordered_map<string, int> vidx;
+		vidx.reserve(n_var);
+		for (int jcol = 0; jcol < n_var; ++jcol)
+		{
+			base_vec[jcol] = base_pars[vnames[jcol]];
+			vidx[vnames[jcol]] = jcol;
+		}
+		const TranLog10* log_ptr = par_transform.get_log10_ptr();
+		int nvar = var_names.size();
+		vector<int> var_col(nvar, -1);
+		vector<char> var_log(nvar, 0);
+		for (int j = 0; j < nvar; j++)
+		{
+			auto it = vidx.find(var_names[j]);
+			if (it != vidx.end())
+				var_col[j] = it->second;
+			if ((tstat == transStatus::NUM) && (log_ptr != nullptr) &&
+				(log_ptr->get_items().find(var_names[j]) != log_ptr->get_items().end()))
+				var_log[j] = 1;
+		}
+		ParameterInfo* pinfo = pest_scenario_ptr->get_ctl_parameter_info_ptr_4_mod();
+		vector<double> row;
+		double v;
+		for (int irow = 0; irow < n_real; ++irow)
+		{
+			row = base_vec;
+			for (int j = 0; j < nvar; j++)
+			{
+				if (var_col[j] < 0)
+					continue;
+				v = reals(irow, j);
+				if (var_log[j])
+					v = pow(10.0, v);
+				row[var_col[j]] = v;
+			}
+			//same as replace_fixed(): per-realization fixed values back to ctl space
+			for (auto& r : pfinfo.get_real_fixed_values(real_names[irow]))
+			{
+				auto it = vidx.find(r.first);
+				if (it == vidx.end())
+					continue;
+				v = r.second;
+				v -= pinfo->get_parameter_rec_ptr(r.first)->offset;
+				v /= pinfo->get_parameter_rec_ptr(r.first)->scale;
+				row[it->second] = v;
+			}
+			string name = real_names[irow];
+			tmp = name.size();
+			char* real_name = new char[tmp];
+			fout.write((char*)&tmp, sizeof(tmp));
+			pest_utils::string_to_fortran_char(name, real_name, tmp);
+			fout.write(real_name, tmp);
+			delete[] real_name;
+			fout.write((char*)row.data(), sizeof(double) * n_var);
+		}
+		fout.close();
+		return;
+	}
+
 	for (int irow = 0; irow < n_real; ++irow)
 	{
 		Parameters pars = org_pars;
@@ -3742,7 +4195,9 @@ void ParameterEnsemble::to_dense_unordered(string file_name)
 
 			if (pfinfo.get_fixed_value(fname,real_names[irow],fvalue))
 			{
-				data = fvalue;
+				//the stored values of fixed pars have scale and offset applied, the file holds
+				//control file values (as the ordered writers save them)
+				data = (fvalue - pi.get_parameter_rec_ptr(fname)->offset) / pi.get_parameter_rec_ptr(fname)->scale;
 				
 			}
 			else
@@ -3755,7 +4210,7 @@ void ParameterEnsemble::to_dense_unordered(string file_name)
 
 		for (auto& tname : t_names)
 		{
-			data = t[var_map[tied_items.at(tname).first]] * tied_items.at(tname).second;
+			data = t[var_names.find(tied_items.at(tname).first)] * tied_items.at(tname).second;
 			fout.write((char*)&(data), sizeof(data));
 			jcol++;
 		}
@@ -3868,23 +4323,30 @@ void ParameterEnsemble::to_csv_by_vars(ofstream &csv, bool write_header)
  * @param csv Description.
  * @param write_header Description.
  */
-void ParameterEnsemble::to_csv_by_reals(ofstream &csv, bool write_header)
+/**
+ * @brief Assemble the complete CTL-space values, fixed and tied parameters included.
+ *
+ * This is the single assembly path: to_csv_by_reals() writes what this produces, so the
+ * DataFrame a caller gets and the csv on disk cannot disagree.
+ *
+ * Per realization: start from the control-file parameters, push them into the ensemble's
+ * current transform space so the adjustable values line up, overlay this realization's
+ * values, back-transform to CTL, then substitute the per-realization fixed values.
+ */
+ParameterSnapshot ParameterEnsemble::get_ctl_snapshot()
 {
-	vector<string> names = pest_scenario_ptr->get_ctl_ordered_par_names();
-	if (write_header)
-	{
-		csv << "real_name";
-		for (auto& vname : names)
-			csv << ',' << pest_utils::lower_cp(vname);
-		csv << endl;
-	}
+	ParameterSnapshot snap;
+	if (pest_scenario_ptr == nullptr)
+		throw_ensemble_error("ParameterEnsemble::get_ctl_snapshot(): no pest scenario set");
+	snap.col_names = pest_scenario_ptr->get_ctl_ordered_par_names();
 
-	//for (int ireal = 0; ireal < reals.rows(); ireal++)
+	// this is a public entry point now, so don't assume the transform seq is populated -
+	// a null tied pointer means an ensemble that was never tied to a real control file
 	bool has_tied = false;
-	if (par_transform.get_tied_ptr()->get_items().size() > 0)
-	    has_tied = true;
+	TranTied* tied_ptr = par_transform.get_tied_ptr();
+	if ((tied_ptr != nullptr) && (tied_ptr->get_items().size() > 0))
+		has_tied = true;
 
-	int ireal = 0;
 	map<string, int> real_map;
 	for (int i = 0; i < real_names.size(); i++)
 		real_map[real_names[i]] = i;
@@ -3892,10 +4354,27 @@ void ParameterEnsemble::to_csv_by_reals(ofstream &csv, bool write_header)
 	vector<string> rnames = org_real_names;
 	if (rnames.size() == 0)
 		rnames = real_names;
+
+	// the emitted order follows org_real_names, restricted to realizations still present
+	vector<string> ordered;
+	set<string> emitted;
 	for (auto rname : rnames)
+		if (real_map.find(rname) != end)
+		{
+			ordered.push_back(rname);
+			emitted.insert(rname);
+		}
+	// ...plus any live realization org_real_names has never heard of - mou renames every
+	// member each generation, so the survivors that were parents arent in there and were
+	// getting dropped, which left par_df() with fewer rows than obs_df()
+	for (auto rname : real_names)
+		if (emitted.find(rname) == emitted.end())
+			ordered.push_back(rname);
+
+	snap.values.resize(ordered.size(), snap.col_names.size());
+	int irow = 0;
+	for (auto rname : ordered)
 	{
-		if (real_map.find(rname) == end)
-			continue;
 		Parameters pars = pest_scenario_ptr->get_ctl_parameters();
 		if (tstat == transStatus::NUM)
 		{
@@ -3905,8 +4384,7 @@ void ParameterEnsemble::to_csv_by_reals(ofstream &csv, bool write_header)
 			par_transform.active_ctl2model_ip(pars);
 		}
 
-		ireal = real_map[rname];
-		csv << pest_utils::lower_cp(real_names[ireal]);
+		int ireal = real_map[rname];
 		pars.update_without_clear(var_names, reals.row(ireal));
 		if (tstat == transStatus::MODEL)
 			par_transform.model2ctl_ip(pars);
@@ -3914,14 +4392,153 @@ void ParameterEnsemble::to_csv_by_reals(ofstream &csv, bool write_header)
 			par_transform.numeric2ctl_ip(pars);
 		// here we need to check for tied parameters...
 		else if ((has_tied) && (tstat == transStatus::CTL))
-        {
-            par_transform.active_ctl2model_ip(pars);
-            par_transform.model2ctl_ip(pars);
-        }
-		replace_fixed(real_names[ireal],pars);
+		{
+			par_transform.active_ctl2model_ip(pars);
+			par_transform.model2ctl_ip(pars);
+		}
+		replace_fixed(real_names[ireal], pars);
 
-		for (auto &name : names)
-			csv << ',' << pars[name];
+		snap.row_names.push_back(real_names[ireal]);
+		for (int j = 0; j < snap.col_names.size(); j++)
+			snap.values(irow, j) = pars[snap.col_names[j]];
+		irow++;
+	}
+	return snap;
+}
+
+/**
+ * @brief Push CTL-space values back into the ensemble.
+ *
+ * The inverse of get_ctl_snapshot(): forward-transform each realization from CTL into
+ * whatever space this ensemble is currently in, keep the adjustable columns in `reals`, and
+ * put the fixed values back into the per-realization fixed store (in the offset/scale form
+ * save_fixed() uses). Tied parameters are skipped - they are derived from their parents when
+ * needed, so there is nothing to write.
+ *
+ * Everything is matched by name, so the snapshot may be in any row/column order.
+ */
+void ParameterEnsemble::set_from_ctl_snapshot(const ParameterSnapshot& snap)
+{
+	if (pest_scenario_ptr == nullptr)
+		throw_ensemble_error("ParameterEnsemble::set_from_ctl_snapshot(): no pest scenario set");
+	if (snap.values.rows() != (int)snap.row_names.size())
+		throw_ensemble_error("set_from_ctl_snapshot(): row count != row_names.size()");
+	if (snap.values.cols() != (int)snap.col_names.size())
+		throw_ensemble_error("set_from_ctl_snapshot(): col count != col_names.size()");
+
+	map<string, int> col_idx, row_idx;
+	for (int j = 0; j < snap.col_names.size(); j++)
+		col_idx[snap.col_names[j]] = j;
+	for (int i = 0; i < snap.row_names.size(); i++)
+		row_idx[snap.row_names[i]] = i;
+
+	vector<string> missing;
+	for (auto& rname : real_names)
+		if (row_idx.find(rname) == row_idx.end())
+			missing.push_back(rname);
+	if (missing.size() > 0)
+		throw_ensemble_error("set_from_ctl_snapshot(): snapshot is missing realizations", missing);
+
+	for (auto& vname : var_names)
+		if (col_idx.find(vname) == col_idx.end())
+			missing.push_back(vname);
+	vector<string> fixed_names = pfinfo.get_fixed_names();
+	for (auto& fname : fixed_names)
+		if (col_idx.find(fname) == col_idx.end())
+			missing.push_back(fname);
+	if (missing.size() > 0)
+		throw_ensemble_error("set_from_ctl_snapshot(): snapshot is missing parameters", missing);
+
+	// Only realizations the caller actually changed are written. Going CTL -> NUM is not
+	// bit-identical to the NUM values already stored (a log/exp round trip moves the last
+	// bit), and in an iterative solve that ULP-level nudge grows over iterations. Comparing
+	// against the current CTL values first makes "read a snapshot and write it back
+	// unmodified" a true no-op, and leaves untouched realizations exactly as they were.
+	ParameterSnapshot current = get_ctl_snapshot();
+	map<string, int> cur_row_idx, cur_col_idx;
+	for (int i = 0; i < current.row_names.size(); i++)
+		cur_row_idx[current.row_names[i]] = i;
+	for (int j = 0; j < current.col_names.size(); j++)
+		cur_col_idx[current.col_names[j]] = j;
+
+	vector<double> row_vals(snap.col_names.size());
+	for (int i = 0; i < real_names.size(); i++)
+	{
+		int si = row_idx[real_names[i]];
+
+		map<string, int>::iterator cur_it = cur_row_idx.find(real_names[i]);
+		if (cur_it != cur_row_idx.end())
+		{
+			bool unchanged = true;
+			for (int j = 0; j < snap.col_names.size(); j++)
+			{
+				map<string, int>::iterator cj = cur_col_idx.find(snap.col_names[j]);
+				if (cj == cur_col_idx.end())
+					continue;
+				if (snap.values(si, j) != current.values(cur_it->second, cj->second))
+				{
+					unchanged = false;
+					break;
+				}
+			}
+			if (unchanged)
+				continue;
+		}
+
+		for (int j = 0; j < snap.col_names.size(); j++)
+			row_vals[j] = snap.values(si, j);
+
+		// overlay the snapshot on a full control-file parameter set, then push it into
+		// whatever space this ensemble stores
+		Parameters pars = pest_scenario_ptr->get_ctl_parameters();
+		pars.update_without_clear(snap.col_names, row_vals);
+		if (tstat == transStatus::NUM)
+			par_transform.ctl2numeric_ip(pars);
+		else if (tstat == transStatus::MODEL)
+			par_transform.ctl2model_ip(pars);
+
+		for (int j = 0; j < var_names.size(); j++)
+			reals(i, j) = pars.get_rec(var_names[j]);
+
+		// fixed values are held with offset/scale applied - mirror save_fixed()
+		if (fixed_names.size() > 0)
+		{
+			map<string, double> fmap;
+			for (auto& fname : fixed_names)
+			{
+				double v = snap.values(si, col_idx[fname]);
+				double scale = pest_scenario_ptr->get_ctl_parameter_info_ptr_4_mod()->get_parameter_rec_ptr(fname)->scale;
+				double offset = pest_scenario_ptr->get_ctl_parameter_info_ptr_4_mod()->get_parameter_rec_ptr(fname)->offset;
+				fmap[fname] = (v * scale) + offset;
+			}
+			pfinfo.add_realization(real_names[i], fmap);
+		}
+	}
+	// the numbers were replaced wholesale, so any outstanding borrowed view is stale
+	view_guard.invalidate();
+}
+
+/**
+ * @brief To csv by reals.
+ *
+ * @param csv Description.
+ * @param write_header Description.
+ */
+void ParameterEnsemble::to_csv_by_reals(ofstream &csv, bool write_header)
+{
+	ParameterSnapshot snap = get_ctl_snapshot();
+	if (write_header)
+	{
+		csv << "real_name";
+		for (auto& vname : snap.col_names)
+			csv << ',' << pest_utils::lower_cp(vname);
+		csv << endl;
+	}
+	for (int i = 0; i < snap.row_names.size(); i++)
+	{
+		csv << pest_utils::lower_cp(snap.row_names[i]);
+		for (int j = 0; j < snap.col_names.size(); j++)
+			csv << ',' << snap.values(i, j);
 		csv << endl;
 	}
 }
@@ -3933,6 +4550,96 @@ void ParameterEnsemble::to_csv_by_reals(ofstream &csv, bool write_header)
  * @param pars Description.
  * @param to_model Description.
  */
+/**
+ * @brief Append rows from another ParameterEnsemble, INCLUDING their fixed-parameter values.
+ *
+ * Ensemble::append_other_rows() moves the matrix and the row names and nothing else - it lives
+ * on the base class and knows nothing of the per-realization side channel, which is a
+ * ParameterEnsemble member. Appending through it therefore drops whatever fixed values a
+ * realization carried, and the realization quietly reverts to control values everywhere it is
+ * later reported.
+ *
+ * That is what happened to mou's Pareto archive: the population files showed each member's
+ * paired uncertain parameters correctly while the archive - the file that IS the answer -
+ * showed the control value for every one of them.
+ */
+void ParameterEnsemble::append_rows_with_fixed(ParameterEnsemble& other, const vector<string>& rnames)
+{
+	Eigen::MatrixXd mat = other.get_eigen(rnames, vector<string>());
+	append_other_rows(rnames, mat);
+	carry_fixed_from(other, rnames);
+}
+
+
+/**
+ * @brief Copy the per-realization fixed values for @p rnames out of @p other.
+ *
+ * Split from append_rows_with_fixed() because an ensemble can acquire rows without appending:
+ * the matrix constructor builds one from an Eigen block and row names alone, which is how mou
+ * SEEDS its archive - and that path carried no side channel either.
+ */
+void ParameterEnsemble::carry_fixed_from(ParameterEnsemble& other, const vector<string>& rnames)
+{
+	FixedParInfo& src = other.get_fixed_info();
+	vector<string> src_names = src.get_fixed_names();
+	if (src_names.size() == 0)
+		return;
+	//union the names rather than substitute: set_fixed_names() clears the map, so replacing
+	//would discard whatever this ensemble already held for its existing rows
+	map<string, map<string, double>> keep = pfinfo.get_fixed_info_map();
+	vector<string> all_names = pfinfo.get_fixed_names();
+	set<string> have(all_names.begin(), all_names.end());
+	for (auto& n : src_names)
+		if (have.find(n) == have.end())
+			all_names.push_back(n);
+	pfinfo.set_fixed_names(all_names);
+	if (keep.size() > 0)
+		pfinfo.add_realizations(keep);
+	map<string, map<string, double>> add;
+	for (auto& pname : src_names)
+	{
+		map<string, double> per_real;
+		for (auto& rname : rnames)
+		{
+			double v;
+			if (src.get_fixed_value(pname, rname, v))
+				per_real[rname] = v;
+		}
+		if (per_real.size() > 0)
+			add[pname] = per_real;
+	}
+	if (add.size() > 0)
+		pfinfo.add_realizations(add);
+
+	//Every row must now have an entry. Setting the names changes the contract: with no names,
+	//get_real_fixed_values() short-circuits and returns nothing for anybody, which is why the
+	//archive never complained before. With names, it iterates them and THROWS on a realization
+	//it has never seen - and rows reach the archive by paths that carry no side channel at all.
+	//Fill those from the control file, in model space, the way the fixed-parameter draw does.
+	vector<string> now_names = pfinfo.get_fixed_names();
+	if (now_names.size() > 0)
+	{
+		Parameters ctl = pest_scenario_ptr->get_ctl_parameters();
+		ParameterInfo* pinfo = pest_scenario_ptr->get_ctl_parameter_info_ptr_4_mod();
+		for (auto& rname : real_names)
+		{
+			double v;
+			if (pfinfo.get_fixed_value(now_names[0], rname, v))
+				continue;
+			map<string, double> fill;
+			for (auto& pname : now_names)
+			{
+				double cv = ctl.get_rec(pname);
+				cv *= pinfo->get_parameter_rec_ptr(pname)->scale;
+				cv += pinfo->get_parameter_rec_ptr(pname)->offset;
+				fill[pname] = cv;
+			}
+			pfinfo.add_realization(rname, fill);
+		}
+	}
+}
+
+
 void ParameterEnsemble::replace_fixed(string real_name,Parameters &pars, bool to_model)
 {
 	
@@ -4133,43 +4840,8 @@ void ObservationEnsemble::draw(int num_reals, Covariance &cov, PerformanceLog *p
 
 	Ensemble::draw(num_reals, cov, obs, sorted_var_names, grouper, plog, level);
 
-	//apply any bounds that were supplied
-	map<string, double> lower_bnd = pest_scenario_ptr->get_ext_file_double_map("observation data external", "lower_bound");
-	map<string, double> upper_bnd = pest_scenario_ptr->get_ext_file_double_map("observation data external", "upper_bound");
-	set<string> snames(var_names.begin(), var_names.end());
-	double v, lb, ub;
-	Eigen::VectorXd col;
-	string var_name;
-	if ((lower_bnd.size() > 0) || (upper_bnd.size() > 0))
-	{
-		frec << "Note: the following observations contain 'lower_bound' and/or 'upper_bound' information that will be" << endl;
-		frec << "      enforced on the additive noise realizations: " << endl;
-		for (int j = 0; j < reals.cols(); j++)
-		{
-			var_name = var_names[j];
-			lb = std::numeric_limits<double>::lowest();
-			ub = 1.79769e+308;//std::numeric_limits<double>::max();
-			if (lower_bnd.find(var_name) != lower_bnd.end())
-			{
-				lb = lower_bnd[var_name];
-			}
-			if (upper_bnd.find(var_name) != upper_bnd.end())
-			{
-				ub = upper_bnd[var_name];
-			}
-			frec << var_name << " " << lb << " " << ub << endl;
-			col = reals.col(j);
-
-			for (int i = 0; i < reals.rows(); i++)
-			{
-				v = col(i);
-				v = v < lb ? lb : v;
-				col(i) = v > ub ? ub : v;
-			}
-			reals.col(j) = col;
-			
-		}
-	}
+	//apply any bounds that were supplied (var_names is still just the nz obs here)
+	enforce_obs_bounds(frec, true);
 
 	//now fill in all the zero-weighted obs
 	Eigen::MatrixXd drawn = reals;
@@ -4195,7 +4867,82 @@ void ObservationEnsemble::draw(int num_reals, Covariance &cov, PerformanceLog *p
 		}
 	}
 	var_names = full_var_names;
-	
+
+}
+
+/**
+ * @brief Clamp realizations to the obs 'lower_bound' / 'upper_bound' external columns.
+ *
+ * this used to live inline in draw().  it is pulled out so the structural noise draws at a
+ * reinflation can be clamped the same way.  draw() calls it with report = true, which writes
+ * the same bounded-obs listing it always has.  whenever any value is actually clamped, a count
+ * per obs is written as well, whoever the caller is.
+ *
+ * @param frec the rec file stream.
+ * @param report list every bounded obs and its bounds.
+ * @param names the obs to clamp; empty means all of var_names.
+ *
+ * @return the number of values clamped.
+ */
+int ObservationEnsemble::enforce_obs_bounds(ofstream& frec, bool report, const vector<string>& names)
+{
+	map<string, double> lower_bnd = pest_scenario_ptr->get_ext_file_double_map("observation data external", "lower_bound");
+	map<string, double> upper_bnd = pest_scenario_ptr->get_ext_file_double_map("observation data external", "upper_bound");
+	if ((lower_bnd.size() == 0) && (upper_bnd.size() == 0))
+		return 0;
+	set<string> snames(names.begin(), names.end());
+	if (report)
+	{
+		frec << "Note: the following observations contain 'lower_bound' and/or 'upper_bound' information that will be" << endl;
+		frec << "      enforced on the additive noise realizations: " << endl;
+	}
+	double v, lb, ub;
+	Eigen::VectorXd col;
+	string var_name;
+	int total = 0, count;
+	vector<pair<string, int>> clamped;
+	for (int j = 0; j < reals.cols(); j++)
+	{
+		var_name = var_names[j];
+		if ((snames.size() > 0) && (snames.find(var_name) == snames.end()))
+			continue;
+		lb = std::numeric_limits<double>::lowest();
+		ub = 1.79769e+308;//std::numeric_limits<double>::max();
+		if (auto lb_it = lower_bnd.find(var_name); lb_it != lower_bnd.end())
+		{
+			lb = lb_it->second;
+		}
+		if (auto ub_it = upper_bnd.find(var_name); ub_it != upper_bnd.end())
+		{
+			ub = ub_it->second;
+		}
+		if (report)
+			frec << var_name << " " << lb << " " << ub << endl;
+		col = reals.col(j);
+		count = 0;
+		for (int i = 0; i < reals.rows(); i++)
+		{
+			v = col(i);
+			if ((v < lb) || (v > ub))
+				count++;
+			v = v < lb ? lb : v;
+			col(i) = v > ub ? ub : v;
+		}
+		reals.col(j) = col;
+		if (count > 0)
+		{
+			clamped.push_back(make_pair(var_name, count));
+			total += count;
+		}
+	}
+	if (total > 0)
+	{
+		frec << "Note: obs bound enforcement clamped " << total << " values in " << clamped.size()
+			 << " observations (obs name, number of realizations clamped):" << endl;
+		for (auto& c : clamped)
+			frec << "      " << c.first << " " << c.second << endl;
+	}
+	return total;
 }
 
 /**
@@ -4239,10 +4986,45 @@ void ObservationEnsemble::update_from_obs(string real_name, Observations &obs)
  *
  * @return Description.
  */
-vector<int> ObservationEnsemble::update_from_runs(map<int, int>& real_run_ids, RunManagerAbstract* run_mgr_ptr)
+vector<int> ObservationEnsemble::update_from_runs(map<string, int>& real_run_ids, RunManagerAbstract* run_mgr_ptr,
+	const vector<string>& par_real_names, vector<int>* abandoned_idxs)
 {
 	ParameterEnsemble run_mgr_pe(pest_scenario_ptr, rand_gen_ptr);
-	return update_from_runs(real_run_ids, run_mgr_ptr, run_mgr_pe);
+	return update_from_runs(real_run_ids, run_mgr_ptr, run_mgr_pe, par_real_names, abandoned_idxs);
+}
+
+//where each of names sits in the run storage names. usually they are the same list in the same
+//order, so check that first; otherwise look them up once. every name has to be in storage
+static vector<int> storage_positions(const vector<string>& stor_names, const vector<string>& names, const string& what)
+{
+	vector<int> idx(names.size());
+	if (stor_names == names)
+	{
+		for (int i = 0; i < idx.size(); i++)
+			idx[i] = i;
+		return idx;
+	}
+	unordered_map<string_view, int> stor_map;
+	stor_map.reserve(stor_names.size());
+	for (int i = 0; i < stor_names.size(); i++)
+		stor_map.emplace(string_view(stor_names[i]), i);
+	vector<string> missing;
+	for (int i = 0; i < names.size(); i++)
+	{
+		auto it = stor_map.find(string_view(names[i]));
+		if (it == stor_map.end())
+			missing.push_back(names[i]);
+		else
+			idx[i] = it->second;
+	}
+	if (missing.size() > 0)
+	{
+		stringstream ss;
+		ss << "ObservationEnsemble.update_from_runs(): " << missing.size() << " " << what
+		   << " names not found in run storage, first one: " << missing[0];
+		throw runtime_error(ss.str());
+	}
+	return idx;
 }
 
 /**
@@ -4254,41 +5036,138 @@ vector<int> ObservationEnsemble::update_from_runs(map<int, int>& real_run_ids, R
  *
  * @return Description.
  */
-vector<int> ObservationEnsemble::update_from_runs(map<int, int>& real_run_ids, RunManagerAbstract* run_mgr_ptr, ParameterEnsemble& run_mgr_pe)
+vector<int> ObservationEnsemble::update_from_runs(map<string, int>& real_run_ids, RunManagerAbstract* run_mgr_ptr, ParameterEnsemble& run_mgr_pe,
+	const vector<string>& par_real_names, vector<int>* abandoned_idxs)
 {
-	//run_mgr_pe is reset here and filled with the parameter value from the run mgr - these can be used to check that the 
+	//run_mgr_pe is reset here and filled with the parameter value from the run mgr - these can be used to check that the
 	//par values from the run mgr are consistent with what par values were desired
 
 	//update the obs ensemble in place from the run manager
-	
-	set<int> failed_runs = run_mgr_ptr->get_failed_run_ids();
+
 	vector<int> failed_real_idxs;
-	Parameters pars = pest_scenario_ptr->get_ctl_parameters();
-	Observations obs = pest_scenario_ptr->get_ctl_observations();
-	string real_name;
-	int ireal = 0;
 	run_mgr_pe = ParameterEnsemble(pest_scenario_ptr, rand_gen_ptr);
-	vector<string> var_names = pars.get_keys();
-	run_mgr_pe.reserve(real_names,var_names);
+	vector<string> par_names = pest_scenario_ptr->get_ctl_parameters().get_keys();
+	run_mgr_pe.reserve(real_names,par_names);
 	run_mgr_pe.set_zeros();
-	for (auto &real_run_id : real_run_ids)
+
+	//read each run as the plain vectors run storage holds, and put them in place through
+	//position maps worked out once here. going through Parameters/Observations rebuilt a
+	//name-keyed map of every obs for every run and then looked every name up again to fill
+	//the row - with millions of obs that was most of the time spent here
+	const vector<string>& stor_par_names = run_mgr_ptr->get_par_name_vec();
+	const vector<string>& stor_obs_names = run_mgr_ptr->get_obs_name_vec();
+	vector<int> obs_idx = storage_positions(stor_obs_names, var_names.get(), "observation");
+	vector<int> par_idx = storage_positions(stor_par_names, par_names, "parameter");
+	vector<double> par_vec, obs_vec;
+	Eigen::VectorXd real(par_names.size());
+
+	//resolve each run's par realization name against membership as it stands right now.
+	//this is the whole point of keying by name: the caller may have added, dropped or
+	//reordered realizations since add_runs() was called.
+	const vector<string>& key_names = par_real_names.size() > 0 ? par_real_names : real_names;
+	vector<pair<int,int>> resolved = resolve_run_positions(real_run_ids, key_names, real_names.size());
+	for (auto &rr : resolved)
 	{
-		if (failed_runs.find(real_run_id.second) != failed_runs.end())
+		//ask about this run only. get_failed_run_ids() reads the status of every run in storage, and
+		//mou calls this function once per population member for the nested stacks - with 900 members
+		//and 28,000 runs that was 26 million status reads and hours of processing
+		if (run_mgr_ptr->n_run_failures_exceeded(rr.second))
 		{
-			failed_real_idxs.push_back(real_run_id.first);
+			failed_real_idxs.push_back(rr.first);
 		}
 
+		// get_run() answers FALSE when the run did not complete, and that answer must be
+		// honoured - it fills `obs` either way, so ignoring it processes whatever the storage
+		// record happens to hold.
+		//
+		// Which is never nothing, and never obviously wrong. RunStorage::add_run() writes only
+		// the status byte, the info text and the PARAMETER block; the observation region of
+		// the record is skipped and the file grows past it, so it is a hole that reads back as
+		// ZEROS. Not the no_data sentinel - zeros, which are a plausible observation value
+		// that no sentinel check will ever flag. And where preemption has stored partial
+		// results, update_run_partial() has written real numbers into that same region, which
+		// then read back as though the run had finished.
+		//
+		// The gap is runs that are neither completed NOR in failed_runs: model failures were
+		// always handled, cancelled runs were not, and a cancelled run took this branch and
+		// contributed its record verbatim to the ensemble.
+		//
+		// Not preemption-specific, which is why the check belongs here rather than around the
+		// cancel. Treating it as a failed realization is also what makes screening
+		// result-preserving: the realization is dropped, which is exactly what
+		// drop_bad_reals() would have done to it once it finished and was seen to violate.
 		else
 		{
-			run_mgr_ptr->get_run(real_run_id.second, pars, obs);
-			//real_name = real_names[real_run_id.first];
-			update_from_obs(real_run_id.first, obs);
-			Eigen::VectorXd real = pars.get_data_eigen_vec(var_names);
-			run_mgr_pe.update_real_ip(real_names[real_run_id.first], real);
-
+			// get_run() fills pars/obs from the stored record whatever it answers, so what
+			// matters is whether the record actually HOLDS anything - not the status byte.
+			//
+			// The status byte was the obvious test and it is the wrong one, because its
+			// meaning is not shared across run managers. Under the EXTERNAL run manager the
+			// caller's own script writes observations into run storage and leaves the status
+			// at the 0 that add_run() set, signalling failure only by explicitly writing a
+			// negative value. Status 0 there means "fine, here are your values", so rejecting
+			// status <= 0 dropped every realization of every external run.
+			//
+			// Asking about the values instead is run-manager agnostic, and it is answerable
+			// only because add_run() now initializes the observation block to no_data. It used
+			// to leave a hole that read back as zeros, which is a plausible observation value
+			// and indistinguishable from a real result - that is the whole reason a run which
+			// never completed could contribute confident numbers to an ensemble.
+			run_mgr_ptr->get_run(rr.second, par_vec, obs_vec);
+			bool abandoned = run_mgr_ptr->run_was_abandoned(rr.second);
+			bool no_values = true;
+			if (!abandoned)
+			{
+				for (auto& v : obs_vec)
+					if (v != Observations::no_data)
+					{
+						no_values = false;
+						break;
+					}
+			}
+			if (abandoned || no_values)
+			{
+				failed_real_idxs.push_back(rr.first);
+				// ...and separately note the ones that were CANCELLED rather than failed, so
+				// the caller can say which is which. The realization is lost either way; only
+				// the wording differs, and it differs a lot to whoever reads it.
+				if ((abandoned_idxs != nullptr) && abandoned)
+					abandoned_idxs->push_back(rr.first);
+			}
+			else
+			{
+				int nvar = obs_idx.size();
+				for (int j = 0; j < nvar; j++)
+					reals(rr.first, j) = obs_vec[obs_idx[j]];
+				for (int j = 0; j < par_idx.size(); j++)
+					real[j] = par_vec[par_idx[j]];
+				run_mgr_pe.update_real_ip(real_names[rr.first], real);
+			}
 		}
 	}
 	return failed_real_idxs;
+}
+
+/**
+ * @brief Map queued runs onto the rows their realizations occupy now.
+ */
+vector<pair<int,int>> ObservationEnsemble::resolve_run_positions(const map<string,int>& real_run_ids,
+	const vector<string>& key_names, int n_rows)
+{
+	vector<pair<int,int>> resolved;
+	//walk positions rather than the map so the result is in ascending row order regardless of
+	//how the names sort, and so a row with no queued run is simply passed over
+	int n = key_names.size() < n_rows ? key_names.size() : n_rows;
+	map<string,int>::const_iterator rit, rend = real_run_ids.end();
+	for (int i = 0; i < n; i++)
+	{
+		rit = real_run_ids.find(key_names[i]);
+		//no run was queued for this realization, or it was added after the runs went out
+		if (rit == rend)
+			continue;
+		resolved.push_back(pair<int,int>(i, rit->second));
+	}
+	return resolved;
 }
 
 /**
@@ -4332,20 +5211,17 @@ void ObservationEnsemble::from_binary(string file_name)
     }
 	if (var_names.size() < names.size())
 	{
-		update_var_map();
-		map<string, int>::iterator end = var_map.end();
 		Eigen::MatrixXd full(reals.rows(), names.size());
 		full.setZero();
-		string name;
+		int icol;
 		for (int j = 0; j < names.size(); j++)
 		{
-			name = names[j];
-			if (var_map.find(name) != end)
-				full.col(j) = reals.col(var_map.at(name));
+			icol = var_names.find(names[j]);
+			if (icol >= 0)
+				full.col(j) = reals.col(icol);
 		}
 		var_names = names;
 		reals = full;
-		update_var_map();
 	}
 }
 
@@ -4670,16 +5546,18 @@ bool FixedParInfo::get_fixed_value(const string& pname, const string& rname, dou
 	{
 		return false;
 	}
-	if (fixed_info.find(pname) == fixed_info.end())
+	auto fi_it = fixed_info.find(pname);
+	if (fi_it == fixed_info.end())
 	{
 		return false;
 	}
-	if (fixed_info.at(pname).find(rname) == fixed_info.at(pname).end())
+	auto rn_it = fi_it->second.find(rname);
+	if (rn_it == fi_it->second.end())
 	{
 		return false;
 	}
 
-	value = fixed_info.at(pname).at(rname);
+	value = rn_it->second;
 	return true;
 }
 
@@ -4700,12 +5578,13 @@ map<string, double> FixedParInfo::get_par_fixed_values(const string& pname)
 	{
 		return map<string, double>();
 	}
-	if (fixed_info.find(pname) == fixed_info.end())
+	auto fi_it = fixed_info.find(pname);
+	if (fi_it == fixed_info.end())
 	{
 		throw runtime_error("FixedParInfo::get_par_fixed_values(): pname '"+pname+"' not in fixed_info");
 	}
 
-	return fixed_info.at(pname);
+	return fi_it->second;
 }
 
 /**
@@ -4730,11 +5609,14 @@ vector<double> FixedParInfo::get_real_fixed_values(const string& rname, vector<s
 	int c = 0;
 	for (auto& name : pnames)
 	{
-		if (fixed_info.find(name) == fixed_info.end())
+		// one lookup per level - this used to walk fixed_info four times for every name
+		auto fi_it = fixed_info.find(name);
+		if (fi_it == fixed_info.end())
 			throw runtime_error("FixedParInfo::get_real_fixed_values(): pname '" + name +"' not in fixed_info");
-		if (fixed_info.at(name).find(rname) == fixed_info.at(name).end())
+		auto rn_it = fi_it->second.find(rname);
+		if (rn_it == fi_it->second.end())
 			throw runtime_error("FixedParInfo::get_real_fixed_values(): rname '" + rname + "' not in fixed_info");
-		real_vals[c] = fixed_info.at(name).at(rname);
+		real_vals[c] = rn_it->second;
 		c++;
 	}
 	return real_vals;
@@ -4951,11 +5833,12 @@ void FixedParInfo::update_realizations(const vector<string>& other_var_names, co
 	}
 	for (int j = 0; j < other_var_names.size(); j++)
 	{
-		if (fixed_info.find(other_var_names[j]) == fixed_info.end())
+		auto fi_it = fixed_info.find(other_var_names[j]);
+		if (fi_it == fixed_info.end())
 			continue;
 		for (int i = 0; i < other_real_names.size(); i++)
 		{
-			fixed_info.at(other_var_names[j])[other_real_names[i]] = other_mat(i, j);
+			fi_it->second[other_real_names[i]] = other_mat(i, j);
 		}
 	}
 }
@@ -4969,9 +5852,9 @@ void FixedParInfo::update_par_values(const map<string, double>& pval_map)
 {
 	for (auto& p : pval_map)
 	{
-		if (fixed_info.find(p.first) != fixed_info.end())
+		if (auto fi_it = fixed_info.find(p.first); fi_it != fixed_info.end())
 		{
-			for (auto& pm : fixed_info.at(p.first))
+			for (auto& pm : fi_it->second)
 			{
 				pm.second = p.second;
 			}
@@ -5006,6 +5889,18 @@ void FixedParInfo::fill_fixed(map<string, double>& fixed_map, vector<string>& rn
 }
 
 
+
+void FixedParInfo::add_fixed_names(const vector<string>& _fixed_names)
+{
+	for (auto& name : _fixed_names)
+	{
+		if (fixed_info.find(name) != fixed_info.end())
+			continue;
+		fixed_names.push_back(name);
+		fixed_info[name] = map<string, double>();
+	}
+	initialized = true;
+}
 
 /**
  * @brief Initialize.

@@ -272,10 +272,10 @@ bool Jacobian_1to1::process_runs(ParamTransformSeq &par_transform,
 	++i_run;
 	*/
 	string base = "__base__";
-	if (par_run_map.find(base) != par_run_map.end())
+	if (auto base_it = par_run_map.find(base); base_it != par_run_map.end())
 	{
-		run_manager.get_model_parameters(par_run_map[base][0], base_run.ctl_pars);
-		bool success = run_manager.get_observations_vec(par_run_map[base][0], base_run.obs_vec);
+		run_manager.get_model_parameters(base_it->second[0], base_run.ctl_pars);
+		bool success = run_manager.get_observations_vec(base_it->second[0], base_run.obs_vec);
 		if (!success)
 		{
 			throw(PestError("Error: Base parameter run failed.  Can not compute the Jacobian"));
@@ -303,19 +303,34 @@ bool Jacobian_1to1::process_runs(ParamTransformSeq &par_transform,
 	string par_name_next;
 	int run_status_next;
 	double par_value_next;
-	double cur_numeric_par_value;
+	double cur_numeric_par_value = 0.0;
 	list<JacobianRun> run_list;
     int nfailed = 0;
 	
-	for (auto par_run : par_run_map)
+	const string run_tag_prefix = "par_name:";
+	for (const auto& par_run : par_run_map)
     {
+		//every run id queued for this parameter is read once, and checked.  this loop
+		//used to read par_run.second[0] each time round, so with forcen always_3 the
+		//first perturbation went into the run list twice and the second was never
+		//read: every "central" difference was a one sided one, and a failure of the
+		//second run went unseen
+		cur_par_name = par_run.first;
+		int n_queued = (int)par_run.second.size();
+		int n_failed_runs = 0;
 		for (auto rid : par_run.second)
 		{
+			string run_tag;
+			run_manager.get_info(rid, r_status, run_tag, cur_numeric_par_value);
+			//the tag is "par_name:<name>", written when the run was queued.  a run that
+			//names another parameter would land in the wrong column without a word
+			if ((run_tag.compare(0, run_tag_prefix.size(), run_tag_prefix) != 0) ||
+				(run_tag.substr(run_tag_prefix.size()) != cur_par_name))
+				throw runtime_error("Jacobian_1to1::process_runs(): run " + to_string(rid) + " is tagged '" + run_tag +
+					"' but was queued for parameter '" + cur_par_name + "'");
 			run_list.push_back(JacobianRun());
-			run_manager.get_info(par_run.second[0], r_status, cur_par_name, cur_numeric_par_value);
-			cur_par_name = cur_par_name.substr(9,cur_par_name.size());
-			run_manager.get_model_parameters(par_run.second[0], run_list.back().ctl_pars);
-			bool success = run_manager.get_observations_vec(par_run.second[0], run_list.back().obs_vec);
+			run_manager.get_model_parameters(rid, run_list.back().ctl_pars);
+			bool success = run_manager.get_observations_vec(rid, run_list.back().obs_vec);
 			run_list.back().numeric_derivative_par = cur_numeric_par_value;
 			if ((debug_fail) && (nfailed < 3))
 			{
@@ -337,10 +352,18 @@ bool Jacobian_1to1::process_runs(ParamTransformSeq &par_transform,
 			else
 			{
 				run_list.pop_back();
+				n_failed_runs++;
 			}
 		}
 
-		
+		if ((!run_list.empty()) && (n_failed_runs > 0))
+		{
+			//the derivative still gets made from whatever survived, but a central or
+			//parabolic difference asked for has quietly become a one sided one
+			file_manager.rec_ofstream() << "WARNING: parameter '" << cur_par_name << "': " << n_failed_runs
+				<< " of " << n_queued << " perturbation runs failed, derivative taken from the "
+				<< run_list.size() << " that succeeded (one sided)" << endl;
+		}
 		if (!run_list.empty())
 		{
 			base_numeric_par_names.push_back(cur_par_name);
@@ -382,7 +405,7 @@ bool Jacobian_1to1::get_derivative_parameters(const string &par_name, double par
 		// Central Difference
 		vector<double> new_par_vec;
 		vector<Parameters> dir_numeric_pars_vec;
-		success = central_diff(par_name, par_value, group_info, ctl_par_info, par_trans, new_par_vec, dir_numeric_pars_vec);
+		success = central_diff_1to1(par_name, par_value, group_info, ctl_par_info, par_trans, new_par_vec, dir_numeric_pars_vec);
 		if (success)
 		{
 			for (auto & ipar : new_par_vec)
@@ -393,7 +416,7 @@ bool Jacobian_1to1::get_derivative_parameters(const string &par_name, double par
 	}
 	if (!success) {
 		// Forward Difference
-		success = forward_diff(par_name, par_value, group_info, ctl_par_info, par_trans, par_value);
+		success = forward_diff_1to1(par_name, par_value, group_info, ctl_par_info, par_trans, par_value);
 		if(success)
 		{
 			delta_numeric_par_vec.push_back(par_value);
@@ -402,7 +425,7 @@ bool Jacobian_1to1::get_derivative_parameters(const string &par_name, double par
 	return success;
 }
 
-bool Jacobian_1to1::forward_diff(const string &par_name, double base_derivative_val,
+bool Jacobian_1to1::forward_diff_1to1(const string &par_name, double base_derivative_val,
 		const ParameterGroupInfo &group_info, const ParameterInfo &ctl_par_info, const ParamTransformSeq &par_trans, double &new_par_val)
 {
 	const ParameterRec *par_info_ptr = ctl_par_info.get_parameter_rec_ptr(par_name);
@@ -419,14 +442,14 @@ bool Jacobian_1to1::forward_diff(const string &par_name, double base_derivative_
         return false;
 	new_par_val = new_par[par_name] = base_derivative_val + incr;
 	// try forward derivative
-	out_of_bound_forward = out_of_bounds(new_par, par_info_ptr);
+	out_of_bound_forward = out_of_bounds_1to1(new_par, par_info_ptr);
 	if (!out_of_bound_forward) {
 		return true;
 	}
 	// try backward derivative if forward derivative didn't work
 	new_par.clear();
 	new_par_val = new_par[par_name] = base_derivative_val - incr;
-	out_of_bound_backward = out_of_bounds(new_par, par_info_ptr);
+	out_of_bound_backward = out_of_bounds_1to1(new_par, par_info_ptr);
 	if (!out_of_bound_backward)
 	{
 		return true;
@@ -434,7 +457,7 @@ bool Jacobian_1to1::forward_diff(const string &par_name, double base_derivative_
 	return false;
 }
 
-bool Jacobian_1to1::central_diff(const string &par_name, double base_derivative_val,
+bool Jacobian_1to1::central_diff_1to1(const string &par_name, double base_derivative_val,
 		const ParameterGroupInfo &group_info, const ParameterInfo &ctl_par_info, const ParamTransformSeq &par_trans, vector<double> &new_par_vec,
 		vector<Parameters>  &perturb_derivative_par_vec)
 {
@@ -448,7 +471,7 @@ bool Jacobian_1to1::central_diff(const string &par_name, double base_derivative_
 	if (incr == 0.0) return false;
 	// try backward difference
 	new_par = perturb_derivative_pars[par_name] = base_derivative_val - incr;
-	out_of_bnds_back = out_of_bounds(perturb_derivative_pars, par_info_ptr);
+	out_of_bnds_back = out_of_bounds_1to1(perturb_derivative_pars, par_info_ptr);
 
 	if (!out_of_bnds_back) {
 		new_par_vec.push_back(new_par);
@@ -456,7 +479,7 @@ bool Jacobian_1to1::central_diff(const string &par_name, double base_derivative_
 	}
 	// try forward derivative
 	new_par = perturb_derivative_pars[par_name] = base_derivative_val + incr;
-	out_of_bnds_forward = out_of_bounds(perturb_derivative_pars, par_info_ptr);
+	out_of_bnds_forward = out_of_bounds_1to1(perturb_derivative_pars, par_info_ptr);
 	if (!out_of_bnds_forward) {
 		new_par_vec.push_back(new_par);
 		perturb_derivative_par_vec.push_back(perturb_derivative_pars);
@@ -464,7 +487,7 @@ bool Jacobian_1to1::central_diff(const string &par_name, double base_derivative_
 	// if backward difference was out of bounds do a second forward derivative
 	if (out_of_bnds_back) {
 		new_par = perturb_derivative_pars[par_name] = base_derivative_val + 2.0 * incr;
-		out_of_bnds = out_of_bounds(perturb_derivative_pars, par_info_ptr);
+		out_of_bnds = out_of_bounds_1to1(perturb_derivative_pars, par_info_ptr);
 		if (!out_of_bnds) {
 			new_par_vec.push_back(new_par);
 			perturb_derivative_par_vec.push_back(perturb_derivative_pars);
@@ -477,7 +500,7 @@ bool Jacobian_1to1::central_diff(const string &par_name, double base_derivative_
 	// if forward difference was out of bounds do a second backward derivative
 	if (out_of_bnds_forward) {
 		new_par = perturb_derivative_pars[par_name] = base_derivative_val - 2.0 * incr;
-		out_of_bnds = out_of_bounds(perturb_derivative_pars, par_info_ptr);
+		out_of_bnds = out_of_bounds_1to1(perturb_derivative_pars, par_info_ptr);
 		if (!out_of_bnds) {
 			new_par_vec.insert(new_par_vec.begin(), new_par);
 			perturb_derivative_par_vec.push_back(perturb_derivative_pars);
@@ -490,7 +513,7 @@ bool Jacobian_1to1::central_diff(const string &par_name, double base_derivative_
 	return true;
 }
 
-bool Jacobian_1to1::out_of_bounds(const Parameters &ctl_parameters,
+bool Jacobian_1to1::out_of_bounds_1to1(const Parameters &ctl_parameters,
 	const ParameterRec *par_info_ptr) const
 {
 	bool out_of_bounds=false;

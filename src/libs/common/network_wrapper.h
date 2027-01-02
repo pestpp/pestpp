@@ -54,5 +54,6 @@ void w_print_servinfo(struct addrinfo *res, std::ostream &fout);
 std::string w_get_addrinfo_string(struct addrinfo *p);
 std::string w_get_error_msg();
 void w_sleep(int millisec);
+bool w_set_recv_timeout(int sockfd, int seconds);
 #endif /* NETWORK_H_ */
 

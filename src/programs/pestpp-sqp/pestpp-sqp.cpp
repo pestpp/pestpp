@@ -47,10 +47,15 @@ using namespace pest_utils;
  */
 int main(int argc, char* argv[])
 {
+	//the rec file, once it is known, so an error that stops the run is written there too
+	string fatal_rec_file;
 #ifndef _DEBUG
 	try
 	{
 #endif
+		//-v / --version: the version number alone on stdout, before any banner
+		if (CmdLine::version_only(argc, argv))
+			return 0;
 		string version = PESTPP_VERSION;
 		cout << endl << endl;
 		cout << "             pestpp-sqp: ensemble-based constrained sequential quadratic programming" << endl << endl;
@@ -60,6 +65,9 @@ int main(int argc, char* argv[])
         string start_string = get_time_string();
 
 		CmdLine cmdline(argc, argv);
+		// -v/--version has already printed the version; nothing else is set up
+		if (cmdline.version_requested)
+			return 0;
 
         if (quit_file_found())
         {
@@ -150,6 +158,7 @@ int main(int argc, char* argv[])
 		}
 
 		ofstream &fout_rec = file_manager.rec_ofstream();
+		fatal_rec_file = file_manager.build_filename("rec", true);
 		PerformanceLog performance_log(file_manager.open_ofile_ext("log"));
 
 
@@ -192,16 +201,8 @@ int main(int argc, char* argv[])
 			output_file_writer.scenario_obs_report(fout_rec);
 		}
 		
-		//reset some default args for ies here:
-		PestppOptions *ppo = pest_scenario.get_pestpp_options_ptr();
-		set<string> pp_args = ppo->get_passed_args();
-		if (pp_args.find("MAX_RUN_FAIL") == pp_args.end())
-			ppo->set_max_run_fail(1);
-		if (pp_args.find("OVERDUE_GIVEUP_FAC") == pp_args.end())
-			ppo->set_overdue_giveup_fac(2.0);
-		if (pp_args.find("OVERDUE_resched_FAC") == pp_args.end())
-			ppo->set_overdue_reched_fac(1.15);
-		
+		pest_scenario.get_pestpp_options_ptr()->apply_tool_defaults(PestppOptions::ToolType::SQP, fout_rec);
+
 		if (pest_scenario.get_pestpp_options().get_debug_parse_only())
 		{
 			cout << endl << endl << "DEBUG_PARSE_ONLY is true, exiting..." << endl << endl;
@@ -231,6 +232,14 @@ int main(int argc, char* argv[])
                     pest_scenario.get_pestpp_options().get_panther_echo_interval_milliseconds(),
                     pest_scenario.get_pestpp_options().get_panther_persistent_workers(),
 					pest_scenario.get_pestpp_options().get_panther_ping_interval_secs());
+            // hmac signing of panther messages - a no-op when panther_secret is not set
+            dynamic_cast<RunManagerPanther*>(run_manager_ptr)->set_panther_secret(pest_scenario.get_pestpp_options().get_panther_secret());
+            dynamic_cast<RunManagerPanther*>(run_manager_ptr)->set_recv_timeout_secs(pest_scenario.get_pestpp_options().get_panther_recv_timeout_secs());
+            dynamic_cast<RunManagerPanther*>(run_manager_ptr)->set_max_missed_pings(pest_scenario.get_pestpp_options().get_panther_max_missed_pings());
+            // host failure screening is a master-side policy, so it is set here rather than threaded
+            // through the constructor's already long parameter list
+            dynamic_cast<RunManagerPanther*>(run_manager_ptr)->set_max_failed_run_delta(
+                pest_scenario.get_pestpp_options().get_panther_agent_max_failed_run_delta());
 		}
 		else if (cmdline.runmanagertype == CmdLine::RunManagerType::EXTERNAL)
 		{
@@ -316,7 +325,7 @@ int main(int argc, char* argv[])
 	}
 	catch (exception &e)
 	{
-		cout << "Error condition prevents further execution: " << endl << e.what() << endl;
+		pest_utils::report_fatal_error(fatal_rec_file, e.what());
 		//cout << "press enter to continue" << endl;
 		//char buf[256];
 		//OperSys::gets_s(buf, sizeof(buf));
@@ -324,7 +333,7 @@ int main(int argc, char* argv[])
 	}
 	catch (...)
 	{
-		cout << "Error condition prevents further execution" << endl;
+		pest_utils::report_fatal_error(fatal_rec_file, "unknown error");
 		return 1;
 	}
 #endif
